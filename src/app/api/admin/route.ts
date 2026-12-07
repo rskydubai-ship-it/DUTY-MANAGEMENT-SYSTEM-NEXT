@@ -1,0 +1,1320 @@
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import {
+  adminUsers,
+  approvalHistory,
+  approvedAttendance,
+  auditLogs,
+  dutyEntries,
+  employees,
+  faceProfiles,
+  leaveRecords,
+  offDayRecords,
+  safetyPasses,
+  shiftAssignments,
+  userAccounts,
+} from "@/db/schema";
+import { ensureAdminBootstrapped } from "@/lib/bootstrap";
+import { resolveAdminEmployee } from "@/lib/admin-employee";
+import { uploadPrivateImageIfConfigured } from "@/lib/supabase";
+import {
+  generateEmployeeAvatarSvg,
+  generateSafetyPassSvg,
+  getDayOfWeekFromDateStr,
+  getNowIST,
+  hashPassword,
+  isValidCalendarDate,
+  isValidImageDataUrl,
+  SESSION_COOKIE,
+  SHIFT_DEFINITIONS,
+  verifySessionToken,
+} from "@/lib/duty-utils";
+import { and, desc, eq } from "drizzle-orm";
+
+function verifyAdminRequest(req: NextRequest) {
+  const token = req.cookies.get(SESSION_COOKIE)?.value;
+  const session = verifySessionToken(token);
+  if (session?.role === "ADMIN") {
+    return session;
+  }
+  return null;
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    await ensureAdminBootstrapped();
+    const adminSession = verifyAdminRequest(req);
+    if (!adminSession) {
+      return NextResponse.json(
+        { error: "Unauthorized: Administrator session required." },
+        { status: 401 }
+      );
+    }
+
+    const nowIst = getNowIST();
+
+    const [
+      allEmployees,
+      allAccounts,
+      allPasses,
+      allFaces,
+      allDutyEntries,
+      allApproved,
+      allShifts,
+      allHistory,
+      allAudits,
+      { linkedEmployee, linkedSpNumber },
+    ] = await Promise.all([
+      db.select().from(employees).orderBy(employees.spNumber),
+      db.select().from(userAccounts),
+      db.select().from(safetyPasses),
+      db.select({ spNumber: faceProfiles.spNumber }).from(faceProfiles),
+      db.select().from(dutyEntries).orderBy(desc(dutyEntries.id)).limit(300),
+      db
+        .select()
+        .from(approvedAttendance)
+        .orderBy(desc(approvedAttendance.dutyDate), desc(approvedAttendance.id))
+        .limit(500),
+      db.select().from(shiftAssignments).orderBy(desc(shiftAssignments.id)).limit(100),
+      db.select().from(approvalHistory).orderBy(desc(approvalHistory.id)).limit(100),
+      db.select().from(auditLogs).orderBy(desc(auditLogs.id)).limit(120),
+      resolveAdminEmployee(adminSession.identifier),
+    ]);
+
+    const accountMap = new Map(allAccounts.map((a) => [a.spNumber, a]));
+    const passMap = new Map(allPasses.map((p) => [p.spNumber, p]));
+    const faceSet = new Set(allFaces.map((f) => f.spNumber));
+    const empMap = new Map(allEmployees.map((e) => [e.spNumber, e]));
+
+    const enrichedEmployees = allEmployees.map((emp) => {
+      const acc = accountMap.get(emp.spNumber);
+      const pass = passMap.get(emp.spNumber);
+      return {
+        ...emp,
+        accountStatus: acc?.accountStatus || "UNREGISTERED",
+        isRegistered: Boolean(acc),
+        registeredPhone: acc?.phoneNumber || emp.phoneNumber || "",
+        lastLoginAt: acc?.lastLoginAt || null,
+        safetyPass: pass || null,
+        hasFaceProfile: faceSet.has(emp.spNumber),
+      };
+    });
+
+    const pendingDutyList = allDutyEntries
+      .filter((d) => d.approvalStatus === "PENDING")
+      .map((d) => {
+        const emp = empMap.get(d.spNumber);
+        return {
+          ...d,
+          profilePhotoUrl: emp?.profilePhotoUrl || "",
+          department: emp?.department || "",
+          designation: emp?.designation || "",
+        };
+      });
+
+    const activeSpSet = new Set(
+      allEmployees.filter((e) => e.isMasterActive).map((e) => e.spNumber)
+    );
+
+    const totalMasterEmployees = activeSpSet.size;
+    const activeEmployees = allAccounts.filter(
+      (a) => a.accountStatus === "ACTIVE" && activeSpSet.has(a.spNumber)
+    ).length;
+    const pendingRegistrations = allAccounts.filter(
+      (a) =>
+        a.accountStatus === "PENDING_APPROVAL" && activeSpSet.has(a.spNumber)
+    ).length;
+    const rejectedRegistrations = allAccounts.filter(
+      (a) => a.accountStatus === "REJECTED"
+    ).length;
+    const approvedEmployees = activeEmployees;
+    const pendingDutyApprovals = pendingDutyList.length;
+
+    const todayApproved = allApproved.filter(
+      (a) => a.dutyDate === nowIst.dateStr
+    );
+    const todayPresentEmployees = todayApproved.filter(
+      (a) => a.attendanceStatus === "Present"
+    ).length;
+    const todayOffEmployees = todayApproved.filter(
+      (a) => a.attendanceStatus === "OFF"
+    ).length;
+    const employeesOnLeave = todayApproved.filter(
+      (a) => a.attendanceStatus === "Leave"
+    ).length;
+
+    return NextResponse.json({
+      admin: {
+        ...adminSession,
+        linkedSpNumber,
+      },
+      linkedEmployee,
+      kpis: {
+        totalMasterEmployees,
+        activeEmployees,
+        pendingRegistrations,
+        approvedEmployees,
+        rejectedRegistrations,
+        totalDutyEntries: allDutyEntries.length,
+        pendingDutyApprovals,
+        todayPresentEmployees,
+        todayOffEmployees,
+        employeesOnLeave,
+      },
+      employees: enrichedEmployees,
+      pendingDutyApprovalsList: pendingDutyList,
+      allDutyEntries: allDutyEntries.slice(0, 120),
+      approvedAttendanceList: allApproved.slice(0, 200),
+      shiftAssignmentsList: allShifts,
+      approvalHistoryList: allHistory,
+      auditLogsList: allAudits,
+    });
+  } catch (error) {
+    console.error("[Admin GET] Error:", error);
+    return NextResponse.json(
+      { error: "Failed to load Admin Dashboard data." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    await ensureAdminBootstrapped();
+    const adminSession = verifyAdminRequest(req);
+    if (!adminSession) {
+      return NextResponse.json(
+        { error: "Unauthorized: Administrator session required." },
+        { status: 401 }
+      );
+    }
+
+    const body = await req.json();
+    const action = String(body.action || "");
+    const nowIst = getNowIST();
+    const adminUsername = adminSession.identifier;
+
+    // 1. APPROVE DUTY ENTRY
+    if (action === "APPROVE_DUTY") {
+      const entryId = Number(body.entryId);
+      if (!Number.isInteger(entryId) || entryId <= 0) {
+        return NextResponse.json(
+          { error: "Valid duty entryId is required." },
+          { status: 400 }
+        );
+      }
+
+      const [entry] = await db
+        .select()
+        .from(dutyEntries)
+        .where(eq(dutyEntries.id, entryId));
+
+      if (!entry) {
+        return NextResponse.json(
+          { error: "Duty entry not found." },
+          { status: 404 }
+        );
+      }
+
+      const shiftCode = String(body.shiftCode || entry.shiftCode || "A")
+        .trim()
+        .toUpperCase();
+      if (!SHIFT_DEFINITIONS[shiftCode]) {
+        return NextResponse.json(
+          { error: `Invalid shift code "${shiftCode}".` },
+          { status: 400 }
+        );
+      }
+
+      const dutyInTime =
+        body.dutyInTime ||
+        entry.dutyInTime ||
+        (shiftCode === "OFF"
+          ? "----"
+          : shiftCode === "LEAVE"
+            ? "------"
+            : "06:00 AM");
+      const dutyOutTime =
+        body.dutyOutTime ||
+        entry.dutyOutTime ||
+        (shiftCode === "OFF"
+          ? "----"
+          : shiftCode === "LEAVE"
+            ? "------"
+            : shiftCode === "C"
+              ? "06:00 AM"
+              : "02:00 PM");
+
+      const attendanceStatus =
+        shiftCode === "OFF"
+          ? "OFF"
+          : shiftCode === "LEAVE"
+            ? "Leave"
+            : "Present";
+      const scheduledTiming = SHIFT_DEFINITIONS[shiftCode].timing;
+      const [y, m] = entry.dutyDate.split("-").map(Number);
+      const dayOfWeek = getDayOfWeekFromDateStr(entry.dutyDate);
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(dutyEntries)
+          .set({
+            shiftCode,
+            scheduledTiming,
+            dutyInTime,
+            dutyOutTime,
+            approvalStatus: "APPROVED",
+            approvedBy: adminUsername,
+            approvedAt: nowIst.isoIst,
+            updatedAt: new Date(),
+          })
+          .where(eq(dutyEntries.id, entryId));
+
+        await tx
+          .insert(approvedAttendance)
+          .values({
+            dutyEntryId: entry.id,
+            spNumber: entry.spNumber,
+            employeeId: entry.employeeId,
+            employeeName: entry.employeeName,
+            dutyDate: entry.dutyDate,
+            year: y,
+            month: m,
+            dayOfWeek,
+            shiftCode,
+            scheduledTiming,
+            dutyInTime,
+            dutyOutTime,
+            isOvernightShift: shiftCode === "C",
+            attendanceStatus,
+            approvedBy: adminUsername,
+            approvedAt: nowIst.isoIst,
+          })
+          .onConflictDoUpdate({
+            target: [approvedAttendance.spNumber, approvedAttendance.dutyDate],
+            set: {
+              dutyEntryId: entry.id,
+              shiftCode,
+              scheduledTiming,
+              dutyInTime,
+              dutyOutTime,
+              isOvernightShift: shiftCode === "C",
+              attendanceStatus,
+              approvedBy: adminUsername,
+              approvedAt: nowIst.isoIst,
+              updatedAt: new Date(),
+            },
+          });
+
+        await tx.insert(approvalHistory).values({
+          dutyEntryId: entry.id,
+          spNumber: entry.spNumber,
+          employeeName: entry.employeeName,
+          dutyDate: entry.dutyDate,
+          action: "APPROVED",
+          adminUsername,
+          actionTimestamp: nowIst.isoIst,
+          details: `Approved ${shiftCode} Shift (${dutyInTime} - ${dutyOutTime}) as ${attendanceStatus}`,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "DUTY_ENTRY_APPROVED",
+          targetEntity: "duty_entries",
+          targetIdentifier: String(entry.id),
+          afterSnapshot: JSON.stringify({
+            spNumber: entry.spNumber,
+            dutyDate: entry.dutyDate,
+            shiftCode,
+            dutyInTime,
+            dutyOutTime,
+            attendanceStatus,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Approved duty record for ${entry.employeeName} (${entry.spNumber}) on ${entry.dutyDate}.`,
+      });
+    }
+
+    // 2. REJECT DUTY ENTRY
+    if (action === "REJECT_DUTY") {
+      const entryId = Number(body.entryId);
+      if (!Number.isInteger(entryId) || entryId <= 0) {
+        return NextResponse.json(
+          { error: "Valid duty entryId is required." },
+          { status: 400 }
+        );
+      }
+      const rejectionReason =
+        String(body.rejectionReason || "").trim() ||
+        "Rejected by Administrator during verification";
+
+      const [entry] = await db
+        .select()
+        .from(dutyEntries)
+        .where(eq(dutyEntries.id, entryId));
+
+      if (!entry) {
+        return NextResponse.json(
+          { error: "Duty entry not found." },
+          { status: 404 }
+        );
+      }
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(dutyEntries)
+          .set({
+            approvalStatus: "REJECTED",
+            approvedBy: adminUsername,
+            approvedAt: nowIst.isoIst,
+            rejectionReason,
+            updatedAt: new Date(),
+          })
+          .where(eq(dutyEntries.id, entryId));
+
+        await tx.insert(approvalHistory).values({
+          dutyEntryId: entry.id,
+          spNumber: entry.spNumber,
+          employeeName: entry.employeeName,
+          dutyDate: entry.dutyDate,
+          action: "REJECTED",
+          adminUsername,
+          actionTimestamp: nowIst.isoIst,
+          details: `Rejected duty entry: ${rejectionReason}`,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "DUTY_ENTRY_REJECTED",
+          targetEntity: "duty_entries",
+          targetIdentifier: String(entry.id),
+          afterSnapshot: JSON.stringify({
+            spNumber: entry.spNumber,
+            dutyDate: entry.dutyDate,
+            rejectionReason,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Rejected duty entry for ${entry.employeeName} (${entry.spNumber}).`,
+      });
+    }
+
+    // 3. APPROVE OR REJECT EMPLOYEE REGISTRATION
+    if (action === "DECIDE_REGISTRATION") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const decision = String(body.decision || "").toUpperCase(); // ACTIVE | REJECTED | DEACTIVATED
+
+      if (!spNumber || !["ACTIVE", "REJECTED", "DEACTIVATED"].includes(decision)) {
+        return NextResponse.json(
+          { error: "Valid SP Number and decision (ACTIVE/REJECTED/DEACTIVATED) are required." },
+          { status: 400 }
+        );
+      }
+
+      const [[acc], [emp]] = await Promise.all([
+        db.select().from(userAccounts).where(eq(userAccounts.spNumber, spNumber)),
+        db.select().from(employees).where(eq(employees.spNumber, spNumber)),
+      ]);
+
+      if (!acc || !emp) {
+        return NextResponse.json(
+          { error: `Registered account for ${spNumber} not found.` },
+          { status: 404 }
+        );
+      }
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(userAccounts)
+          .set({
+            accountStatus: decision,
+            approvedBy: adminUsername,
+            approvedAt: nowIst.isoIst,
+            updatedAt: new Date(),
+          })
+          .where(eq(userAccounts.id, acc.id));
+
+        await tx.insert(approvalHistory).values({
+          spNumber,
+          employeeName: emp.fullName,
+          dutyDate: nowIst.dateStr,
+          action:
+            decision === "ACTIVE"
+              ? "REGISTRATION_APPROVED"
+              : "REGISTRATION_REJECTED",
+          adminUsername,
+          actionTimestamp: nowIst.isoIst,
+          details: `Account status changed from ${acc.accountStatus} to ${decision}`,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "REGISTRATION_DECISION",
+          targetEntity: "user_accounts",
+          targetIdentifier: spNumber,
+          beforeSnapshot: JSON.stringify({ accountStatus: acc.accountStatus }),
+          afterSnapshot: JSON.stringify({ accountStatus: decision }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Updated ${emp.fullName} (${spNumber}) account status to ${decision}.`,
+      });
+    }
+
+    // 4. ADMIN DUTY ENTRY / UPSERT ATTENDANCE RECORD
+    if (action === "UPSERT_DUTY_RECORD") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const dutyDate = String(body.dutyDate || "").trim();
+      const shiftCode = String(body.shiftCode || "A").trim().toUpperCase();
+
+      if (!spNumber) {
+        return NextResponse.json(
+          { error: "SP Number is required." },
+          { status: 400 }
+        );
+      }
+      if (!isValidCalendarDate(dutyDate)) {
+        return NextResponse.json(
+          { error: `Invalid duty date "${dutyDate}". Use YYYY-MM-DD.` },
+          { status: 400 }
+        );
+      }
+      if (!SHIFT_DEFINITIONS[shiftCode]) {
+        return NextResponse.json(
+          { error: `Invalid shift code "${shiftCode}". Use A, B, C, G, OFF, or LEAVE.` },
+          { status: 400 }
+        );
+      }
+
+      const isWorkShift = ["A", "B", "C", "G"].includes(shiftCode);
+      const timePattern = /^(0?[1-9]|1[0-2]):([0-5][0-9])\s?(AM|PM)$/i;
+      const normalizeTime = (value: string) => {
+        const m = value.trim().match(timePattern);
+        if (!m) return null;
+        return `${m[1].padStart(2, "0")}:${m[2]} ${m[3].toUpperCase()}`;
+      };
+
+      let dutyInTime: string;
+      let dutyOutTime: string;
+      if (isWorkShift) {
+        const inNorm = normalizeTime(String(body.dutyInTime ?? ""));
+        const outNorm = normalizeTime(String(body.dutyOutTime ?? ""));
+        if (!inNorm || !outNorm) {
+          return NextResponse.json(
+            { error: "IN and OUT times must follow hh:mm AM/PM format (e.g., 06:00 AM)." },
+            { status: 400 }
+          );
+        }
+        dutyInTime = inNorm;
+        dutyOutTime = outNorm;
+      } else {
+        dutyInTime = shiftCode === "OFF" ? "----" : "------";
+        dutyOutTime = shiftCode === "OFF" ? "----" : "------";
+      }
+
+      const remarks =
+        String(body.remarks || "").trim() ||
+        "Admin duty entry / attendance adjustment";
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (!emp) {
+        return NextResponse.json(
+          { error: `Employee with SP Number ${spNumber} not found.` },
+          { status: 404 }
+        );
+      }
+
+      const [y, m] = dutyDate.split("-").map(Number);
+      const dayOfWeek = getDayOfWeekFromDateStr(dutyDate);
+      const scheduledTiming = SHIFT_DEFINITIONS[shiftCode].timing;
+      const attendanceStatus =
+        shiftCode === "OFF"
+          ? "OFF"
+          : shiftCode === "LEAVE"
+            ? "Leave"
+            : "Present";
+
+      let wasUpdate = false;
+
+      await db.transaction(async (tx) => {
+        const [existingApproved] = await tx
+          .select()
+          .from(approvedAttendance)
+          .where(
+            and(
+              eq(approvedAttendance.spNumber, emp.spNumber),
+              eq(approvedAttendance.dutyDate, dutyDate)
+            )
+          );
+        wasUpdate = Boolean(existingApproved);
+
+        const sameDayEntries = await tx
+          .select()
+          .from(dutyEntries)
+          .where(
+            and(
+              eq(dutyEntries.spNumber, emp.spNumber),
+              eq(dutyEntries.dutyDate, dutyDate)
+            )
+          );
+
+        const targetEntry =
+          (existingApproved?.dutyEntryId &&
+            sameDayEntries.find((e) => e.id === existingApproved.dutyEntryId)) ||
+          sameDayEntries.find((e) => e.approvalStatus !== "REJECTED") ||
+          null;
+
+        const entryValues = {
+          shiftCode,
+          scheduledTiming,
+          dutyInTime,
+          dutyInTimestamp: `${dutyDate} ${dutyInTime} IST`,
+          dutyInMethod: "ADMIN_ENTRY",
+          dutyOutTime,
+          dutyOutTimestamp: `${dutyDate} ${dutyOutTime} IST`,
+          dutyOutMethod: "ADMIN_ENTRY",
+          approvalStatus: "APPROVED",
+          approvedBy: adminUsername,
+          approvedAt: nowIst.isoIst,
+          remarks,
+          updatedAt: new Date(),
+        };
+
+        let entryId: number;
+        if (targetEntry) {
+          const [upd] = await tx
+            .update(dutyEntries)
+            .set(entryValues)
+            .where(eq(dutyEntries.id, targetEntry.id))
+            .returning();
+          entryId = upd.id;
+        } else {
+          const [ins] = await tx
+            .insert(dutyEntries)
+            .values({
+              spNumber: emp.spNumber,
+              employeeId: emp.id,
+              employeeName: emp.fullName,
+              dutyDate,
+              ...entryValues,
+            })
+            .returning();
+          entryId = ins.id;
+        }
+
+        await tx
+          .insert(approvedAttendance)
+          .values({
+            dutyEntryId: entryId,
+            spNumber: emp.spNumber,
+            employeeId: emp.id,
+            employeeName: emp.fullName,
+            dutyDate,
+            year: y,
+            month: m,
+            dayOfWeek,
+            shiftCode,
+            scheduledTiming,
+            dutyInTime,
+            dutyOutTime,
+            isOvernightShift: shiftCode === "C",
+            attendanceStatus,
+            approvedBy: adminUsername,
+            approvedAt: nowIst.isoIst,
+          })
+          .onConflictDoUpdate({
+            target: [approvedAttendance.spNumber, approvedAttendance.dutyDate],
+            set: {
+              dutyEntryId: entryId,
+              shiftCode,
+              scheduledTiming,
+              dutyInTime,
+              dutyOutTime,
+              isOvernightShift: shiftCode === "C",
+              attendanceStatus,
+              approvedBy: adminUsername,
+              approvedAt: nowIst.isoIst,
+              updatedAt: new Date(),
+            },
+          });
+
+        if (shiftCode === "OFF") {
+          await tx
+            .insert(offDayRecords)
+            .values({
+              spNumber: emp.spNumber,
+              employeeId: emp.id,
+              offDate: dutyDate,
+              reason: remarks,
+              assignedBy: adminUsername,
+            })
+            .onConflictDoNothing();
+        } else if (shiftCode === "LEAVE") {
+          await tx
+            .insert(leaveRecords)
+            .values({
+              spNumber: emp.spNumber,
+              employeeId: emp.id,
+              leaveDate: dutyDate,
+              leaveType: "Admin Recorded Leave",
+              reason: remarks,
+              approvedBy: adminUsername,
+            })
+            .onConflictDoNothing();
+        }
+
+        await tx.insert(approvalHistory).values({
+          dutyEntryId: entryId,
+          spNumber: emp.spNumber,
+          employeeName: emp.fullName,
+          dutyDate,
+          action: "CORRECTED",
+          adminUsername,
+          actionTimestamp: nowIst.isoIst,
+          details: `Admin set ${dutyDate} as ${shiftCode} (${dutyInTime} – ${dutyOutTime})`,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "UPSERT_DUTY_RECORD",
+          targetEntity: "approved_attendance",
+          targetIdentifier: `${emp.spNumber}:${dutyDate}`,
+          beforeSnapshot: existingApproved
+            ? JSON.stringify(existingApproved)
+            : null,
+          afterSnapshot: JSON.stringify({
+            spNumber: emp.spNumber,
+            dutyDate,
+            shiftCode,
+            dutyInTime,
+            dutyOutTime,
+            attendanceStatus,
+            remarks,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `${wasUpdate ? "Updated" : "Saved"} ${shiftCode} record for ${emp.fullName} (${emp.spNumber}) on ${dutyDate}.`,
+      });
+    }
+
+    // 5. ADD NEW EMPLOYEE TO MASTER DATABASE
+    if (action === "ADD_EMPLOYEE") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const fullName = String(body.fullName || "").trim();
+      const department =
+        String(body.department || "").trim() || "Operations Division";
+      const designation =
+        String(body.designation || "").trim() || "Plant Technician";
+      const phoneNumber = String(body.phoneNumber || "").replace(/[^\d]/g, "");
+      const defaultShift = String(body.defaultShift || "A")
+        .trim()
+        .toUpperCase();
+
+      if (!spNumber || !fullName) {
+        return NextResponse.json(
+          { error: "SP Number and Full Name are required." },
+          { status: 400 }
+        );
+      }
+
+      const [dup] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (dup) {
+        return NextResponse.json(
+          {
+            error: `SP Number ${spNumber} already exists (${dup.fullName}).`,
+          },
+          { status: 409 }
+        );
+      }
+
+      const avatar = generateEmployeeAvatarSvg(fullName, spNumber);
+      const passNo = `SP-PASS-${spNumber.slice(-4)}`;
+      const passSvg = generateSafetyPassSvg({
+        fullName,
+        spNumber,
+        department,
+        designation,
+        passNumber: passNo,
+        issueDate: nowIst.displayDate,
+        expiryDate: "31-12-2028",
+        hazardLevel: "LEVEL-4 PLANT SAFETY CLEARANCE",
+      });
+
+      const [created] = await db.transaction(async (tx) => {
+        const ins = await tx
+          .insert(employees)
+          .values({
+            spNumber,
+            fullName,
+            department,
+            designation,
+            phoneNumber: phoneNumber || null,
+            defaultShift: SHIFT_DEFINITIONS[defaultShift] ? defaultShift : "A",
+            profilePhotoUrl: avatar,
+            isMasterActive: true,
+          })
+          .returning();
+
+        await tx.insert(safetyPasses).values({
+          spNumber,
+          employeeId: ins[0].id,
+          passNumber: passNo,
+          issueDate: nowIst.dateStr,
+          expiryDate: "2028-12-31",
+          hazardClearanceLevel: "LEVEL-4 PLANT SAFETY CLEARANCE",
+          passImageData: passSvg,
+          issuedByAdmin: adminUsername,
+          isActive: true,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "ADD_MASTER_EMPLOYEE",
+          targetEntity: "employees",
+          targetIdentifier: spNumber,
+          afterSnapshot: JSON.stringify({
+            spNumber,
+            fullName,
+            department,
+            designation,
+            defaultShift,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+
+        return ins;
+      });
+
+      return NextResponse.json({
+        success: true,
+        employee: created,
+        message: `Added ${fullName} (${spNumber}) to Employee Master.`,
+      });
+    }
+
+    // 6. UPDATE EMPLOYEE / PASSWORD RESET / STATUS
+    if (action === "UPDATE_EMPLOYEE") {
+      const employeeId = Number(body.employeeId);
+      if (!Number.isInteger(employeeId) || employeeId <= 0) {
+        return NextResponse.json(
+          { error: "Valid employeeId is required." },
+          { status: 400 }
+        );
+      }
+
+      const [existing] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.id, employeeId));
+
+      if (!existing) {
+        return NextResponse.json(
+          { error: "Employee record not found." },
+          { status: 404 }
+        );
+      }
+
+      const fullName = String(body.fullName || existing.fullName).trim();
+      const department = String(body.department || existing.department).trim();
+      const designation = String(
+        body.designation || existing.designation
+      ).trim();
+      const phoneNumber = String(
+        body.phoneNumber ?? existing.phoneNumber ?? ""
+      ).replace(/[^\d]/g, "");
+      const defaultShift = String(
+        body.defaultShift || existing.defaultShift
+      )
+        .trim()
+        .toUpperCase();
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(employees)
+          .set({
+            fullName,
+            department,
+            designation,
+            phoneNumber: phoneNumber || null,
+            defaultShift: SHIFT_DEFINITIONS[defaultShift]
+              ? defaultShift
+              : existing.defaultShift,
+            isMasterActive:
+              typeof body.isMasterActive === "boolean"
+                ? body.isMasterActive
+                : existing.isMasterActive,
+            updatedAt: new Date(),
+          })
+          .where(eq(employees.id, employeeId));
+
+        const [acc] = await tx
+          .select()
+          .from(userAccounts)
+          .where(eq(userAccounts.employeeId, employeeId));
+
+        if (acc) {
+          const accUpdates: Partial<typeof userAccounts.$inferInsert> = {
+            phoneNumber: phoneNumber || acc.phoneNumber,
+            updatedAt: new Date(),
+          };
+          if (body.accountStatus) {
+            accUpdates.accountStatus = String(body.accountStatus);
+            if (body.accountStatus === "ACTIVE") {
+              accUpdates.approvedBy = adminUsername;
+              accUpdates.approvedAt = nowIst.isoIst;
+            }
+          }
+          if (body.resetPassword && String(body.resetPassword).length >= 6) {
+            accUpdates.passwordHash = hashPassword(String(body.resetPassword));
+          }
+          await tx
+            .update(userAccounts)
+            .set(accUpdates)
+            .where(eq(userAccounts.id, acc.id));
+        }
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "UPDATE_EMPLOYEE_MASTER",
+          targetEntity: "employees",
+          targetIdentifier: existing.spNumber,
+          beforeSnapshot: JSON.stringify({
+            fullName: existing.fullName,
+            department: existing.department,
+            designation: existing.designation,
+            defaultShift: existing.defaultShift,
+          }),
+          afterSnapshot: JSON.stringify({
+            fullName,
+            department,
+            designation,
+            defaultShift,
+            accountStatus: body.accountStatus,
+            passwordReset: Boolean(body.resetPassword),
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Updated ${fullName} (${existing.spNumber}).`,
+      });
+    }
+
+    // 7. SOFT-DEACTIVATE EMPLOYEE (NEVER HARD DELETE)
+    if (action === "REMOVE_EMPLOYEE") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      if (!spNumber) {
+        return NextResponse.json(
+          { error: "SP Number is required." },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (!emp) {
+        return NextResponse.json(
+          { error: `Employee ${spNumber} not found.` },
+          { status: 404 }
+        );
+      }
+      if (!emp.isMasterActive) {
+        return NextResponse.json(
+          { error: `${emp.fullName} (${spNumber}) is already deactivated.` },
+          { status: 409 }
+        );
+      }
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(employees)
+          .set({ isMasterActive: false, updatedAt: new Date() })
+          .where(eq(employees.id, emp.id));
+
+        await tx
+          .update(userAccounts)
+          .set({ accountStatus: "DEACTIVATED", updatedAt: new Date() })
+          .where(eq(userAccounts.spNumber, spNumber));
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "REMOVE_EMPLOYEE",
+          targetEntity: "employees",
+          targetIdentifier: spNumber,
+          beforeSnapshot: JSON.stringify({ isMasterActive: true }),
+          afterSnapshot: JSON.stringify({ isMasterActive: false }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Soft-deactivated ${emp.fullName} (${spNumber}). All attendance & audit history preserved.`,
+      });
+    }
+
+    // 8. ASSIGN SHIFT
+    if (action === "ASSIGN_SHIFT") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const shiftCode = String(body.shiftCode || "A").trim().toUpperCase();
+      const dutyDate = String(body.dutyDate || nowIst.dateStr).trim();
+      const notes =
+        String(body.notes || "").trim() || "Assigned via Admin Shift Manager";
+
+      if (!SHIFT_DEFINITIONS[shiftCode]) {
+        return NextResponse.json(
+          { error: `Invalid shift code "${shiftCode}".` },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (!emp) {
+        return NextResponse.json(
+          { error: "Employee not found." },
+          { status: 404 }
+        );
+      }
+
+      const shiftTiming = SHIFT_DEFINITIONS[shiftCode].timing;
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(employees)
+          .set({ defaultShift: shiftCode, updatedAt: new Date() })
+          .where(eq(employees.id, emp.id));
+
+        await tx.insert(shiftAssignments).values({
+          spNumber,
+          employeeId: emp.id,
+          dutyDate,
+          shiftCode,
+          shiftTiming,
+          assignedBy: adminUsername,
+          notes,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "SHIFT_ASSIGNMENT_UPDATED",
+          targetEntity: "shift_assignments",
+          targetIdentifier: `${spNumber}:${dutyDate}`,
+          afterSnapshot: JSON.stringify({ spNumber, dutyDate, shiftCode, shiftTiming }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Assigned Shift ${shiftCode} (${shiftTiming}) to ${emp.fullName} (${spNumber}).`,
+      });
+    }
+
+    // 9. UPLOAD / REPLACE SAFETY PASS IMAGE
+    if (action === "UPLOAD_SAFETY_PASS") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const passImageData = String(body.passImageData || "");
+
+      if (!isValidImageDataUrl(passImageData, ["jpeg", "jpg", "png", "webp"])) {
+        return NextResponse.json(
+          { error: "Safety Pass must be a valid JPG, PNG, or WEBP image." },
+          { status: 400 }
+        );
+      }
+      if (passImageData.length > 7_500_000) {
+        return NextResponse.json(
+          { error: "Safety Pass image exceeds 5 MB limit." },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (!emp) {
+        return NextResponse.json(
+          { error: `Employee ${spNumber} not found.` },
+          { status: 404 }
+        );
+      }
+
+      await uploadPrivateImageIfConfigured({
+        bucket: "safety-passes",
+        path: `${spNumber}/safety-pass.jpg`,
+        dataUrl: passImageData,
+      });
+
+      await db.transaction(async (tx) => {
+        await tx
+          .insert(safetyPasses)
+          .values({
+            spNumber: emp.spNumber,
+            employeeId: emp.id,
+            passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
+            issueDate: nowIst.dateStr,
+            expiryDate: String(body.expiryDate || "2028-12-31"),
+            hazardClearanceLevel: String(
+              body.hazardClearanceLevel || "LEVEL-4 PLANT SAFETY CLEARANCE"
+            ),
+            passImageData,
+            issuedByAdmin: adminUsername,
+            isActive: true,
+          })
+          .onConflictDoUpdate({
+            target: safetyPasses.spNumber,
+            set: {
+              passImageData,
+              issuedByAdmin: adminUsername,
+              isActive: true,
+              updatedAt: new Date(),
+            },
+          });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "SAFETY_PASS_UPDATED",
+          targetEntity: "safety_passes",
+          targetIdentifier: spNumber,
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Safety Pass updated for ${emp.fullName} (${spNumber}).`,
+      });
+    }
+
+    // 10. LINK ADMIN TO THEIR OWN EMPLOYEE RECORD
+    if (action === "LINK_ADMIN_EMPLOYEE") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      if (!spNumber) {
+        return NextResponse.json(
+          { error: "SP Number is required to link your employee profile." },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(
+          and(eq(employees.spNumber, spNumber), eq(employees.isMasterActive, true))
+        );
+
+      if (!emp) {
+        return NextResponse.json(
+          { error: `Active employee ${spNumber} not found.` },
+          { status: 404 }
+        );
+      }
+
+      await db
+        .update(adminUsers)
+        .set({ employeeId: emp.id, spNumber: emp.spNumber })
+        .where(eq(adminUsers.username, adminUsername));
+
+      await db.insert(auditLogs).values({
+        actorRole: "ADMIN",
+        actorIdentifier: adminUsername,
+        actionType: "LINK_ADMIN_EMPLOYEE",
+        targetEntity: "admin_users",
+        targetIdentifier: adminUsername,
+        afterSnapshot: JSON.stringify({ linkedSpNumber: emp.spNumber }),
+        timestampIst: nowIst.isoIst,
+      });
+
+      return NextResponse.json({
+        success: true,
+        linkedEmployee: emp,
+        message: `Linked Admin ${adminUsername} to employee ${emp.fullName} (${emp.spNumber}).`,
+      });
+    }
+
+    // 11. IMPORT MASTER DATA FROM EXCEL
+    if (action === "IMPORT_MASTER_EXCEL") {
+      const fileName = String(body.fileName || "excel-upload").slice(0, 120);
+      const records = Array.isArray(body.records) ? body.records : [];
+      if (records.length === 0 || records.length > 2000) {
+        return NextResponse.json(
+          { error: "Provide between 1 and 2000 employee records to import." },
+          { status: 400 }
+        );
+      }
+
+      const imported: string[] = [];
+      const reactivated: string[] = [];
+      const skipped: { spNumber: string; reason: string }[] = [];
+
+      await db.transaction(async (tx) => {
+        const existingEmps = await tx.select().from(employees);
+        const existingBySp = new Map(existingEmps.map((e) => [e.spNumber, e]));
+        const seen = new Set<string>();
+
+        for (const raw of records) {
+          const spNumber = String(raw?.spNumber || "")
+            .trim()
+            .toUpperCase()
+            .replace(/\s+/g, "");
+          const fullName = String(raw?.fullName || "").trim();
+          const department = String(raw?.department || "").trim();
+          const designation = String(raw?.designation || "").trim();
+          const phoneNumber = String(raw?.phoneNumber || "").replace(/[^\d]/g, "");
+          const defaultShift = String(raw?.defaultShift || "")
+            .trim()
+            .toUpperCase();
+
+          if (!spNumber || !fullName || !designation) {
+            skipped.push({
+              spNumber: spNumber || "(blank)",
+              reason: "Missing SP Number, Name, or Designation",
+            });
+            continue;
+          }
+          if (seen.has(spNumber)) {
+            skipped.push({ spNumber, reason: "Duplicate in file" });
+            continue;
+          }
+          seen.add(spNumber);
+
+          const existing = existingBySp.get(spNumber);
+          if (existing && existing.isMasterActive) {
+            skipped.push({ spNumber, reason: "Already active in Master" });
+            continue;
+          }
+
+          if (existing && !existing.isMasterActive) {
+            await tx
+              .update(employees)
+              .set({
+                isMasterActive: true,
+                fullName,
+                designation,
+                ...(department ? { department } : {}),
+                ...(phoneNumber ? { phoneNumber } : {}),
+                ...(SHIFT_DEFINITIONS[defaultShift] ? { defaultShift } : {}),
+                updatedAt: new Date(),
+              })
+              .where(eq(employees.id, existing.id));
+            reactivated.push(`${fullName} (${spNumber})`);
+            continue;
+          }
+
+          const newDept = department || "Operations Division";
+          const newShift = SHIFT_DEFINITIONS[defaultShift] ? defaultShift : "A";
+          const avatar = generateEmployeeAvatarSvg(fullName, spNumber);
+          const [created] = await tx
+            .insert(employees)
+            .values({
+              spNumber,
+              fullName,
+              department: newDept,
+              designation,
+              phoneNumber: phoneNumber || null,
+              defaultShift: newShift,
+              profilePhotoUrl: avatar,
+              isMasterActive: true,
+            })
+            .returning();
+
+          const passNo = `SP-PASS-${spNumber.slice(-4)}`;
+          await tx.insert(safetyPasses).values({
+            spNumber,
+            employeeId: created.id,
+            passNumber: passNo,
+            issueDate: nowIst.dateStr,
+            expiryDate: "2028-12-31",
+            hazardClearanceLevel: "LEVEL-4 PLANT SAFETY CLEARANCE",
+            passImageData: generateSafetyPassSvg({
+              fullName,
+              spNumber,
+              department: newDept,
+              designation,
+              passNumber: passNo,
+              issueDate: nowIst.displayDate,
+              expiryDate: "31-12-2028",
+              hazardLevel: "LEVEL-4 PLANT SAFETY CLEARANCE",
+            }),
+            issuedByAdmin: adminUsername,
+            isActive: true,
+          });
+          imported.push(`${fullName} (${spNumber})`);
+        }
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "MASTER_EXCEL_IMPORTED",
+          targetEntity: "employees",
+          targetIdentifier: fileName,
+          afterSnapshot: JSON.stringify({
+            imported: imported.length,
+            reactivated: reactivated.length,
+            skipped: skipped.length,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        imported,
+        reactivated,
+        skipped,
+        message: `Import complete: ${imported.length} added, ${reactivated.length} reactivated, ${skipped.length} skipped.`,
+      });
+    }
+
+    return NextResponse.json({ error: "Unknown admin action." }, { status: 400 });
+  } catch (error) {
+    console.error("[Admin POST] Error:", error);
+    return NextResponse.json(
+      { error: "Administrator operation failed." },
+      { status: 500 }
+    );
+  }
+}

@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --canvas-bg: #f1f5f9;
+  --glass-bg: rgba(255, 255, 255, 0.78);
+  --glass-border: rgba(148, 163, 184, 0.28);
+  --glass-shadow: 0 12px 40px -12px rgba(15, 23, 42, 0.12);
+}
+
+.dark {
+  --canvas-bg: #070d19;
+  --glass-bg: rgba(15, 23, 42, 0.72);
+  --glass-border: rgba(148, 163, 184, 0.16);
+  --glass-shadow: 0 16px 48px -12px rgba(0, 0, 0, 0.55);
+}
+
+html,
+body {
+  max-width: 100%;
+  overflow-x: hidden;
+  background-color: var(--canvas-bg);
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Soft Ambient Floating Mesh Background */
+.dms-ambient-bg {
+  background-color: var(--canvas-bg);
+  background-image:
+    radial-gradient(at 12% 8%, rgba(14, 165, 233, 0.14) 0px, transparent 48%),
+    radial-gradient(at 88% 12%, rgba(99, 102, 241, 0.14) 0px, transparent 46%),
+    radial-gradient(at 50% 92%, rgba(20, 184, 166, 0.11) 0px, transparent 52%);
+  background-attachment: fixed;
+}
+
+.dark .dms-ambient-bg {
+  background-image:
+    radial-gradient(at 12% 8%, rgba(14, 165, 233, 0.16) 0px, transparent 50%),
+    radial-gradient(at 88% 10%, rgba(99, 102, 241, 0.18) 0px, transparent 48%),
+    radial-gradient(at 50% 95%, rgba(20, 184, 166, 0.12) 0px, transparent 50%);
+}
+
+/* Floating Glass Card */
+.glass-card {
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+}
+
+/* Floating Bottom Dock */
+.floating-dock {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  box-shadow: 0 18px 45px -10px rgba(15, 23, 42, 0.22);
+}
+
+.dark .floating-dock {
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  box-shadow: 0 20px 50px -10px rgba(0, 0, 0, 0.65);
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 0.75rem);
+}
