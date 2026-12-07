@@ -1,0 +1,735 @@
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import {
+  adminUsers,
+  auditLogs,
+  employees,
+  faceProfiles,
+  safetyPasses,
+  userAccounts,
+} from "@/db/schema";
+import { ensureAdminBootstrapped } from "@/lib/bootstrap";
+import { resolveAdminEmployee } from "@/lib/admin-employee";
+import { uploadPrivateImageIfConfigured } from "@/lib/supabase";
+import {
+  getNowIST,
+  hashPassword,
+  isValidImageDataUrl,
+  parseFaceDescriptor,
+  SESSION_COOKIE,
+  signSessionToken,
+  verifyPassword,
+  verifySessionToken,
+} from "@/lib/duty-utils";
+import { eq } from "drizzle-orm";
+
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX = 20;
+const rateBuckets = new Map<string, number[]>();
+
+function isRateLimited(req: NextRequest, action: string): boolean {
+  const ip =
+    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    req.headers.get("x-real-ip") ||
+    "unknown";
+  const key = `${action}:${ip}`;
+  const now = Date.now();
+  const recent = (rateBuckets.get(key) || []).filter(
+    (ts) => now - ts < RATE_WINDOW_MS
+  );
+  if (recent.length >= RATE_MAX) {
+    rateBuckets.set(key, recent);
+    return true;
+  }
+  recent.push(now);
+  rateBuckets.set(key, recent);
+  return false;
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    await ensureAdminBootstrapped();
+    const token = req.cookies.get(SESSION_COOKIE)?.value;
+    const session = verifySessionToken(token);
+
+    if (!session) {
+      return NextResponse.json({ authenticated: false, session: null });
+    }
+
+    if (session.role === "ADMIN") {
+      const [admin] = await db
+        .select()
+        .from(adminUsers)
+        .where(eq(adminUsers.username, session.identifier));
+
+      if (!admin) {
+        const res = NextResponse.json({ authenticated: false, session: null });
+        res.cookies.delete(SESSION_COOKIE);
+        return res;
+      }
+
+      const { linkedEmployee, linkedSpNumber } = await resolveAdminEmployee(
+        admin.username
+      );
+
+      return NextResponse.json({
+        authenticated: true,
+        session: {
+          role: "ADMIN",
+          identifier: admin.username,
+          name: admin.fullName,
+          adminRole: admin.role,
+          lastLoginAt: admin.lastLoginAt,
+          linkedSpNumber,
+        },
+        linkedEmployee,
+      });
+    }
+
+    const [emp] = await db
+      .select()
+      .from(employees)
+      .where(eq(employees.spNumber, session.identifier));
+
+    const [account] = await db
+      .select()
+      .from(userAccounts)
+      .where(eq(userAccounts.spNumber, session.identifier));
+
+    if (
+      !emp ||
+      !account ||
+      !emp.isMasterActive ||
+      account.accountStatus === "DEACTIVATED" ||
+      account.accountStatus === "REJECTED"
+    ) {
+      const blocked = NextResponse.json({
+        authenticated: false,
+        session: null,
+      });
+      blocked.cookies.delete(SESSION_COOKIE);
+      return blocked;
+    }
+
+    const [[pass], [face]] = await Promise.all([
+      db
+        .select()
+        .from(safetyPasses)
+        .where(eq(safetyPasses.spNumber, session.identifier)),
+      db
+        .select({ id: faceProfiles.id })
+        .from(faceProfiles)
+        .where(eq(faceProfiles.spNumber, session.identifier)),
+    ]);
+
+    return NextResponse.json({
+      authenticated: true,
+      session: {
+        role: "EMPLOYEE",
+        identifier: emp.spNumber,
+        name: emp.fullName,
+      },
+      employee: {
+        ...emp,
+        phoneNumber: account.phoneNumber || emp.phoneNumber,
+        accountStatus: account.accountStatus,
+        lastLoginAt: account.lastLoginAt,
+      },
+      safetyPass: pass || null,
+      hasFaceProfile: Boolean(face),
+    });
+  } catch (error) {
+    console.error("[Auth GET] Error:", error);
+    return NextResponse.json(
+      { authenticated: false, error: "Session verification failed." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    await ensureAdminBootstrapped();
+    const body = await req.json();
+    const action = String(body.action || "");
+    const nowIst = getNowIST();
+
+    if (
+      ["EMPLOYEE_LOGIN", "ADMIN_LOGIN", "FORGOT_PASSWORD", "REGISTER"].includes(
+        action
+      ) &&
+      isRateLimited(req, action)
+    ) {
+      return NextResponse.json(
+        { error: "Too many attempts. Please wait a minute and try again." },
+        { status: 429 }
+      );
+    }
+
+    if (action === "LOGOUT") {
+      const res = NextResponse.json({
+        success: true,
+        message: "Signed out successfully.",
+      });
+      res.cookies.delete(SESSION_COOKIE);
+      return res;
+    }
+
+    if (action === "REGISTER") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const phoneNumber = String(body.phoneNumber || "").replace(/[^\d]/g, "");
+      const password = String(body.password || "");
+      const confirmPassword = String(body.confirmPassword || "");
+      const facePhotoData = String(body.facePhotoData || "");
+      const parsedDescriptor = parseFaceDescriptor(body.faceDescriptor);
+      const requireAdminApproval = body.requireAdminApproval !== false;
+
+      if (!spNumber) {
+        return NextResponse.json(
+          { error: "SP Number is required." },
+          { status: 400 }
+        );
+      }
+      if (!/^\d{10,15}$/.test(phoneNumber)) {
+        return NextResponse.json(
+          { error: "Please enter a valid 10–15 digit phone number." },
+          { status: 400 }
+        );
+      }
+      if (password.length < 6) {
+        return NextResponse.json(
+          { error: "Password must be at least 6 characters long." },
+          { status: 400 }
+        );
+      }
+      if (password !== confirmPassword) {
+        return NextResponse.json(
+          { error: "Password and Confirm Password do not match." },
+          { status: 400 }
+        );
+      }
+      if (
+        !facePhotoData ||
+        !isValidImageDataUrl(facePhotoData, ["png", "jpeg", "jpg", "webp"])
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "Face capture is mandatory. Please capture a valid reference photo.",
+          },
+          { status: 400 }
+        );
+      }
+      if (facePhotoData.length > 7_500_000) {
+        return NextResponse.json(
+          { error: "Captured face image exceeds maximum 5 MB size." },
+          { status: 400 }
+        );
+      }
+      if (!parsedDescriptor) {
+        return NextResponse.json(
+          {
+            error:
+              "Valid face descriptor could not be extracted. Please recapture your face.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const [masterEmp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (!masterEmp) {
+        return NextResponse.json(
+          {
+            error: `SP Number ${spNumber} was not found in the authorized Employee Master.`,
+          },
+          { status: 404 }
+        );
+      }
+      if (!masterEmp.isMasterActive) {
+        return NextResponse.json(
+          {
+            error:
+              "This employee record is inactive. Please contact the Administrator.",
+          },
+          { status: 403 }
+        );
+      }
+
+      const [existingAcc] = await db
+        .select()
+        .from(userAccounts)
+        .where(eq(userAccounts.spNumber, spNumber));
+
+      if (existingAcc) {
+        return NextResponse.json(
+          {
+            error: `SP Number ${spNumber} (${masterEmp.fullName}) is already registered.`,
+          },
+          { status: 409 }
+        );
+      }
+
+      const initialStatus = requireAdminApproval
+        ? "PENDING_APPROVAL"
+        : "ACTIVE";
+
+      await uploadPrivateImageIfConfigured({
+        bucket: "face-profiles",
+        path: `${spNumber}/reference.png`,
+        dataUrl: facePhotoData,
+      });
+
+      await db.transaction(async (tx) => {
+        await tx.insert(userAccounts).values({
+          employeeId: masterEmp.id,
+          spNumber,
+          phoneNumber,
+          passwordHash: hashPassword(password),
+          accountStatus: initialStatus,
+          approvedBy: initialStatus === "ACTIVE" ? "AUTO_VERIFIED_MASTER" : null,
+          approvedAt: initialStatus === "ACTIVE" ? nowIst.isoIst : null,
+          lastLoginAt: null,
+        });
+
+        await tx
+          .insert(faceProfiles)
+          .values({
+            spNumber,
+            employeeId: masterEmp.id,
+            referencePhotoData: facePhotoData,
+            faceDescriptor: JSON.stringify(parsedDescriptor),
+            captureDevice: String(body.captureDevice || "Web / Android Camera").slice(
+              0,
+              100
+            ),
+            verifiedStatus: "VERIFIED",
+          })
+          .onConflictDoUpdate({
+            target: faceProfiles.spNumber,
+            set: {
+              referencePhotoData: facePhotoData,
+              faceDescriptor: JSON.stringify(parsedDescriptor),
+              verifiedStatus: "VERIFIED",
+              updatedAt: new Date(),
+            },
+          });
+
+        await tx
+          .update(employees)
+          .set({
+            phoneNumber,
+            profilePhotoUrl: facePhotoData,
+            updatedAt: new Date(),
+          })
+          .where(eq(employees.id, masterEmp.id));
+
+        await tx.insert(auditLogs).values({
+          actorRole: "EMPLOYEE",
+          actorIdentifier: spNumber,
+          actionType: "EMPLOYEE_REGISTRATION",
+          targetEntity: "user_accounts",
+          targetIdentifier: spNumber,
+          afterSnapshot: JSON.stringify({
+            fullName: masterEmp.fullName,
+            accountStatus: initialStatus,
+            faceEnrolled: true,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        accountStatus: initialStatus,
+        employeeName: masterEmp.fullName,
+        spNumber,
+        message:
+          initialStatus === "PENDING_APPROVAL"
+            ? `Registration submitted for ${masterEmp.fullName} (${spNumber}). Pending Administrator approval.`
+            : `Registration activated for ${masterEmp.fullName} (${spNumber}). You may now log in.`,
+      });
+    }
+
+    if (action === "EMPLOYEE_LOGIN") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const password = String(body.password || "");
+
+      if (!spNumber || !password) {
+        return NextResponse.json(
+          { error: "SP Number and Password are required." },
+          { status: 400 }
+        );
+      }
+
+      const [account] = await db
+        .select()
+        .from(userAccounts)
+        .where(eq(userAccounts.spNumber, spNumber));
+
+      if (!account || !verifyPassword(password, account.passwordHash)) {
+        return NextResponse.json(
+          { error: "Invalid SP Number or Password." },
+          { status: 401 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (!emp || !emp.isMasterActive) {
+        return NextResponse.json(
+          { error: "Your employee record is inactive. Contact the Administrator." },
+          { status: 403 }
+        );
+      }
+
+      if (account.accountStatus === "PENDING_APPROVAL") {
+        return NextResponse.json(
+          {
+            error:
+              "Your registration is Pending Administrator Approval. Please wait for approval before logging in.",
+          },
+          { status: 403 }
+        );
+      }
+
+      if (
+        account.accountStatus === "DEACTIVATED" ||
+        account.accountStatus === "REJECTED"
+      ) {
+        return NextResponse.json(
+          {
+            error: `Your account is ${account.accountStatus}. Please contact the Administrator.`,
+          },
+          { status: 403 }
+        );
+      }
+
+      await db
+        .update(userAccounts)
+        .set({ lastLoginAt: nowIst.isoIst, updatedAt: new Date() })
+        .where(eq(userAccounts.id, account.id));
+
+      const token = signSessionToken({
+        role: "EMPLOYEE",
+        identifier: spNumber,
+        name: emp.fullName,
+      });
+
+      const res = NextResponse.json({
+        success: true,
+        role: "EMPLOYEE",
+        spNumber,
+        fullName: emp.fullName,
+      });
+
+      res.cookies.set(SESSION_COOKIE, token, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        path: "/",
+        sameSite: "lax",
+        maxAge: 60 * 60 * 24 * 5,
+      });
+
+      return res;
+    }
+
+    if (action === "ADMIN_LOGIN") {
+      const username = String(body.username || "").trim().toUpperCase();
+      const password = String(body.password || "");
+
+      if (!username || !password) {
+        return NextResponse.json(
+          { error: "Admin username and password are required." },
+          { status: 400 }
+        );
+      }
+
+      const [admin] = await db
+        .select()
+        .from(adminUsers)
+        .where(eq(adminUsers.username, username));
+
+      if (!admin || !verifyPassword(password, admin.passwordHash)) {
+        return NextResponse.json(
+          { error: "Invalid administrator credentials." },
+          { status: 401 }
+        );
+      }
+
+      await db
+        .update(adminUsers)
+        .set({ lastLoginAt: nowIst.isoIst })
+        .where(eq(adminUsers.id, admin.id));
+
+      await db.insert(auditLogs).values({
+        actorRole: "ADMIN",
+        actorIdentifier: admin.username,
+        actionType: "ADMIN_LOGIN_SUCCESS",
+        targetEntity: "admin_users",
+        targetIdentifier: admin.username,
+        timestampIst: nowIst.isoIst,
+      });
+
+      const { linkedEmployee, linkedSpNumber } = await resolveAdminEmployee(
+        admin.username
+      );
+
+      const token = signSessionToken({
+        role: "ADMIN",
+        identifier: admin.username,
+        name: admin.fullName,
+      });
+
+      const res = NextResponse.json({
+        success: true,
+        role: "ADMIN",
+        username: admin.username,
+        fullName: admin.fullName,
+        linkedSpNumber,
+        linkedEmployee,
+      });
+
+      res.cookies.set(SESSION_COOKIE, token, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        path: "/",
+        sameSite: "lax",
+        maxAge: 60 * 60 * 24 * 5,
+      });
+
+      return res;
+    }
+
+    if (action === "FORGOT_PASSWORD") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const phoneNumber = String(body.phoneNumber || "").replace(/[^\d]/g, "");
+      const newPassword = String(body.newPassword || "");
+
+      if (!spNumber || !phoneNumber || newPassword.length < 6) {
+        return NextResponse.json(
+          {
+            error:
+              "Provide your SP Number, registered Phone Number, and a new password (min 6 chars).",
+          },
+          { status: 400 }
+        );
+      }
+
+      const [account] = await db
+        .select()
+        .from(userAccounts)
+        .where(eq(userAccounts.spNumber, spNumber));
+
+      if (!account || account.phoneNumber !== phoneNumber) {
+        return NextResponse.json(
+          {
+            error:
+              "Verification failed: SP Number and registered phone number do not match.",
+          },
+          { status: 400 }
+        );
+      }
+
+      if (
+        account.accountStatus === "DEACTIVATED" ||
+        account.accountStatus === "REJECTED"
+      ) {
+        return NextResponse.json(
+          {
+            error: `Your account is ${account.accountStatus}. Contact the Administrator.`,
+          },
+          { status: 403 }
+        );
+      }
+
+      await db
+        .update(userAccounts)
+        .set({ passwordHash: hashPassword(newPassword), updatedAt: new Date() })
+        .where(eq(userAccounts.id, account.id));
+
+      await db.insert(auditLogs).values({
+        actorRole: "EMPLOYEE",
+        actorIdentifier: spNumber,
+        actionType: "SELF_PASSWORD_RESET",
+        targetEntity: "user_accounts",
+        targetIdentifier: spNumber,
+        timestampIst: nowIst.isoIst,
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: "Password updated successfully. You may now sign in.",
+      });
+    }
+
+    if (action === "UPDATE_PROFILE_PHOTO") {
+      const token = req.cookies.get(SESSION_COOKIE)?.value;
+      const session = verifySessionToken(token);
+      if (!session) {
+        return NextResponse.json(
+          { error: "Unauthorized: Sign in to update profile photograph." },
+          { status: 401 }
+        );
+      }
+
+      let targetSp = session.identifier;
+      if (session.role === "ADMIN") {
+        const requestedSp = String(body.spNumber || "").trim().toUpperCase();
+        if (requestedSp) {
+          targetSp = requestedSp;
+        } else {
+          const { linkedSpNumber } = await resolveAdminEmployee(
+            session.identifier
+          );
+          targetSp = linkedSpNumber || "";
+        }
+      }
+
+      const profilePhotoUrl = String(body.profilePhotoUrl || "");
+      if (!targetSp || !profilePhotoUrl) {
+        return NextResponse.json(
+          { error: "Target employee and photograph data are required." },
+          { status: 400 }
+        );
+      }
+      if (
+        !isValidImageDataUrl(profilePhotoUrl, [
+          "png",
+          "jpeg",
+          "jpg",
+          "webp",
+          "gif",
+        ])
+      ) {
+        return NextResponse.json(
+          { error: "Photograph must be PNG, JPG, WEBP, or GIF." },
+          { status: 400 }
+        );
+      }
+      if (profilePhotoUrl.length > 7_500_000) {
+        return NextResponse.json(
+          { error: "Photograph exceeds maximum 5 MB limit." },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, targetSp));
+
+      if (!emp || !emp.isMasterActive) {
+        return NextResponse.json(
+          { error: "Active employee record not found." },
+          { status: 404 }
+        );
+      }
+
+      await uploadPrivateImageIfConfigured({
+        bucket: "profile-photos",
+        path: `${targetSp}/avatar.png`,
+        dataUrl: profilePhotoUrl,
+      });
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(employees)
+          .set({ profilePhotoUrl, updatedAt: new Date() })
+          .where(eq(employees.id, emp.id));
+
+        await tx
+          .update(faceProfiles)
+          .set({ referencePhotoData: profilePhotoUrl, updatedAt: new Date() })
+          .where(eq(faceProfiles.spNumber, targetSp));
+
+        await tx.insert(auditLogs).values({
+          actorRole: session.role,
+          actorIdentifier: session.identifier,
+          actionType: "UPDATE_PROFILE_PHOTO",
+          targetEntity: "employees",
+          targetIdentifier: targetSp,
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: "Profile photograph updated successfully.",
+      });
+    }
+
+    if (action === "UPDATE_PROFILE") {
+      const token = req.cookies.get(SESSION_COOKIE)?.value;
+      const session = verifySessionToken(token);
+      if (!session || session.role !== "EMPLOYEE") {
+        return NextResponse.json(
+          { error: "Unauthorized: Employee session required." },
+          { status: 401 }
+        );
+      }
+
+      const phoneNumber = String(body.phoneNumber || "").replace(/[^\d]/g, "");
+      if (!/^\d{10,15}$/.test(phoneNumber)) {
+        return NextResponse.json(
+          { error: "Phone number must be 10–15 digits." },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, session.identifier));
+
+      if (!emp || !emp.isMasterActive) {
+        return NextResponse.json(
+          { error: "Active employee record not found." },
+          { status: 404 }
+        );
+      }
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(employees)
+          .set({ phoneNumber, updatedAt: new Date() })
+          .where(eq(employees.id, emp.id));
+
+        await tx
+          .update(userAccounts)
+          .set({ phoneNumber, updatedAt: new Date() })
+          .where(eq(userAccounts.spNumber, session.identifier));
+
+        await tx.insert(auditLogs).values({
+          actorRole: "EMPLOYEE",
+          actorIdentifier: session.identifier,
+          actionType: "UPDATE_SELF_PHONE",
+          targetEntity: "employees",
+          targetIdentifier: session.identifier,
+          beforeSnapshot: JSON.stringify({ phoneNumber: emp.phoneNumber }),
+          afterSnapshot: JSON.stringify({ phoneNumber }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: "Phone number updated successfully.",
+      });
+    }
+
+    return NextResponse.json({ error: "Unsupported action." }, { status: 400 });
+  } catch (error) {
+    console.error("[Auth POST] Error:", error);
+    return NextResponse.json(
+      { error: "Authentication service error." },
+      { status: 500 }
+    );
+  }
+}
