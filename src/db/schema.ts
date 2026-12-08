@@ -4,6 +4,7 @@ import {
   text,
   integer,
   boolean,
+  numeric,
   timestamp,
   uniqueIndex,
   index,
@@ -16,11 +17,14 @@ export const employees = pgTable(
     id: serial("id").primaryKey(),
     spNumber: text("sp_number").notNull().unique(),
     fullName: text("full_name").notNull(),
-    department: text("department").notNull().default("Operations Division"),
+    department: text("department").notNull().default("DISPATCH"),
     designation: text("designation").notNull(),
+    skillMatrix: text("skill_matrix").notNull().default("SEMISKILLED"), // SKILLED | SEMISKILLED | UNSKILLED
+    uanNumber: text("uan_number"),
+    esicNumber: text("esic_number"),
     phoneNumber: text("phone_number"),
     defaultShift: text("default_shift").notNull().default("A"), // A | B | C | G | OFF | LEAVE
-    profilePhotoUrl: text("profile_photo_url"),
+    profilePhotoUrl: text("profile_photo_url"), // DP ONLY — strictly separate from face_profiles
     isMasterActive: boolean("is_master_active").notNull().default(true),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
@@ -29,6 +33,7 @@ export const employees = pgTable(
     uniqueIndex("employees_sp_number_idx").on(table.spNumber),
     index("employees_active_idx").on(table.isMasterActive),
     index("employees_designation_idx").on(table.designation),
+    index("employees_skill_matrix_idx").on(table.skillMatrix),
   ]
 );
 
@@ -56,7 +61,7 @@ export const userAccounts = pgTable(
   ]
 );
 
-// 3. FaceProfiles (Biometric Reference Photo & Normalized Feature Vector)
+// 3. FaceProfiles (Biometric Reference Photo & Normalized Feature Vector — STRICTLY SEPARATE FROM DP)
 export const faceProfiles = pgTable(
   "face_profiles",
   {
@@ -116,8 +121,10 @@ export const dutyEntries = pgTable(
     dutyInFaceScore: text("duty_in_face_score"),
     dutyOutTime: text("duty_out_time"),
     dutyOutTimestamp: text("duty_out_timestamp"),
-    dutyOutMethod: text("duty_out_method"), // FACE_RECOGNITION | SP_NUMBER_PUNCH | ADMIN_ENTRY
+    dutyOutMethod: text("duty_out_method"), // FACE_RECOGNITION | SP_NUMBER_PUNCH | AUTO_PUNCH_OUT | ADMIN_ENTRY
     dutyOutFaceScore: text("duty_out_face_score"),
+    isAutoPunchOut: boolean("is_auto_punch_out").notNull().default(false),
+    autoPunchOutAt: text("auto_punch_out_at"),
     approvalStatus: text("approval_status").notNull().default("PENDING"), // PENDING | APPROVED | REJECTED
     approvedBy: text("approved_by"),
     approvedAt: text("approved_at"),
@@ -152,6 +159,7 @@ export const approvedAttendance = pgTable(
     dutyInTime: text("duty_in_time").notNull(),
     dutyOutTime: text("duty_out_time").notNull(),
     isOvernightShift: boolean("is_overnight_shift").notNull().default(false),
+    isAutoPunchOut: boolean("is_auto_punch_out").notNull().default(false),
     attendanceStatus: text("attendance_status").notNull(), // Present | OFF | Leave
     approvedBy: text("approved_by").notNull(),
     approvedAt: text("approved_at").notNull(),
@@ -290,5 +298,293 @@ export const auditLogs = pgTable(
   (table) => [
     index("audit_logs_actor_idx").on(table.actorIdentifier),
     index("audit_logs_action_idx").on(table.actionType),
+  ]
+);
+
+// 13. SalaryConfigs (Versioned Salary Rates & Allowances with Effective Dates)
+export const salaryConfigs = pgTable(
+  "salary_configs",
+  {
+    id: serial("id").primaryKey(),
+    effectiveFrom: text("effective_from").notNull(), // YYYY-MM-DD
+    isActive: boolean("is_active").notNull().default(true),
+    skilledDutyRate: numeric("skilled_duty_rate", { precision: 10, scale: 2 })
+      .notNull()
+      .default("491.00"),
+    semiskilledDutyRate: numeric("semiskilled_duty_rate", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("447.00"),
+    unskilledDutyRate: numeric("unskilled_duty_rate", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("406.00"),
+    skilledAttendBonus: numeric("skilled_attend_bonus", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("54.00"),
+    semiskilledAttendBonus: numeric("semiskilled_attend_bonus", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("52.00"),
+    unskilledAttendBonus: numeric("unskilled_attend_bonus", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("50.00"),
+    skilledFoodAllow: numeric("skilled_food_allow", { precision: 10, scale: 2 })
+      .notNull()
+      .default("40.00"),
+    semiskilledFoodAllow: numeric("semiskilled_food_allow", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("40.00"),
+    unskilledFoodAllow: numeric("unskilled_food_allow", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("40.00"),
+    skilledOtherAllow: numeric("skilled_other_allow", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("111.00"),
+    semiskilledOtherAllow: numeric("semiskilled_other_allow", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("105.00"),
+    unskilledOtherAllow: numeric("unskilled_other_allow", {
+      precision: 10,
+      scale: 2,
+    })
+      .notNull()
+      .default("98.00"),
+    pfPercent: numeric("pf_percent", { precision: 6, scale: 3 })
+      .notNull()
+      .default("12.000"),
+    esicPercent: numeric("esic_percent", { precision: 6, scale: 3 })
+      .notNull()
+      .default("0.750"),
+    defaultOtHours: numeric("default_ot_hours", { precision: 8, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    ptaxFormula: text("ptax_formula")
+      .notNull()
+      .default(
+        "IF(AND(T>=10000,T<20000),0,IF(AND(T>=20001,T<30000),100,IF(AND(T>=30001,T<50000),140,0)))"
+      ),
+    notes: text("notes"),
+    updatedBy: text("updated_by").notNull(),
+    updatedAtIst: text("updated_at_ist").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("salary_configs_active_idx").on(table.isActive),
+    index("salary_configs_effective_from_idx").on(table.effectiveFrom),
+  ]
+);
+
+// 14. MonthlySalaryAdjustments (Admin employee-wise OT, Advance, Leave, Holiday, Extra)
+export const monthlySalaryAdjustments = pgTable(
+  "monthly_salary_adjustments",
+  {
+    id: serial("id").primaryKey(),
+    spNumber: text("sp_number").notNull(),
+    employeeId: integer("employee_id").references(() => employees.id, {
+      onDelete: "restrict",
+    }),
+    salaryYear: integer("salary_year").notNull(),
+    salaryMonth: integer("salary_month").notNull(), // 1-12
+    otHours: numeric("ot_hours", { precision: 8, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    advanceAmount: numeric("advance_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    leaveAmount: numeric("leave_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    holidayAmount: numeric("holiday_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    extraAmount: numeric("extra_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    notes: text("notes"),
+    updatedBy: text("updated_by").notNull(),
+    updatedAtIst: text("updated_at_ist").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("monthly_salary_adj_sp_ym_uniq").on(
+      table.spNumber,
+      table.salaryYear,
+      table.salaryMonth
+    ),
+    index("monthly_salary_adj_ym_idx").on(table.salaryYear, table.salaryMonth),
+  ]
+);
+
+// 15. SalaryUploadBatches (Multi-sheet Excel Upload Audit & Totals)
+export const salaryUploadBatches = pgTable(
+  "salary_upload_batches",
+  {
+    id: serial("id").primaryKey(),
+    salaryYear: integer("salary_year").notNull(),
+    salaryMonth: integer("salary_month").notNull(), // 1-12
+    fileName: text("file_name").notNull(),
+    worksheetsJson: text("worksheets_json").notNull(),
+    khan1Count: integer("khan1_count").notNull().default(0),
+    khan2Count: integer("khan2_count").notNull().default(0),
+    totalRecords: integer("total_records").notNull().default(0),
+    totalGross: numeric("total_gross", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    totalDeduction: numeric("total_deduction", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    totalNet: numeric("total_net", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    status: text("status").notNull().default("IMPORTED"), // IMPORTED | SUPERSEDED
+    uploadedBy: text("uploaded_by").notNull(),
+    uploadedAtIst: text("uploaded_at_ist").notNull(),
+    notes: text("notes"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("salary_upload_batches_ym_idx").on(
+      table.salaryYear,
+      table.salaryMonth
+    ),
+  ]
+);
+
+// 16. MonthlySalaryRecords (Immutable Historical Monthly Payroll from KHAN1/KHAN2 Excel)
+export const monthlySalaryRecords = pgTable(
+  "monthly_salary_records",
+  {
+    id: serial("id").primaryKey(),
+    batchId: integer("batch_id")
+      .notNull()
+      .references(() => salaryUploadBatches.id, { onDelete: "restrict" }),
+    spNumber: text("sp_number").notNull(),
+    employeeId: integer("employee_id").references(() => employees.id, {
+      onDelete: "set null",
+    }),
+    salaryYear: integer("salary_year").notNull(),
+    salaryMonth: integer("salary_month").notNull(), // 1-12
+    sheetName: text("sheet_name").notNull(), // KHAN1 | KHAN2
+    excelRowNumber: integer("excel_row_number").notNull(),
+    serialNo: integer("serial_no"),
+    employeeName: text("employee_name").notNull(),
+    allowanceFlag: text("allowance_flag").notNull().default("YES"),
+    uanNumber: text("uan_number"),
+    esicNumber: text("esic_number"),
+    skillMatrix: text("skill_matrix").notNull(),
+    dutyAttend: numeric("duty_attend", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    otHours: numeric("ot_hours", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    dailyRate: numeric("daily_rate", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    otRate: numeric("ot_rate", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    basicPayment: numeric("basic_payment", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    otPayment: numeric("ot_payment", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    attendBonus: numeric("attend_bonus", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    foodAllow: numeric("food_allow", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    otherAllow: numeric("other_allow", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    leaveAmount: numeric("leave_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    holidayAmount: numeric("holiday_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    extraAmount: numeric("extra_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    grossPayment: numeric("gross_payment", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    pfAmount: numeric("pf_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    esicAmount: numeric("esic_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    ptaxAmount: numeric("ptax_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    advanceAmount: numeric("advance_amount", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    totalDeduction: numeric("total_deduction", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    netPayable: numeric("net_payable", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    attendBonusHeader: text("attend_bonus_header"),
+    foodAllowHeader: text("food_allow_header"),
+    otherAllowHeader: text("other_allow_header"),
+    isLocked: boolean("is_locked").notNull().default(true),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("monthly_salary_rec_sp_ym_uniq").on(
+      table.spNumber,
+      table.salaryYear,
+      table.salaryMonth
+    ),
+    index("monthly_salary_rec_ym_idx").on(table.salaryYear, table.salaryMonth),
+    index("monthly_salary_rec_batch_idx").on(table.batchId),
+  ]
+);
+
+// 17. ScheduleExecutions (Idempotent audit ledger for Vercel Schedules runs)
+export const scheduleExecutions = pgTable(
+  "schedule_executions",
+  {
+    id: serial("id").primaryKey(),
+    executionId: text("execution_id").notNull().unique(),
+    scheduleName: text("schedule_name").notNull(),
+    scheduledAt: text("scheduled_at").notNull(),
+    processedCount: integer("processed_count").notNull().default(0),
+    executedAtIst: text("executed_at_ist").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("schedule_executions_exec_id_idx").on(table.executionId),
   ]
 );

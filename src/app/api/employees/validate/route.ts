@@ -16,6 +16,7 @@ interface ValidateQueryRow {
   full_name: string;
   department: string;
   designation: string;
+  skill_matrix: string | null;
   phone_number: string | null;
   default_shift: string;
   is_master_active: boolean;
@@ -45,6 +46,7 @@ function mapDutyEntryRow(row: Record<string, unknown> | null) {
     dutyOutTimestamp: row.duty_out_timestamp,
     dutyOutMethod: row.duty_out_method,
     dutyOutFaceScore: row.duty_out_face_score,
+    isAutoPunchOut: Boolean(row.is_auto_punch_out),
     approvalStatus: row.approval_status,
     approvedBy: row.approved_by,
     approvedAt: row.approved_at,
@@ -82,6 +84,7 @@ export async function GET(req: NextRequest) {
         e.full_name,
         e.department,
         e.designation,
+        e.skill_matrix,
         e.phone_number,
         e.default_shift,
         e.is_master_active,
@@ -95,7 +98,7 @@ export async function GET(req: NextRequest) {
             SELECT id, sp_number, employee_id, employee_name, duty_date, shift_code,
                    scheduled_timing, duty_in_time, duty_in_timestamp, duty_in_method,
                    duty_in_face_score, duty_out_time, duty_out_timestamp, duty_out_method,
-                   duty_out_face_score, approval_status, approved_by, approved_at,
+                   duty_out_face_score, is_auto_punch_out, approval_status, approved_by, approved_at,
                    rejection_reason, remarks
             FROM duty_entries
             WHERE sp_number = e.sp_number
@@ -113,7 +116,7 @@ export async function GET(req: NextRequest) {
             SELECT id, sp_number, employee_id, employee_name, duty_date, shift_code,
                    scheduled_timing, duty_in_time, duty_in_timestamp, duty_in_method,
                    duty_in_face_score, duty_out_time, duty_out_timestamp, duty_out_method,
-                   duty_out_face_score, approval_status, approved_by, approved_at,
+                   duty_out_face_score, is_auto_punch_out, approval_status, approved_by, approved_at,
                    rejection_reason, remarks
             FROM duty_entries
             WHERE sp_number = e.sp_number
@@ -169,8 +172,9 @@ export async function GET(req: NextRequest) {
           id: row.id,
           spNumber: row.sp_number,
           fullName: row.full_name,
-          department: row.department,
+          department: row.department || "DISPATCH",
           designation: row.designation,
+          skillMatrix: row.skill_matrix || "UNSKILLED",
           ...(isAdmin ? { phoneNumber: row.phone_number } : {}),
           defaultShift: row.default_shift,
           scheduledTiming:

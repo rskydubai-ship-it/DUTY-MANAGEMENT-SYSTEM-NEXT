@@ -16,9 +16,9 @@ import {
 } from "@/db/schema";
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
+import { processOverdueAutoPunchOuts } from "@/lib/auto-punch-out";
 import { uploadPrivateImageIfConfigured } from "@/lib/supabase";
 import {
-  generateEmployeeAvatarSvg,
   generateSafetyPassSvg,
   getDayOfWeekFromDateStr,
   getNowIST,
@@ -29,7 +29,17 @@ import {
   SHIFT_DEFINITIONS,
   verifySessionToken,
 } from "@/lib/duty-utils";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
+
+const ALLOWED_SKILL_MATRICES = new Set(["SKILLED", "SEMISKILLED", "UNSKILLED"]);
+function normalizeSkillMatrix(value: unknown, fallback = "UNSKILLED"): string {
+  const clean = String(value || "").trim().toUpperCase();
+  if (ALLOWED_SKILL_MATRICES.has(clean)) return clean;
+  if (clean.includes("SEMI")) return "SEMISKILLED";
+  if (clean.includes("UN")) return "UNSKILLED";
+  if (clean.includes("SKILL")) return "SKILLED";
+  return fallback;
+}
 
 export const preferredRegion = "sin1";
 
@@ -56,6 +66,9 @@ export async function GET(req: NextRequest) {
     const safetyPassSp = (searchParams.get("safetyPassSp") || "")
       .trim()
       .toUpperCase();
+    const profilePhotoSp = (searchParams.get("profilePhotoSp") || "")
+      .trim()
+      .toUpperCase();
 
     // Fast on-demand single Safety Pass image fetch (avoids transferring
     // megabytes of pass_image_data for every employee on initial Admin load)
@@ -66,6 +79,27 @@ export async function GET(req: NextRequest) {
         .where(eq(safetyPasses.spNumber, safetyPassSp));
       return NextResponse.json(
         { safetyPass: pass || null },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    // Fast on-demand single Profile Photo (DP) fetch — strictly reads ONLY
+    // `employees.profile_photo_url` (NEVER `face_profiles.reference_photo_data`)
+    if (profilePhotoSp) {
+      const [emp] = await db
+        .select({
+          spNumber: employees.spNumber,
+          fullName: employees.fullName,
+          profilePhotoUrl: employees.profilePhotoUrl,
+        })
+        .from(employees)
+        .where(eq(employees.spNumber, profilePhotoSp));
+      return NextResponse.json(
+        {
+          spNumber: emp?.spNumber || profilePhotoSp,
+          fullName: emp?.fullName || null,
+          profilePhotoUrl: emp?.profilePhotoUrl || null,
+        },
         { headers: { "Cache-Control": "no-store" } }
       );
     }
@@ -95,9 +129,13 @@ export async function GET(req: NextRequest) {
           fullName: employees.fullName,
           department: employees.department,
           designation: employees.designation,
+          skillMatrix: employees.skillMatrix,
+          uanNumber: employees.uanNumber,
+          esicNumber: employees.esicNumber,
           phoneNumber: employees.phoneNumber,
           defaultShift: employees.defaultShift,
           isMasterActive: employees.isMasterActive,
+          hasProfilePhoto: sql<boolean>`(${employees.profilePhotoUrl} IS NOT NULL AND ${employees.profilePhotoUrl} <> '')`,
           createdAt: employees.createdAt,
           updatedAt: employees.updatedAt,
         })
@@ -147,6 +185,9 @@ export async function GET(req: NextRequest) {
       const pass = passMap.get(emp.spNumber);
       return {
         ...emp,
+        department: emp.department || "DISPATCH",
+        skillMatrix: emp.skillMatrix || "UNSKILLED",
+        hasProfilePhoto: Boolean(emp.hasProfilePhoto),
         profilePhotoUrl: null,
         accountStatus: acc?.accountStatus || "UNREGISTERED",
         isRegistered: Boolean(acc),
@@ -163,9 +204,11 @@ export async function GET(req: NextRequest) {
         const emp = empMap.get(d.spNumber);
         return {
           ...d,
+          isAutoPunchOut: Boolean(d.isAutoPunchOut),
           profilePhotoUrl: "",
-          department: emp?.department || "",
+          department: emp?.department || "DISPATCH",
           designation: emp?.designation || "",
+          skillMatrix: emp?.skillMatrix || "UNSKILLED",
         };
       });
 
@@ -318,6 +361,12 @@ export async function POST(req: NextRequest) {
       const scheduledTiming = SHIFT_DEFINITIONS[shiftCode].timing;
       const [y, m] = entry.dutyDate.split("-").map(Number);
       const dayOfWeek = getDayOfWeekFromDateStr(entry.dutyDate);
+      const adminModifiedOutTime =
+        Boolean(body.dutyOutTime) &&
+        String(body.dutyOutTime).trim() !==
+          String(entry.dutyOutTime || "").trim();
+      const preserveAutoPunchOut =
+        Boolean(entry.isAutoPunchOut) && !adminModifiedOutTime;
 
       await db.transaction(async (tx) => {
         await tx
@@ -327,6 +376,7 @@ export async function POST(req: NextRequest) {
             scheduledTiming,
             dutyInTime,
             dutyOutTime,
+            isAutoPunchOut: preserveAutoPunchOut,
             approvalStatus: "APPROVED",
             approvedBy: adminUsername,
             approvedAt: nowIst.isoIst,
@@ -350,6 +400,7 @@ export async function POST(req: NextRequest) {
             dutyInTime,
             dutyOutTime,
             isOvernightShift: shiftCode === "C",
+            isAutoPunchOut: preserveAutoPunchOut,
             attendanceStatus,
             approvedBy: adminUsername,
             approvedAt: nowIst.isoIst,
@@ -363,6 +414,7 @@ export async function POST(req: NextRequest) {
               dutyInTime,
               dutyOutTime,
               isOvernightShift: shiftCode === "C",
+              isAutoPunchOut: preserveAutoPunchOut,
               attendanceStatus,
               approvedBy: adminUsername,
               approvedAt: nowIst.isoIst,
@@ -790,9 +842,12 @@ export async function POST(req: NextRequest) {
       const spNumber = String(body.spNumber || "").trim().toUpperCase();
       const fullName = String(body.fullName || "").trim();
       const department =
-        String(body.department || "").trim() || "Operations Division";
+        String(body.department || "").trim() || "DISPATCH";
       const designation =
-        String(body.designation || "").trim() || "Plant Technician";
+        String(body.designation || "").trim() || "DISPATCH";
+      const skillMatrix = normalizeSkillMatrix(body.skillMatrix, "UNSKILLED");
+      const uanNumber = String(body.uanNumber || "").trim() || null;
+      const esicNumber = String(body.esicNumber || "").trim() || null;
       const phoneNumber = String(body.phoneNumber || "").replace(/[^\d]/g, "");
       const defaultShift = String(body.defaultShift || "A")
         .trim()
@@ -819,7 +874,6 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const avatar = generateEmployeeAvatarSvg(fullName, spNumber);
       const passNo = `SP-PASS-${spNumber.slice(-4)}`;
       const passSvg = generateSafetyPassSvg({
         fullName,
@@ -840,9 +894,12 @@ export async function POST(req: NextRequest) {
             fullName,
             department,
             designation,
+            skillMatrix,
+            uanNumber,
+            esicNumber,
             phoneNumber: phoneNumber || null,
             defaultShift: SHIFT_DEFINITIONS[defaultShift] ? defaultShift : "A",
-            profilePhotoUrl: avatar,
+            profilePhotoUrl: null,
             isMasterActive: true,
           })
           .returning();
@@ -869,7 +926,7 @@ export async function POST(req: NextRequest) {
             spNumber,
             fullName,
             department,
-            designation,
+            skillMatrix,
             defaultShift,
           }),
           timestampIst: nowIst.isoIst,
@@ -908,10 +965,23 @@ export async function POST(req: NextRequest) {
       }
 
       const fullName = String(body.fullName || existing.fullName).trim();
-      const department = String(body.department || existing.department).trim();
+      const department =
+        String(body.department || existing.department || "DISPATCH").trim() ||
+        "DISPATCH";
       const designation = String(
-        body.designation || existing.designation
+        body.designation || existing.designation || "DISPATCH"
       ).trim();
+      const skillMatrix = body.skillMatrix
+        ? normalizeSkillMatrix(body.skillMatrix, existing.skillMatrix || "UNSKILLED")
+        : existing.skillMatrix || "UNSKILLED";
+      const uanNumber =
+        body.uanNumber !== undefined
+          ? String(body.uanNumber || "").trim() || null
+          : existing.uanNumber;
+      const esicNumber =
+        body.esicNumber !== undefined
+          ? String(body.esicNumber || "").trim() || null
+          : existing.esicNumber;
       const phoneNumber = String(
         body.phoneNumber ?? existing.phoneNumber ?? ""
       ).replace(/[^\d]/g, "");
@@ -928,6 +998,9 @@ export async function POST(req: NextRequest) {
             fullName,
             department,
             designation,
+            skillMatrix,
+            uanNumber,
+            esicNumber,
             phoneNumber: phoneNumber || null,
             defaultShift: SHIFT_DEFINITIONS[defaultShift]
               ? defaultShift
@@ -975,13 +1048,13 @@ export async function POST(req: NextRequest) {
           beforeSnapshot: JSON.stringify({
             fullName: existing.fullName,
             department: existing.department,
-            designation: existing.designation,
+            skillMatrix: existing.skillMatrix,
             defaultShift: existing.defaultShift,
           }),
           afterSnapshot: JSON.stringify({
             fullName,
             department,
-            designation,
+            skillMatrix,
             defaultShift,
             accountStatus: body.accountStatus,
             passwordReset: Boolean(body.resetPassword),
@@ -993,6 +1066,91 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         message: `Updated ${fullName} (${existing.spNumber}).`,
+      });
+    }
+
+    // 6B. ADMIN UPLOAD / REPLACE EMPLOYEE PROFILE PHOTO (DP) — STRICTLY SEPARATE FROM FACE RECOGNITION DATA
+    if (action === "ADMIN_UPDATE_DP") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const profilePhotoUrl = String(body.profilePhotoUrl || "");
+
+      if (!spNumber || !profilePhotoUrl) {
+        return NextResponse.json(
+          { error: "SP Number and Profile Photo image data are required." },
+          { status: 400 }
+        );
+      }
+      if (
+        !isValidImageDataUrl(profilePhotoUrl, [
+          "png",
+          "jpeg",
+          "jpg",
+          "webp",
+          "gif",
+        ])
+      ) {
+        return NextResponse.json(
+          { error: "Profile photo must be a valid PNG, JPG, WEBP, or GIF image." },
+          { status: 400 }
+        );
+      }
+      if (profilePhotoUrl.length > 7_500_000) {
+        return NextResponse.json(
+          { error: "Profile photo exceeds maximum 5 MB limit." },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (!emp) {
+        return NextResponse.json(
+          { error: `Employee ${spNumber} not found.` },
+          { status: 404 }
+        );
+      }
+
+      await uploadPrivateImageIfConfigured({
+        bucket: "profile-photos",
+        path: `${spNumber}/avatar.png`,
+        dataUrl: profilePhotoUrl,
+      });
+
+      // Strictly update ONLY `employees.profile_photo_url` (NEVER touch `face_profiles`)
+      await db.transaction(async (tx) => {
+        await tx
+          .update(employees)
+          .set({ profilePhotoUrl, updatedAt: new Date() })
+          .where(eq(employees.id, emp.id));
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "ADMIN_UPDATE_PROFILE_PHOTO",
+          targetEntity: "employees",
+          targetIdentifier: spNumber,
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Profile Photo (DP) updated for ${emp.fullName} (${spNumber}). Face verification data untouched.`,
+      });
+    }
+
+    // 6C. ADMIN TRIGGER OVERDUE AUTO DUTY OUT CHECK
+    if (action === "RUN_AUTO_PUNCH_OUT") {
+      const result = await processOverdueAutoPunchOuts({
+        scheduleName: `admin-manual:${adminUsername}`,
+      });
+      return NextResponse.json({
+        success: true,
+        result,
+        message: `Auto Duty OUT check completed: checked ${result.checkedOpenCount} open entries, auto-closed ${result.autoClosedCount}.`,
       });
     }
 
@@ -1308,19 +1466,24 @@ export async function POST(req: NextRequest) {
             continue;
           }
 
-          const newDept = department || "Operations Division";
+          const newDept = department || "DISPATCH";
           const newShift = SHIFT_DEFINITIONS[defaultShift] ? defaultShift : "A";
-          const avatar = generateEmployeeAvatarSvg(fullName, spNumber);
+          const newSkill = normalizeSkillMatrix(raw?.skillMatrix, "UNSKILLED");
+          const newUan = String(raw?.uanNumber || "").trim() || null;
+          const newEsic = String(raw?.esicNumber || "").trim() || null;
           const [created] = await tx
             .insert(employees)
             .values({
               spNumber,
               fullName,
               department: newDept,
-              designation,
+              designation: designation || "DISPATCH",
+              skillMatrix: newSkill,
+              uanNumber: newUan,
+              esicNumber: newEsic,
               phoneNumber: phoneNumber || null,
               defaultShift: newShift,
-              profilePhotoUrl: avatar,
+              profilePhotoUrl: null,
               isMasterActive: true,
             })
             .returning();

@@ -13,7 +13,7 @@ import {
 interface FaceCaptureModalProps {
   isOpen: boolean;
   onClose: () => void;
-  mode: "REGISTER" | "DUTY_IN";
+  mode: "REGISTER" | "DUTY_IN" | "DUTY_OUT";
   spNumber?: string;
   employeeName?: string;
   onCaptureSuccess: (result: {
@@ -180,7 +180,9 @@ export default function FaceCaptureModal({
               <h3 className="text-sm font-extrabold leading-tight">
                 {mode === "REGISTER"
                   ? "Capture Face Reference"
-                  : "Face Verification — Duty IN"}
+                  : mode === "DUTY_OUT"
+                    ? "Face Verification — Duty OUT"
+                    : "Face Verification — Duty IN"}
               </h3>
               <p className="text-[11px] text-cyan-200/85 truncate">
                 {spNumber
@@ -240,8 +242,9 @@ export default function FaceCaptureModal({
           )}
 
           <p className="text-[11px] text-center text-slate-600 dark:text-slate-300/80">
-            Face capture is matched server-side against your enrolled profile.
-            Ensure even lighting and face the camera directly.
+            {mode === "REGISTER"
+              ? "Registration face capture is stored strictly for face verification and is never used as your Profile Photo (DP)."
+              : "Face capture is matched server-side against your registration face data. Ensure even lighting and face the camera directly."}
           </p>
 
           <div className="flex items-center gap-3">
@@ -267,7 +270,11 @@ export default function FaceCaptureModal({
                 <>
                   <CheckCircle2 className="w-4 h-4" />
                   <span>
-                    {mode === "REGISTER" ? "Capture Face" : "Verify & Punch IN"}
+                    {mode === "REGISTER"
+                      ? "Capture Face"
+                      : mode === "DUTY_OUT"
+                        ? "Verify & Punch OUT"
+                        : "Verify & Punch IN"}
                   </span>
                 </>
               )}
