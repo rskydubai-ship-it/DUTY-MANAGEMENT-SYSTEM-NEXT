@@ -25,6 +25,7 @@ import AttendanceCalendar, {
 } from "./AttendanceCalendar";
 import ReportsSection from "./ReportsSection";
 import SafetyPassModal, { SafetyPassData } from "./SafetyPassModal";
+import LiquidGlassCard from "./LiquidGlassCard";
 
 export interface AdminEmployee {
   id: number;
@@ -122,11 +123,9 @@ export default function AdminConsole({
   const [tab, setTab] = useState<AdminTab>("OVERVIEW");
   const [busy, setBusy] = useState(false);
 
-  // Employee directory search & pagination (optimized for 300+ employees)
   const [empSearch, setEmpSearch] = useState("");
   const [empPage, setEmpPage] = useState(1);
 
-  // Add Employee Form
   const [newEmp, setNewEmp] = useState({
     spNumber: "",
     fullName: "",
@@ -136,7 +135,6 @@ export default function AdminConsole({
     defaultShift: "A",
   });
 
-  // Edit Employee Modal state
   const [editingEmp, setEditingEmp] = useState<AdminEmployee | null>(null);
   const [editForm, setEditForm] = useState({
     fullName: "",
@@ -148,7 +146,6 @@ export default function AdminConsole({
     resetPassword: "",
   });
 
-  // Excel import preview
   const [excelPreview, setExcelPreview] = useState<{
     fileName: string;
     totalRows: number;
@@ -169,7 +166,6 @@ export default function AdminConsole({
     }>;
   } | null>(null);
 
-  // Duty Entry & Calendar state
   const now = new Date();
   const [attSp, setAttSp] = useState("");
   const [attYear, setAttYear] = useState(now.getFullYear());
@@ -183,7 +179,6 @@ export default function AdminConsole({
     remarks: "",
   });
 
-  // Shift assignment form
   const [shiftForm, setShiftForm] = useState({
     spNumber: "",
     shiftCode: "A",
@@ -191,10 +186,8 @@ export default function AdminConsole({
     notes: "",
   });
 
-  // Link Admin to personal Employee profile
   const [linkSpInput, setLinkSpInput] = useState("");
 
-  // Safety pass preview modal
   const [passViewer, setPassViewer] = useState<{
     employeeName: string;
     spNumber: string;
@@ -308,9 +301,9 @@ export default function AdminConsole({
 
   if (!data) {
     return (
-      <div className="glass-card rounded-3xl p-8 text-center text-sm text-slate-500">
+      <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
         Loading Administrator Console...
-      </div>
+      </LiquidGlassCard>
     );
   }
 
@@ -325,7 +318,10 @@ export default function AdminConsole({
       e.department.toLowerCase().includes(q)
     );
   });
-  const totalPages = Math.max(1, Math.ceil(filteredEmployees.length / PAGE_SIZE));
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredEmployees.length / PAGE_SIZE)
+  );
   const pagedEmployees = filteredEmployees.slice(
     (empPage - 1) * PAGE_SIZE,
     empPage * PAGE_SIZE
@@ -335,7 +331,12 @@ export default function AdminConsole({
     (e) => e.isMasterActive && e.accountStatus === "PENDING_APPROVAL"
   );
 
-  const tabs: Array<{ id: AdminTab; label: string; icon: React.ElementType; badge?: number }> = [
+  const tabs: Array<{
+    id: AdminTab;
+    label: string;
+    icon: React.ElementType;
+    badge?: number;
+  }> = [
     { id: "OVERVIEW", label: "Overview", icon: LayoutGrid },
     {
       id: "APPROVALS",
@@ -352,8 +353,8 @@ export default function AdminConsole({
 
   return (
     <div className="space-y-5">
-      {/* Floating Admin Sub-Navigation Pills */}
-      <div className="glass-card rounded-3xl p-2 flex items-center gap-1.5 overflow-x-auto">
+      {/* Floating Spatial Admin Pill Navigation */}
+      <div className="glass-card lg-holographic-rim rounded-full p-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
         {tabs.map((t) => {
           const Icon = t.icon;
           const active = tab === t.id;
@@ -362,16 +363,16 @@ export default function AdminConsole({
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              className={`px-3.5 py-2 rounded-2xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer shrink-0 ${
+              className={`px-3.5 py-2 rounded-full text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer shrink-0 ${
                 active
-                  ? "bg-gradient-to-r from-sky-500 to-indigo-600 text-white shadow"
-                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/70"
+                  ? "lg-btn lg-btn-electric text-white"
+                  : "text-slate-700 dark:text-slate-300 hover:bg-white/40 dark:hover:bg-white/10"
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
+              <Icon className={`w-3.5 h-3.5 ${active ? "lg-icon-glow" : ""}`} />
               <span>{t.label}</span>
               {t.badge ? (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-400 text-slate-950">
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-black bg-amber-400 text-slate-950 shadow-sm">
                   {t.badge}
                 </span>
               ) : null}
@@ -382,7 +383,7 @@ export default function AdminConsole({
           type="button"
           onClick={onRefresh}
           disabled={loading}
-          className="ml-auto p-2 rounded-2xl text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+          className="ml-auto w-9 h-9 lg-circle-btn flex items-center justify-center text-slate-700 dark:text-cyan-300 cursor-pointer shrink-0"
           title="Refresh Admin Data"
         >
           <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
@@ -391,29 +392,25 @@ export default function AdminConsole({
 
       {/* TAB 1: OVERVIEW KPIs */}
       {tab === "OVERVIEW" && (
-        <div className="space-y-5">
+        <div className="lg-page-enter space-y-5">
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
             {[
-              { label: "Total Employees", value: data.kpis.totalMasterEmployees, accent: "from-sky-500 to-blue-600 text-white" },
-              { label: "Active Accounts", value: data.kpis.activeEmployees, accent: "from-emerald-500 to-teal-600 text-white" },
-              { label: "Pending Registrations", value: data.kpis.pendingRegistrations, accent: "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-400/40" },
-              { label: "Pending Duty Approvals", value: data.kpis.pendingDutyApprovals, accent: "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-400/40" },
-              { label: "Rejected Accounts", value: data.kpis.rejectedRegistrations, accent: "bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-400/30" },
-              { label: "Today Present", value: data.kpis.todayPresentEmployees, accent: "bg-white/75 dark:bg-slate-900/70" },
-              { label: "Today OFF Days", value: data.kpis.todayOffEmployees, accent: "bg-red-500/10 text-red-600 dark:text-red-300 border-red-400/40" },
-              { label: "Today On Leave", value: data.kpis.employeesOnLeave, accent: "bg-white/75 dark:bg-slate-900/70" },
-              { label: "Total Duty Entries", value: data.kpis.totalDutyEntries, accent: "bg-white/75 dark:bg-slate-900/70" },
-              { label: "Approved Employees", value: data.kpis.approvedEmployees, accent: "bg-white/75 dark:bg-slate-900/70" },
+              { label: "Total Employees", value: data.kpis.totalMasterEmployees, accent: "lg-btn lg-btn-electric text-white" },
+              { label: "Active Accounts", value: data.kpis.activeEmployees, accent: "lg-btn lg-btn-teal text-white" },
+              { label: "Pending Registrations", value: data.kpis.pendingRegistrations, accent: "glass-card lg-holographic-rim bg-amber-500/12 border-amber-400/45 text-amber-800 dark:text-amber-300" },
+              { label: "Pending Duty Approvals", value: data.kpis.pendingDutyApprovals, accent: "glass-card lg-holographic-rim bg-violet-500/12 border-violet-400/45 text-violet-800 dark:text-violet-300" },
+              { label: "Rejected Accounts", value: data.kpis.rejectedRegistrations, accent: "glass-card lg-holographic-rim bg-rose-500/12 border-rose-400/40 text-rose-700 dark:text-rose-300" },
+              { label: "Today Present", value: data.kpis.todayPresentEmployees, accent: "glass-card lg-holographic-rim" },
+              { label: "Today OFF Days", value: data.kpis.todayOffEmployees, accent: "glass-card lg-holographic-rim bg-red-500/12 border-red-400/45 text-red-700 dark:text-red-300" },
+              { label: "Today On Leave", value: data.kpis.employeesOnLeave, accent: "glass-card lg-holographic-rim" },
+              { label: "Total Duty Entries", value: data.kpis.totalDutyEntries, accent: "glass-card lg-holographic-rim" },
+              { label: "Approved Employees", value: data.kpis.approvedEmployees, accent: "glass-card lg-holographic-rim" },
             ].map((kpi) => (
               <div
                 key={kpi.label}
-                className={`rounded-3xl p-4 border border-slate-200/70 dark:border-slate-800 shadow-sm ${
-                  kpi.accent.startsWith("from-")
-                    ? `bg-gradient-to-br ${kpi.accent}`
-                    : kpi.accent
-                }`}
+                className={`rounded-3xl p-4 transition-transform duration-200 hover:-translate-y-0.5 ${kpi.accent}`}
               >
-                <p className="text-[11px] font-bold uppercase opacity-80">
+                <p className="text-[11px] font-bold uppercase tracking-wider opacity-80">
                   {kpi.label}
                 </p>
                 <p className="text-3xl font-black mt-1">{kpi.value}</p>
@@ -422,13 +419,13 @@ export default function AdminConsole({
           </div>
 
           {/* Admin -> Personal Employee Identity Linking */}
-          <div className="glass-card rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
               <h4 className="text-sm font-extrabold flex items-center gap-2">
-                <Link2 className="w-4 h-4 text-sky-500" />
+                <Link2 className="w-4 h-4 text-cyan-400 lg-icon-glow" />
                 <span>Admin Personal Employee Identity</span>
               </h4>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-slate-600 dark:text-slate-300/85">
                 {data.linkedEmployee
                   ? `Linked to ${data.linkedEmployee.fullName} (${data.linkedEmployee.spNumber}). Tapping DASHBOARD in the bottom bar opens your personal dashboard.`
                   : "Not linked to an employee record yet. Link your own SP Number to view your personal dashboard."}
@@ -440,7 +437,7 @@ export default function AdminConsole({
                 value={linkSpInput}
                 onChange={(e) => setLinkSpInput(e.target.value.toUpperCase())}
                 placeholder="Your SP Number"
-                className="rounded-xl px-3 py-2 text-xs font-mono uppercase bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 w-40"
+                className="rounded-xl px-3 py-2 text-xs font-mono uppercase lg-input text-slate-900 dark:text-white w-40"
               />
               <button
                 type="button"
@@ -452,25 +449,24 @@ export default function AdminConsole({
                   });
                   if (ok) setLinkSpInput("");
                 }}
-                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer disabled:opacity-50"
               >
                 Link Profile
               </button>
             </div>
-          </div>
+          </LiquidGlassCard>
         </div>
       )}
 
-      {/* TAB 2: PENDING APPROVALS (Duty + Registrations) */}
+      {/* TAB 2: PENDING APPROVALS */}
       {tab === "APPROVALS" && (
-        <div className="space-y-5">
-          {/* Pending Registrations */}
-          <div className="glass-card rounded-3xl p-5 space-y-3">
+        <div className="lg-page-enter space-y-5">
+          <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-3">
             <h3 className="text-sm font-extrabold">
               Pending Employee Registrations ({pendingRegList.length})
             </h3>
             {pendingRegList.length === 0 ? (
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 No pending registrations awaiting review.
               </p>
             ) : (
@@ -478,11 +474,11 @@ export default function AdminConsole({
                 {pendingRegList.map((emp) => (
                   <div
                     key={emp.spNumber}
-                    className="p-3.5 rounded-2xl bg-white/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3"
+                    className="p-3.5 rounded-2xl lg-subpanel flex flex-wrap items-center justify-between gap-3"
                   >
                     <div>
                       <p className="text-sm font-bold">{emp.fullName}</p>
-                      <p className="text-xs text-slate-500 font-mono">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
                         {emp.spNumber} · {emp.designation} · {emp.registeredPhone}
                       </p>
                     </div>
@@ -497,7 +493,7 @@ export default function AdminConsole({
                             decision: "ACTIVE",
                           })
                         }
-                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        className="px-3.5 py-1.5 rounded-xl lg-btn lg-btn-teal text-xs font-bold flex items-center gap-1 cursor-pointer"
                       >
                         <Check className="w-3.5 h-3.5" /> Approve
                       </button>
@@ -511,7 +507,7 @@ export default function AdminConsole({
                             decision: "REJECTED",
                           })
                         }
-                        className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        className="px-3.5 py-1.5 rounded-xl lg-btn bg-rose-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" /> Reject
                       </button>
@@ -520,15 +516,14 @@ export default function AdminConsole({
                 ))}
               </div>
             )}
-          </div>
+          </LiquidGlassCard>
 
-          {/* Pending Duty Punches */}
-          <div className="glass-card rounded-3xl p-5 space-y-3">
+          <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-3">
             <h3 className="text-sm font-extrabold">
               Pending Duty Punches ({data.pendingDutyApprovalsList.length})
             </h3>
             {data.pendingDutyApprovalsList.length === 0 ? (
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 All duty punches have been processed.
               </p>
             ) : (
@@ -536,21 +531,21 @@ export default function AdminConsole({
                 {data.pendingDutyApprovalsList.map((entry) => (
                   <div
                     key={entry.id}
-                    className="p-3.5 rounded-2xl bg-white/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3"
+                    className="p-3.5 rounded-2xl lg-subpanel flex flex-wrap items-center justify-between gap-3"
                   >
                     <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold">
                           {entry.employeeName}
                         </span>
-                        <span className="px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-700 dark:text-sky-300 font-mono text-[11px] font-bold">
+                        <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-cyan-700 dark:text-cyan-300 font-mono text-[11px] font-bold">
                           {entry.spNumber}
                         </span>
-                        <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold">
+                        <span className="px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-400/35 text-violet-700 dark:text-violet-300 text-[11px] font-bold">
                           Shift {entry.shiftCode}
                         </span>
                       </div>
-                      <p className="text-xs font-mono text-slate-500">
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
                         Date: {entry.dutyDate} · IN: {entry.dutyInTime || "—"} · OUT:{" "}
                         {entry.dutyOutTime || "Pending"}
                         {entry.dutyInFaceScore
@@ -568,7 +563,7 @@ export default function AdminConsole({
                             entryId: entry.id,
                           })
                         }
-                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        className="px-3.5 py-1.5 rounded-xl lg-btn lg-btn-teal text-xs font-bold flex items-center gap-1 cursor-pointer"
                       >
                         <Check className="w-3.5 h-3.5" /> Approve
                       </button>
@@ -581,7 +576,7 @@ export default function AdminConsole({
                             entryId: entry.id,
                           })
                         }
-                        className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        className="px-3.5 py-1.5 rounded-xl lg-btn bg-rose-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" /> Reject
                       </button>
@@ -590,18 +585,17 @@ export default function AdminConsole({
                 ))}
               </div>
             )}
-          </div>
+          </LiquidGlassCard>
         </div>
       )}
 
       {/* TAB 3: EMPLOYEES MASTER + EXCEL IMPORT */}
       {tab === "EMPLOYEES" && (
-        <div className="space-y-5">
-          {/* Add Employee + Excel Upload */}
+        <div className="lg-page-enter space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="glass-card rounded-3xl p-5 space-y-3">
+            <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-3">
               <h4 className="text-sm font-extrabold flex items-center gap-2">
-                <Plus className="w-4 h-4 text-sky-500" /> Add Master Employee
+                <Plus className="w-4 h-4 text-cyan-400" /> Add Master Employee
               </h4>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
@@ -609,9 +603,12 @@ export default function AdminConsole({
                   placeholder="SP Number *"
                   value={newEmp.spNumber}
                   onChange={(e) =>
-                    setNewEmp({ ...newEmp, spNumber: e.target.value.toUpperCase() })
+                    setNewEmp({
+                      ...newEmp,
+                      spNumber: e.target.value.toUpperCase(),
+                    })
                   }
-                  className="rounded-xl px-3 py-2 text-xs font-mono uppercase bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs font-mono uppercase lg-input text-slate-900 dark:text-white"
                 />
                 <input
                   type="text"
@@ -620,7 +617,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setNewEmp({ ...newEmp, fullName: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
                 <input
                   type="text"
@@ -629,7 +626,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setNewEmp({ ...newEmp, designation: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
                 <input
                   type="text"
@@ -638,7 +635,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setNewEmp({ ...newEmp, department: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
                 <input
                   type="tel"
@@ -647,14 +644,14 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setNewEmp({ ...newEmp, phoneNumber: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
                 <select
                   value={newEmp.defaultShift}
                   onChange={(e) =>
                     setNewEmp({ ...newEmp, defaultShift: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 >
                   <option value="A">Shift A (06:00–14:00)</option>
                   <option value="B">Shift B (14:00–22:00)</option>
@@ -666,7 +663,10 @@ export default function AdminConsole({
                 type="button"
                 disabled={busy}
                 onClick={async () => {
-                  const ok = await postAdmin({ action: "ADD_EMPLOYEE", ...newEmp });
+                  const ok = await postAdmin({
+                    action: "ADD_EMPLOYEE",
+                    ...newEmp,
+                  });
                   if (ok) {
                     setNewEmp({
                       spNumber: "",
@@ -678,23 +678,23 @@ export default function AdminConsole({
                     });
                   }
                 }}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white text-xs font-bold shadow cursor-pointer disabled:opacity-50"
+                className="w-full py-2.5 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer disabled:opacity-50"
               >
                 Add Employee to Master
               </button>
-            </div>
+            </LiquidGlassCard>
 
-            <div className="glass-card rounded-3xl p-5 space-y-3">
+            <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-3">
               <h4 className="text-sm font-extrabold flex items-center gap-2">
-                <Upload className="w-4 h-4 text-emerald-500" /> Bulk Import Master (.xlsx)
+                <Upload className="w-4 h-4 text-teal-400" /> Bulk Import Master (.xlsx)
               </h4>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-slate-600 dark:text-slate-300/80">
                 Upload an Excel workbook containing columns{" "}
                 <span className="font-mono">SAFETYPASSNO / SP Number</span>,{" "}
                 <span className="font-mono">EMPNAME</span>, and{" "}
                 <span className="font-mono">Designation</span>.
               </p>
-              <label className="flex items-center justify-center gap-2 py-6 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-sky-500 cursor-pointer text-xs font-bold text-sky-600 dark:text-sky-400">
+              <label className="flex items-center justify-center gap-2 py-6 rounded-2xl border-2 border-dashed border-cyan-400/40 hover:border-cyan-400 lg-subpanel cursor-pointer text-xs font-extrabold text-blue-600 dark:text-cyan-300 transition">
                 <Upload className="w-4 h-4" />
                 <span>Choose .xlsx Workbook to Preview</span>
                 <input
@@ -706,7 +706,7 @@ export default function AdminConsole({
               </label>
 
               {excelPreview && (
-                <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
+                <div className="p-3.5 rounded-2xl bg-teal-500/15 border border-teal-400/40 space-y-2 text-xs">
                   <div className="font-bold">
                     {excelPreview.fileName}: {excelPreview.validCount} valid ·{" "}
                     {excelPreview.alreadyExistsCount} existing ·{" "}
@@ -717,25 +717,24 @@ export default function AdminConsole({
                       type="button"
                       disabled={busy || excelPreview.validCount === 0}
                       onClick={handleConfirmExcelImport}
-                      className="px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer disabled:opacity-50"
+                      className="px-3.5 py-1.5 rounded-xl lg-btn lg-btn-teal font-bold cursor-pointer disabled:opacity-50"
                     >
                       Confirm Import ({excelPreview.validCount})
                     </button>
                     <button
                       type="button"
                       onClick={() => setExcelPreview(null)}
-                      className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 font-bold cursor-pointer"
+                      className="px-3 py-1.5 rounded-xl lg-btn-glass font-bold cursor-pointer"
                     >
                       Cancel
                     </button>
                   </div>
                 </div>
               )}
-            </div>
+            </LiquidGlassCard>
           </div>
 
-          {/* Searchable Paginated Employee Table */}
-          <div className="glass-card rounded-3xl p-5 space-y-4">
+          <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h4 className="text-sm font-extrabold">
                 Employee Master Directory ({filteredEmployees.length})
@@ -750,7 +749,7 @@ export default function AdminConsole({
                     setEmpPage(1);
                   }}
                   placeholder="Search SP, name, role..."
-                  className="w-full pl-8 pr-3 py-2 rounded-xl text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="w-full pl-8 pr-3 py-2 rounded-xl text-xs lg-input text-slate-900 dark:text-white"
                 />
               </div>
             </div>
@@ -758,7 +757,7 @@ export default function AdminConsole({
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] uppercase text-slate-500">
+                  <tr className="border-b border-white/15 text-[10px] uppercase text-slate-500 dark:text-slate-400">
                     <th className="py-2 pr-3">SP Number</th>
                     <th className="py-2 pr-3">Employee</th>
                     <th className="py-2 pr-3">Designation</th>
@@ -767,18 +766,18 @@ export default function AdminConsole({
                     <th className="py-2 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
+                <tbody className="divide-y divide-slate-200/40 dark:divide-white/10">
                   {pagedEmployees.map((emp) => (
                     <tr
                       key={emp.id}
                       className={!emp.isMasterActive ? "opacity-55" : ""}
                     >
-                      <td className="py-2.5 pr-3 font-mono font-bold text-sky-600 dark:text-sky-400">
+                      <td className="py-2.5 pr-3 font-mono font-bold text-blue-600 dark:text-cyan-300">
                         {emp.spNumber}
                       </td>
                       <td className="py-2.5 pr-3">
                         <div className="font-bold">{emp.fullName}</div>
-                        <div className="text-[10px] text-slate-500">
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
                           {emp.registeredPhone || "No phone"}
                         </div>
                       </td>
@@ -790,13 +789,13 @@ export default function AdminConsole({
                       </td>
                       <td className="py-2.5 pr-3">
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${
                             !emp.isMasterActive
-                              ? "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                              ? "bg-slate-400/20 text-slate-600 dark:text-slate-400"
                               : emp.accountStatus === "ACTIVE"
-                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                ? "bg-teal-500/20 text-teal-800 dark:text-teal-200 border border-teal-400/35"
                                 : emp.accountStatus === "PENDING_APPROVAL"
-                                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  ? "bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-400/35"
                                   : "bg-slate-500/15 text-slate-600 dark:text-slate-300"
                           }`}
                         >
@@ -818,7 +817,7 @@ export default function AdminConsole({
                               resetPassword: "",
                             });
                           }}
-                          className="px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-300 font-bold hover:bg-sky-500/25 cursor-pointer inline-flex items-center gap-1"
+                          className="px-2.5 py-1 rounded-lg bg-blue-500/15 border border-blue-400/30 text-blue-700 dark:text-cyan-300 font-bold hover:bg-blue-500/25 cursor-pointer inline-flex items-center gap-1"
                         >
                           <Edit3 className="w-3 h-3" /> Edit
                         </button>
@@ -832,7 +831,7 @@ export default function AdminConsole({
                                 spNumber: emp.spNumber,
                               })
                             }
-                            className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-700 dark:text-rose-300 font-bold hover:bg-rose-500/25 cursor-pointer inline-flex items-center gap-1"
+                            className="px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-400/30 text-rose-700 dark:text-rose-300 font-bold hover:bg-rose-500/25 cursor-pointer inline-flex items-center gap-1"
                           >
                             <UserX className="w-3 h-3" /> Deactivate
                           </button>
@@ -842,7 +841,10 @@ export default function AdminConsole({
                   ))}
                   {pagedEmployees.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="py-6 text-center text-slate-500">
+                      <td
+                        colSpan={6}
+                        className="py-6 text-center text-slate-500 dark:text-slate-400"
+                      >
                         No employees found. Add employees above or import an Excel sheet.
                       </td>
                     </tr>
@@ -853,7 +855,7 @@ export default function AdminConsole({
 
             {totalPages > 1 && (
               <div className="flex items-center justify-between text-xs pt-2">
-                <span className="text-slate-500">
+                <span className="text-slate-500 dark:text-slate-400">
                   Page {empPage} of {totalPages}
                 </span>
                 <div className="flex gap-2">
@@ -861,7 +863,7 @@ export default function AdminConsole({
                     type="button"
                     disabled={empPage <= 1}
                     onClick={() => setEmpPage((p) => Math.max(1, p - 1))}
-                    className="px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                    className="px-3 py-1 rounded-full lg-btn-glass disabled:opacity-40 cursor-pointer"
                   >
                     Prev
                   </button>
@@ -871,30 +873,29 @@ export default function AdminConsole({
                     onClick={() =>
                       setEmpPage((p) => Math.min(totalPages, p + 1))
                     }
-                    className="px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                    className="px-3 py-1 rounded-full lg-btn-glass disabled:opacity-40 cursor-pointer"
                   >
                     Next
                   </button>
                 </div>
               </div>
             )}
-          </div>
+          </LiquidGlassCard>
         </div>
       )}
 
       {/* TAB 4: ADMIN DUTY ENTRY & SHIFT MANAGEMENT */}
       {tab === "DUTY_SHIFTS" && (
-        <div className="space-y-5">
+        <div className="lg-page-enter space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Admin Manual Duty Entry */}
-            <div className="glass-card rounded-3xl p-5 space-y-3">
+            <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-3">
               <h4 className="text-sm font-extrabold">
                 Admin Duty Entry &amp; Attendance Adjustment
               </h4>
               <select
                 value={attSp}
                 onChange={(e) => setAttSp(e.target.value)}
-                className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
               >
                 <option value="">Select Employee (SP Number)...</option>
                 {activeEmployeesList.map((e) => (
@@ -911,7 +912,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setDutyForm({ ...dutyForm, dutyDate: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
                 <select
                   value={dutyForm.shiftCode}
@@ -933,7 +934,7 @@ export default function AdminConsole({
                       dutyOutTime: outT,
                     });
                   }}
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 >
                   <option value="A">Shift A (06:00–14:00)</option>
                   <option value="B">Shift B (14:00–22:00)</option>
@@ -951,16 +952,19 @@ export default function AdminConsole({
                       onChange={(e) =>
                         setDutyForm({ ...dutyForm, dutyInTime: e.target.value })
                       }
-                      className="rounded-xl px-3 py-2 text-xs font-mono bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                      className="rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
                     />
                     <input
                       type="text"
                       placeholder="OUT (e.g. 02:00 PM)"
                       value={dutyForm.dutyOutTime}
                       onChange={(e) =>
-                        setDutyForm({ ...dutyForm, dutyOutTime: e.target.value })
+                        setDutyForm({
+                          ...dutyForm,
+                          dutyOutTime: e.target.value,
+                        })
                       }
-                      className="rounded-xl px-3 py-2 text-xs font-mono bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                      className="rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
                     />
                   </>
                 )}
@@ -972,7 +976,7 @@ export default function AdminConsole({
                 onChange={(e) =>
                   setDutyForm({ ...dutyForm, remarks: e.target.value })
                 }
-                className="w-full rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                className="w-full rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
               />
               <button
                 type="button"
@@ -985,14 +989,13 @@ export default function AdminConsole({
                   });
                   if (ok) loadEmployeeCalendar();
                 }}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white text-xs font-bold shadow cursor-pointer disabled:opacity-50"
+                className="w-full py-2.5 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer disabled:opacity-50"
               >
                 Save &amp; Approve Duty Record
               </button>
-            </div>
+            </LiquidGlassCard>
 
-            {/* Shift Assignment */}
-            <div className="glass-card rounded-3xl p-5 space-y-3">
+            <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-3">
               <h4 className="text-sm font-extrabold">
                 Assign / Change Employee Shift
               </h4>
@@ -1001,7 +1004,7 @@ export default function AdminConsole({
                 onChange={(e) =>
                   setShiftForm({ ...shiftForm, spNumber: e.target.value })
                 }
-                className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
               >
                 <option value="">Select Employee...</option>
                 {activeEmployeesList.map((e) => (
@@ -1016,7 +1019,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setShiftForm({ ...shiftForm, shiftCode: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 >
                   <option value="A">Shift A (06:00–14:00)</option>
                   <option value="B">Shift B (14:00–22:00)</option>
@@ -1029,7 +1032,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setShiftForm({ ...shiftForm, dutyDate: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
               </div>
               <input
@@ -1039,7 +1042,7 @@ export default function AdminConsole({
                 onChange={(e) =>
                   setShiftForm({ ...shiftForm, notes: e.target.value })
                 }
-                className="w-full rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                className="w-full rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
               />
               <button
                 type="button"
@@ -1047,16 +1050,15 @@ export default function AdminConsole({
                 onClick={() =>
                   postAdmin({ action: "ASSIGN_SHIFT", ...shiftForm })
                 }
-                className="w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow cursor-pointer disabled:opacity-50"
+                className="w-full py-2.5 rounded-xl lg-btn lg-btn-teal text-xs font-extrabold cursor-pointer disabled:opacity-50"
               >
                 Update Shift Assignment
               </button>
-            </div>
+            </LiquidGlassCard>
           </div>
 
-          {/* Interactive Employee Calendar */}
           {attSp && (
-            <div className="glass-card rounded-3xl p-5 space-y-4">
+            <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="text-sm font-extrabold">
                   Attendance Calendar — {attSp} (Click any date to edit)
@@ -1065,7 +1067,7 @@ export default function AdminConsole({
                   <select
                     value={attMonth}
                     onChange={(e) => setAttMonth(Number(e.target.value))}
-                    className="rounded-xl px-2.5 py-1.5 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                    className="rounded-xl px-2.5 py-1.5 text-xs lg-input text-slate-900 dark:text-white"
                   >
                     {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
                       <option key={m} value={m}>
@@ -1076,15 +1078,17 @@ export default function AdminConsole({
                   <select
                     value={attYear}
                     onChange={(e) => setAttYear(Number(e.target.value))}
-                    className="rounded-xl px-2.5 py-1.5 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                    className="rounded-xl px-2.5 py-1.5 text-xs lg-input text-slate-900 dark:text-white"
                   >
-                    {[now.getFullYear() - 1, now.getFullYear(), now.getFullYear() + 1].map(
-                      (y) => (
-                        <option key={y} value={y}>
-                          {y}
-                        </option>
-                      )
-                    )}
+                    {[
+                      now.getFullYear() - 1,
+                      now.getFullYear(),
+                      now.getFullYear() + 1,
+                    ].map((y) => (
+                      <option key={y} value={y}>
+                        {y}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -1104,35 +1108,35 @@ export default function AdminConsole({
                   });
                 }}
               />
-            </div>
+            </LiquidGlassCard>
           )}
         </div>
       )}
 
       {/* TAB 5: SAFETY PASS MANAGEMENT */}
       {tab === "SAFETY_PASS" && (
-        <div className="glass-card rounded-3xl p-5 space-y-4">
+        <LiquidGlassCard className="lg-page-enter rounded-[2rem] p-5 sm:p-6 space-y-4">
           <h3 className="text-sm font-extrabold">
             Employee Safety Pass Certificates
           </h3>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {activeEmployeesList.map((emp) => (
               <div
                 key={emp.spNumber}
-                className="p-4 rounded-2xl bg-white/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 space-y-3"
+                className="p-4 rounded-2xl lg-subpanel space-y-3"
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <p className="text-sm font-bold truncate">{emp.fullName}</p>
-                    <p className="text-xs font-mono text-sky-600 dark:text-sky-400">
+                    <p className="text-xs font-mono text-blue-600 dark:text-cyan-300">
                       {emp.spNumber}
                     </p>
                   </div>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${
                       emp.safetyPass
-                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                        : "bg-slate-200 text-slate-600"
+                        ? "bg-teal-500/20 text-teal-800 dark:text-teal-200 border border-teal-400/35"
+                        : "bg-slate-400/20 text-slate-500"
                     }`}
                   >
                     {emp.safetyPass ? "Active" : "None"}
@@ -1148,11 +1152,11 @@ export default function AdminConsole({
                         safetyPass: emp.safetyPass,
                       })
                     }
-                    className="flex-1 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    className="flex-1 py-2 rounded-xl lg-btn-glass text-xs font-bold cursor-pointer"
                   >
                     View Pass
                   </button>
-                  <label className="flex-1 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold text-center cursor-pointer">
+                  <label className="flex-1 py-2 rounded-xl lg-btn lg-btn-electric text-xs font-bold text-center cursor-pointer">
                     Upload JPG/PNG
                     <input
                       type="file"
@@ -1165,48 +1169,50 @@ export default function AdminConsole({
               </div>
             ))}
           </div>
-        </div>
+        </LiquidGlassCard>
       )}
 
       {/* TAB 6: REPORTS & ANALYTICS */}
       {tab === "REPORTS" && (
-        <ReportsSection
-          employeesList={data.employees.map((e) => ({
-            spNumber: e.spNumber,
-            fullName: e.fullName,
-          }))}
-        />
+        <div className="lg-page-enter">
+          <ReportsSection
+            employeesList={data.employees.map((e) => ({
+              spNumber: e.spNumber,
+              fullName: e.fullName,
+            }))}
+          />
+        </div>
       )}
 
       {/* TAB 7: AUDIT LOGS */}
       {tab === "AUDITS" && (
-        <div className="glass-card rounded-3xl p-5 space-y-3">
+        <LiquidGlassCard className="lg-page-enter rounded-[2rem] p-5 sm:p-6 space-y-3">
           <h3 className="text-sm font-extrabold">
             Immutable Security &amp; Operations Audit Trail
           </h3>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] uppercase text-slate-500">
+                <tr className="border-b border-white/15 text-[10px] uppercase text-slate-500 dark:text-slate-400">
                   <th className="py-2 pr-3">Timestamp (IST)</th>
                   <th className="py-2 pr-3">Actor</th>
                   <th className="py-2 pr-3">Action</th>
                   <th className="py-2">Target</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
+              <tbody className="divide-y divide-slate-200/40 dark:divide-white/10">
                 {data.auditLogsList.map((log) => (
                   <tr key={log.id}>
-                    <td className="py-2 pr-3 font-mono text-[11px] whitespace-nowrap">
+                    <td className="py-2.5 pr-3 font-mono text-[11px] whitespace-nowrap">
                       {log.timestampIst}
                     </td>
-                    <td className="py-2 pr-3 font-semibold">
+                    <td className="py-2.5 pr-3 font-semibold">
                       {log.actorRole}:{log.actorIdentifier}
                     </td>
-                    <td className="py-2 pr-3 font-mono text-sky-600 dark:text-sky-400">
+                    <td className="py-2.5 pr-3 font-mono text-blue-600 dark:text-cyan-300">
                       {log.actionType}
                     </td>
-                    <td className="py-2 font-mono text-[11px]">
+                    <td className="py-2.5 font-mono text-[11px]">
                       {log.targetEntity} ({log.targetIdentifier})
                     </td>
                   </tr>
@@ -1214,13 +1220,13 @@ export default function AdminConsole({
               </tbody>
             </table>
           </div>
-        </div>
+        </LiquidGlassCard>
       )}
 
-      {/* EDIT EMPLOYEE MODAL */}
+      {/* EDIT EMPLOYEE LIQUID GLASS MODAL */}
       {editingEmp && (
-        <div className="fixed inset-0 z-[120] bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-md glass-card rounded-3xl p-5 space-y-4">
+        <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-4">
+          <LiquidGlassCard className="lg-modal-enter w-full max-w-md rounded-[2rem] p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-extrabold">
                 Edit Employee — {editingEmp.spNumber}
@@ -1228,7 +1234,7 @@ export default function AdminConsole({
               <button
                 type="button"
                 onClick={() => setEditingEmp(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                className="w-8 h-8 lg-circle-btn flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1241,7 +1247,7 @@ export default function AdminConsole({
                   setEditForm({ ...editForm, fullName: e.target.value })
                 }
                 placeholder="Full Name"
-                className="w-full rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                className="w-full rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
               />
               <input
                 type="text"
@@ -1250,7 +1256,7 @@ export default function AdminConsole({
                   setEditForm({ ...editForm, designation: e.target.value })
                 }
                 placeholder="Designation"
-                className="w-full rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                className="w-full rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
               />
               <input
                 type="text"
@@ -1259,7 +1265,7 @@ export default function AdminConsole({
                   setEditForm({ ...editForm, department: e.target.value })
                 }
                 placeholder="Department"
-                className="w-full rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                className="w-full rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
               />
               <input
                 type="tel"
@@ -1268,7 +1274,7 @@ export default function AdminConsole({
                   setEditForm({ ...editForm, phoneNumber: e.target.value })
                 }
                 placeholder="Phone Number"
-                className="w-full rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                className="w-full rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
               />
               <div className="grid grid-cols-2 gap-2">
                 <select
@@ -1276,7 +1282,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setEditForm({ ...editForm, defaultShift: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 >
                   <option value="A">Shift A</option>
                   <option value="B">Shift B</option>
@@ -1288,7 +1294,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setEditForm({ ...editForm, accountStatus: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 >
                   <option value="ACTIVE">ACTIVE</option>
                   <option value="PENDING_APPROVAL">PENDING_APPROVAL</option>
@@ -1305,7 +1311,7 @@ export default function AdminConsole({
                     setEditForm({ ...editForm, resetPassword: e.target.value })
                   }
                   placeholder="Reset Password (optional, min 6 chars)"
-                  className="w-full pl-8 pr-3 py-2 text-xs rounded-xl bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="w-full pl-8 pr-3 py-2 text-xs rounded-xl lg-input text-slate-900 dark:text-white"
                 />
               </div>
             </div>
@@ -1320,15 +1326,14 @@ export default function AdminConsole({
                 });
                 if (ok) setEditingEmp(null);
               }}
-              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white text-xs font-bold shadow cursor-pointer"
+              className="w-full py-2.5 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer"
             >
               Save Changes
             </button>
-          </div>
+          </LiquidGlassCard>
         </div>
       )}
 
-      {/* Safety Pass Viewer Modal */}
       <SafetyPassModal
         isOpen={Boolean(passViewer)}
         onClose={() => setPassViewer(null)}
