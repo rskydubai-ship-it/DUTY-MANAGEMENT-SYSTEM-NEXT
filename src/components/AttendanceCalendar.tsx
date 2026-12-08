@@ -29,39 +29,39 @@ const SHIFT_THEME: Record<
   { border: string; bg: string; tag: string; label: string }
 > = {
   A: {
-    border: "border-l-sky-500",
-    bg: "bg-sky-500/[0.05] dark:bg-sky-500/[0.08]",
-    tag: "bg-sky-500 text-white",
+    border: "border-l-blue-500",
+    bg: "bg-blue-500/10 dark:bg-blue-500/14",
+    tag: "bg-gradient-to-r from-blue-600 to-cyan-500 text-white",
     label: "A",
   },
   B: {
     border: "border-l-violet-500",
-    bg: "bg-violet-500/[0.05] dark:bg-violet-500/[0.08]",
-    tag: "bg-violet-600 text-white",
+    bg: "bg-violet-500/10 dark:bg-violet-500/15",
+    tag: "bg-gradient-to-r from-violet-600 to-indigo-500 text-white",
     label: "B",
   },
   C: {
-    border: "border-l-indigo-600 dark:border-l-indigo-400",
-    bg: "bg-indigo-600/[0.06] dark:bg-indigo-500/[0.12]",
-    tag: "bg-indigo-700 text-white dark:bg-indigo-400 dark:text-slate-950",
+    border: "border-l-cyan-500",
+    bg: "bg-indigo-900/14 dark:bg-cyan-500/12",
+    tag: "bg-gradient-to-r from-[#0b1630] to-blue-700 text-cyan-200 dark:from-cyan-400 dark:to-blue-500 dark:text-slate-950",
     label: "C",
   },
   G: {
     border: "border-l-teal-500",
-    bg: "bg-teal-500/[0.05] dark:bg-teal-500/[0.08]",
-    tag: "bg-teal-500 text-slate-950",
+    bg: "bg-teal-500/10 dark:bg-teal-500/14",
+    tag: "bg-gradient-to-r from-teal-500 to-cyan-400 text-slate-950",
     label: "G",
   },
-  // Business Rule: OFF days MUST be visually highlighted in RED
+  // Business Rule preserved: OFF days MUST be visually highlighted in RED
   OFF: {
     border: "border-l-red-600",
-    bg: "bg-red-500/12 dark:bg-red-500/20 border-red-400/50 dark:border-red-500/40",
-    tag: "bg-red-600 text-white",
+    bg: "bg-red-500/15 dark:bg-red-500/22 border-red-400/55 dark:border-red-500/50",
+    tag: "bg-red-600 text-white shadow-sm",
     label: "OFF",
   },
   LEAVE: {
     border: "border-l-amber-500",
-    bg: "bg-amber-500/10 dark:bg-amber-500/15",
+    bg: "bg-amber-500/12 dark:bg-amber-500/16",
     tag: "bg-amber-500 text-slate-950",
     label: "L",
   },
@@ -112,7 +112,7 @@ export default function AttendanceCalendar({
         {WEEKDAYS.map((wd) => (
           <div
             key={wd}
-            className="text-center text-[10px] sm:text-[11px] font-extrabold tracking-wider text-slate-500 dark:text-slate-400 py-1"
+            className="text-center text-[10px] sm:text-[11px] font-extrabold tracking-wider text-slate-500 dark:text-cyan-200/70 py-1"
           >
             {wd}
           </div>
@@ -134,15 +134,17 @@ export default function AttendanceCalendar({
           const isOff = code === "OFF";
 
           const baseClasses = [
-            "min-h-[46px] sm:min-h-[62px] rounded-2xl border p-1 sm:p-2 flex flex-col justify-between text-left transition-all overflow-hidden",
+            "min-h-[48px] sm:min-h-[64px] rounded-2xl border p-1 sm:p-2 flex flex-col justify-between text-left transition-all duration-200 overflow-hidden shadow-[inset_0_1px_0_rgba(255,255,255,0.25)]",
             item && style
               ? `border-l-4 ${style.border} ${style.bg}`
-              : "bg-white/60 dark:bg-slate-900/50 border-slate-200/70 dark:border-slate-800/80",
-            !isOff && item ? "border-slate-200/80 dark:border-slate-800" : "",
+              : "lg-subpanel",
+            !isOff && item ? "border-white/40 dark:border-white/15" : "",
             isPending ? "ring-1 ring-amber-400" : "",
-            isSelected ? "ring-2 ring-sky-500 border-sky-500 shadow-md" : "",
+            isSelected
+              ? "ring-2 ring-cyan-400 border-cyan-400 shadow-[0_0_20px_-4px_rgba(6,182,212,0.55)]"
+              : "",
             selectable && !loading
-              ? "cursor-pointer hover:scale-[1.02] hover:shadow-sm"
+              ? "cursor-pointer hover:-translate-y-0.5 hover:border-cyan-400/60"
               : "cursor-default",
           ]
             .filter(Boolean)
@@ -156,8 +158,8 @@ export default function AttendanceCalendar({
                     isOff
                       ? "text-red-700 dark:text-red-300"
                       : isFuture && !item
-                        ? "text-slate-300 dark:text-slate-600"
-                        : "text-slate-800 dark:text-slate-100"
+                        ? "text-slate-400/60 dark:text-slate-600"
+                        : "text-slate-800 dark:text-white"
                   }`}
                 >
                   {pad(day)}
@@ -174,22 +176,22 @@ export default function AttendanceCalendar({
               {item && style ? (
                 isWork ? (
                   <div className="mt-0.5 space-y-0.5">
-                    <div className="hidden md:block font-mono text-[10px] leading-tight text-slate-700 dark:text-slate-200 truncate">
+                    <div className="hidden md:block font-mono text-[10px] leading-tight text-slate-700 dark:text-slate-100 truncate">
                       IN {item.dutyInTime}
                     </div>
-                    <div className="hidden md:block font-mono text-[10px] leading-tight text-slate-500 dark:text-slate-400 truncate">
+                    <div className="hidden md:block font-mono text-[10px] leading-tight text-slate-500 dark:text-cyan-200/75 truncate">
                       OUT {item.dutyOutTime}
                     </div>
-                    <div className="md:hidden font-mono text-[8px] leading-tight text-slate-700 dark:text-slate-200 truncate">
+                    <div className="md:hidden font-mono text-[8px] leading-tight text-slate-700 dark:text-slate-100 truncate">
                       {compactTime(item.dutyInTime)}
                     </div>
-                    <div className="md:hidden font-mono text-[8px] leading-tight text-slate-500 dark:text-slate-400 truncate">
+                    <div className="md:hidden font-mono text-[8px] leading-tight text-slate-500 dark:text-cyan-200/75 truncate">
                       {compactTime(item.dutyOutTime)}
                     </div>
                   </div>
                 ) : (
                   <div
-                    className={`text-[9px] sm:text-[10px] font-bold truncate ${
+                    className={`text-[9px] sm:text-[10px] font-extrabold truncate ${
                       isOff
                         ? "text-red-600 dark:text-red-300"
                         : "text-amber-700 dark:text-amber-300"
@@ -199,7 +201,7 @@ export default function AttendanceCalendar({
                   </div>
                 )
               ) : (
-                <span className="text-[9px] text-slate-400/70">—</span>
+                <span className="text-[9px] text-slate-400/60">—</span>
               )}
             </>
           );
@@ -222,22 +224,22 @@ export default function AttendanceCalendar({
         })}
       </div>
 
-      {/* Legend */}
-      <div className="mt-3 flex flex-wrap items-center gap-2 text-[10px] sm:text-xs text-slate-600 dark:text-slate-300">
+      {/* Liquid Glass Shift Legend */}
+      <div className="mt-3.5 flex flex-wrap items-center gap-2 text-[10px] sm:text-xs text-slate-700 dark:text-slate-200">
         {[
-          { code: "A", label: "Shift A (06–14)", cls: "bg-sky-500" },
-          { code: "B", label: "Shift B (14–22)", cls: "bg-violet-600" },
-          { code: "C", label: "Shift C (22–06)", cls: "bg-indigo-700" },
-          { code: "G", label: "Shift G (09–17)", cls: "bg-teal-500" },
+          { code: "A", label: "Shift A (06–14)", cls: "bg-blue-500" },
+          { code: "B", label: "Shift B (14–22)", cls: "bg-violet-500" },
+          { code: "C", label: "Shift C (22–06)", cls: "bg-cyan-500" },
+          { code: "G", label: "Shift G (09–17)", cls: "bg-teal-400" },
           { code: "OFF", label: "OFF Day (Red)", cls: "bg-red-600" },
           { code: "LEAVE", label: "Leave", cls: "bg-amber-500" },
         ].map((l) => (
           <span
             key={l.code}
-            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/70 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full lg-subpanel"
           >
-            <span className={`w-2 h-2 rounded-full ${l.cls}`} />
-            <span className="font-semibold">{l.label}</span>
+            <span className={`w-2 h-2 rounded-full ${l.cls} shadow-sm`} />
+            <span className="font-bold">{l.label}</span>
           </span>
         ))}
       </div>

@@ -2,8 +2,11 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import * as schema from "./schema";
 
+type DrizzleInstance = ReturnType<typeof drizzle<typeof schema>>;
+
 const globalForDb = globalThis as typeof globalThis & {
   __dmsPostgresPool?: Pool;
+  __dmsDrizzle?: DrizzleInstance;
 };
 
 function createPool(): Pool {
@@ -33,9 +36,15 @@ export function getPool(): Pool {
   return globalForDb.__dmsPostgresPool;
 }
 
-export const db = new Proxy({} as ReturnType<typeof drizzle<typeof schema>>, {
+function getDbInstance(): DrizzleInstance {
+  if (!globalForDb.__dmsDrizzle) {
+    globalForDb.__dmsDrizzle = drizzle(getPool(), { schema });
+  }
+  return globalForDb.__dmsDrizzle;
+}
+
+export const db = new Proxy({} as DrizzleInstance, {
   get(_target, prop, receiver) {
-    const instance = drizzle(getPool(), { schema });
-    return Reflect.get(instance, prop, receiver);
+    return Reflect.get(getDbInstance(), prop, receiver);
   },
 });

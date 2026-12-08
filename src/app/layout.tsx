@@ -26,8 +26,8 @@ export const viewport: Viewport = {
   maximumScale: 5,
   viewportFit: "cover",
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#f1f5f9" },
-    { media: "(prefers-color-scheme: dark)", color: "#070d19" },
+    { media: "(prefers-color-scheme: light)", color: "#eaf1fb" },
+    { media: "(prefers-color-scheme: dark)", color: "#040916" },
   ],
 };
 
@@ -39,9 +39,13 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body
-        className={`${plusJakarta.variable} ${jetbrainsMono.variable} font-sans antialiased dms-ambient-bg text-slate-900 dark:text-slate-100 min-h-[100dvh]`}
+        className={`${plusJakarta.variable} ${jetbrainsMono.variable} font-sans antialiased dms-ambient-bg text-slate-900 dark:text-slate-100 min-h-[100dvh] relative selection:bg-cyan-500/30 selection:text-cyan-950 dark:selection:text-cyan-100`}
       >
-        {children}
+        {/* Subtle GPU-composited spatial aurora orbs for realistic glass refraction */}
+        <div className="lg-orb lg-orb-1" aria-hidden="true" />
+        <div className="lg-orb lg-orb-2" aria-hidden="true" />
+        <div className="lg-orb lg-orb-3" aria-hidden="true" />
+        <div className="relative z-10">{children}</div>
       </body>
     </html>
   );

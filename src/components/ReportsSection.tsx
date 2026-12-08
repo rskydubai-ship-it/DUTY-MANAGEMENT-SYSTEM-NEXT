@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import * as XLSX from "xlsx";
 import { jsPDF } from "jspdf";
 import {
@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Filter,
 } from "lucide-react";
+import LiquidGlassCard from "./LiquidGlassCard";
 
 interface DesignationRow {
   designation: string;
@@ -110,8 +111,12 @@ export default function ReportsSection({
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<ReportResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const reportAbortRef = useRef<AbortController | null>(null);
 
   const loadReport = useCallback(async () => {
+    reportAbortRef.current?.abort();
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
@@ -121,14 +126,21 @@ export default function ReportsSection({
         ...(spFilter ? { spNumber: spFilter } : {}),
         ...(designationFilter ? { designation: designationFilter } : {}),
       });
-      const res = await fetch(`/api/reports?${qs.toString()}`);
+      const res = await fetch(`/api/reports?${qs.toString()}`, {
+        signal: controller.signal,
+        cache: "no-store",
+      });
       const json = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(json.error || "Failed to load report");
       setData(json);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "Report failed");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [year, month, spFilter, designationFilter]);
 
@@ -136,7 +148,10 @@ export default function ReportsSection({
     const id = setTimeout(() => {
       void loadReport();
     }, 0);
-    return () => clearTimeout(id);
+    return () => {
+      clearTimeout(id);
+      reportAbortRef.current?.abort();
+    };
   }, [loadReport]);
 
   const exportExcel = () => {
@@ -274,18 +289,18 @@ export default function ReportsSection({
 
   return (
     <div className="space-y-5">
-      {/* Filter & Export Toolbar */}
-      <div className="glass-card rounded-3xl p-4 sm:p-5 space-y-4">
+      {/* Filter & Export Liquid Glass Toolbar */}
+      <LiquidGlassCard className="rounded-[2rem] p-4 sm:p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white flex items-center justify-center shadow">
-              <BarChart3 className="w-5 h-5" />
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-blue-600 via-violet-600 to-cyan-500 text-white flex items-center justify-center shadow-lg border border-white/30">
+              <BarChart3 className="w-5 h-5 lg-icon-glow" />
             </div>
             <div>
-              <h3 className="text-base font-extrabold">
+              <h3 className="text-base font-black tracking-tight">
                 Reports &amp; Workforce Analytics
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-slate-600 dark:text-slate-300/80">
                 Live PostgreSQL calculations · Continuous duty (6+ days) · Excel &amp; PDF exports
               </p>
             </div>
@@ -296,16 +311,18 @@ export default function ReportsSection({
               type="button"
               onClick={loadReport}
               disabled={loading}
-              className="px-3 py-2 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 cursor-pointer"
+              className="px-3.5 py-2 rounded-full lg-btn-glass text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`}
+              />
               <span>Refresh</span>
             </button>
             <button
               type="button"
               onClick={exportExcel}
               disabled={!data}
-              className="px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5 shadow cursor-pointer disabled:opacity-50"
+              className="px-4 py-2 rounded-full lg-btn lg-btn-teal text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
               <span>Export Excel</span>
@@ -314,7 +331,7 @@ export default function ReportsSection({
               type="button"
               onClick={exportPdf}
               disabled={!data}
-              className="px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1.5 shadow cursor-pointer disabled:opacity-50"
+              className="px-4 py-2 rounded-full lg-btn lg-btn-violet text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <FileText className="w-3.5 h-3.5" />
               <span>Export PDF</span>
@@ -324,13 +341,13 @@ export default function ReportsSection({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div>
-            <label className="text-[11px] font-bold text-slate-500 uppercase flex items-center gap-1 mb-1">
+            <label className="text-[11px] font-bold text-slate-600 dark:text-cyan-200/75 uppercase flex items-center gap-1 mb-1">
               <Filter className="w-3 h-3" /> Year
             </label>
             <select
               value={year}
               onChange={(e) => setYear(Number(e.target.value))}
-              className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+              className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
             >
               {[currentYear - 1, currentYear, currentYear + 1].map((y) => (
                 <option key={y} value={y}>
@@ -341,13 +358,13 @@ export default function ReportsSection({
           </div>
 
           <div>
-            <label className="text-[11px] font-bold text-slate-500 uppercase mb-1 block">
+            <label className="text-[11px] font-bold text-slate-600 dark:text-cyan-200/75 uppercase mb-1 block">
               Month
             </label>
             <select
               value={month}
               onChange={(e) => setMonth(e.target.value)}
-              className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+              className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
             >
               {MONTHS.map((m) => (
                 <option key={m.value} value={m.value}>
@@ -358,13 +375,13 @@ export default function ReportsSection({
           </div>
 
           <div>
-            <label className="text-[11px] font-bold text-slate-500 uppercase mb-1 block">
+            <label className="text-[11px] font-bold text-slate-600 dark:text-cyan-200/75 uppercase mb-1 block">
               Designation
             </label>
             <select
               value={designationFilter}
               onChange={(e) => setDesignationFilter(e.target.value)}
-              className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+              className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
             >
               <option value="">All Designations</option>
               {(data?.availableDesignations || []).map((d) => (
@@ -376,13 +393,13 @@ export default function ReportsSection({
           </div>
 
           <div>
-            <label className="text-[11px] font-bold text-slate-500 uppercase mb-1 block">
+            <label className="text-[11px] font-bold text-slate-600 dark:text-cyan-200/75 uppercase mb-1 block">
               Employee
             </label>
             <select
               value={spFilter}
               onChange={(e) => setSpFilter(e.target.value)}
-              className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+              className="w-full rounded-xl px-3 py-2.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
             >
               <option value="">All Employees</option>
               {employeesList.map((e) => (
@@ -393,33 +410,27 @@ export default function ReportsSection({
             </select>
           </div>
         </div>
-      </div>
+      </LiquidGlassCard>
 
       {error && (
-        <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-300 text-xs font-semibold">
+        <div className="p-4 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-rose-700 dark:text-rose-200 text-xs font-bold">
           {error}
         </div>
       )}
 
-      {/* Shift Totals Row */}
       {data && (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
             {[
-              { label: "Total Duty", value: data.shiftTotals.totalDuty, color: "from-sky-500 to-indigo-600 text-white" },
-              { label: "Shift A", value: data.shiftTotals.A, color: "bg-white/75 dark:bg-slate-900/70" },
-              { label: "Shift B", value: data.shiftTotals.B, color: "bg-white/75 dark:bg-slate-900/70" },
-              { label: "Shift C", value: data.shiftTotals.C, color: "bg-white/75 dark:bg-slate-900/70" },
-              { label: "Shift G", value: data.shiftTotals.G, color: "bg-white/75 dark:bg-slate-900/70" },
-              { label: "OFF Days", value: data.shiftTotals.OFF, color: "bg-red-500/10 text-red-700 dark:text-red-300 border-red-400/40" },
-              { label: "Leaves", value: data.shiftTotals.LEAVE, color: "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-400/40" },
+              { label: "Total Duty", value: data.shiftTotals.totalDuty, color: "lg-btn lg-btn-electric text-white" },
+              { label: "Shift A", value: data.shiftTotals.A, color: "glass-card lg-holographic-rim" },
+              { label: "Shift B", value: data.shiftTotals.B, color: "glass-card lg-holographic-rim" },
+              { label: "Shift C", value: data.shiftTotals.C, color: "glass-card lg-holographic-rim" },
+              { label: "Shift G", value: data.shiftTotals.G, color: "glass-card lg-holographic-rim" },
+              { label: "OFF Days", value: data.shiftTotals.OFF, color: "glass-card bg-red-500/15 border-red-400/50 text-red-700 dark:text-red-300" },
+              { label: "Leaves", value: data.shiftTotals.LEAVE, color: "glass-card bg-amber-500/15 border-amber-400/50 text-amber-800 dark:text-amber-300" },
             ].map((s) => (
-              <div
-                key={s.label}
-                className={`rounded-2xl p-3.5 border border-slate-200/70 dark:border-slate-800 shadow-sm ${
-                  s.color.startsWith("from-") ? `bg-gradient-to-br ${s.color}` : s.color
-                }`}
-              >
+              <div key={s.label} className={`rounded-2xl p-3.5 ${s.color}`}>
                 <div className="text-[10px] font-bold uppercase opacity-80">
                   {s.label}
                 </div>
@@ -428,48 +439,48 @@ export default function ReportsSection({
             ))}
           </div>
 
-          {/* Horizontal Designation Comparison Chart */}
-          <div className="glass-card rounded-3xl p-4 sm:p-5 space-y-4">
+          {/* Holographic Horizontal Designation Comparison Chart */}
+          <LiquidGlassCard className="rounded-[2rem] p-4 sm:p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-extrabold">
                 Designation-Wise Horizontal Duty Comparison
               </h4>
-              <span className="text-[11px] font-mono text-slate-500">
+              <span className="text-[11px] font-mono text-cyan-600 dark:text-cyan-300">
                 {data.designationComparison.length} designation(s)
               </span>
             </div>
 
             {data.designationComparison.length === 0 ? (
-              <p className="text-xs text-slate-500 py-4 text-center">
+              <p className="text-xs text-slate-500 dark:text-slate-400 py-4 text-center">
                 No approved attendance records match the selected period.
               </p>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-3.5">
                 {data.designationComparison.map((row) => {
                   const pct = Math.max(
                     6,
                     Math.round((row.totalDuty / maxDesigDuty) * 100)
                   );
                   return (
-                    <div key={row.designation} className="space-y-1">
+                    <div key={row.designation} className="space-y-1.5">
                       <div className="flex items-center justify-between text-xs gap-2">
                         <span className="font-bold truncate">
                           {row.designation}{" "}
-                          <span className="text-[11px] font-normal text-slate-500">
+                          <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
                             ({row.employees} emp)
                           </span>
                         </span>
-                        <span className="font-mono font-extrabold text-sky-600 dark:text-sky-400 shrink-0">
+                        <span className="font-mono font-extrabold text-blue-600 dark:text-cyan-300 shrink-0">
                           {row.totalDuty} duties
                         </span>
                       </div>
-                      <div className="w-full h-3.5 rounded-full bg-slate-200/70 dark:bg-slate-800 overflow-hidden">
+                      <div className="w-full h-3.5 rounded-full lg-subpanel overflow-hidden">
                         <div
-                          className="h-full rounded-full bg-gradient-to-r from-sky-500 via-indigo-500 to-teal-400 transition-all duration-500"
+                          className="h-full rounded-full bg-gradient-to-r from-blue-600 via-violet-500 to-cyan-400 shadow-[0_0_16px_rgba(6,182,212,0.5)] transition-all duration-500"
                           style={{ width: `${pct}%` }}
                         />
                       </div>
-                      <div className="flex flex-wrap gap-2 text-[10px] font-mono text-slate-500">
+                      <div className="flex flex-wrap gap-2.5 text-[10px] font-mono text-slate-500 dark:text-slate-400">
                         <span>A:{row.shiftA}</span>
                         <span>B:{row.shiftB}</span>
                         <span>C:{row.shiftC}</span>
@@ -477,7 +488,7 @@ export default function ReportsSection({
                         <span className="text-red-500 font-bold">
                           OFF:{row.offDays}
                         </span>
-                        <span className="text-amber-600 font-bold">
+                        <span className="text-amber-500 font-bold">
                           LV:{row.leaves}
                         </span>
                       </div>
@@ -486,10 +497,10 @@ export default function ReportsSection({
                 })}
               </div>
             )}
-          </div>
+          </LiquidGlassCard>
 
-          {/* Continuous Duty (6+ Consecutive Days) Detection */}
-          <div className="glass-card rounded-3xl p-4 sm:p-5 space-y-3">
+          {/* Continuous Duty (6+ Consecutive Days) */}
+          <LiquidGlassCard className="rounded-[2rem] p-4 sm:p-6 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Flame className="w-4 h-4 text-rose-500" />
@@ -497,20 +508,20 @@ export default function ReportsSection({
                   Continuous Duty Report (6+ Consecutive Days)
                 </h4>
               </div>
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-500/15 text-rose-600 dark:text-rose-300">
+              <span className="px-3 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-500/20 border border-rose-400/40 text-rose-700 dark:text-rose-200">
                 {data.continuousDutyAlerts.length} Flagged
               </span>
             </div>
 
             {data.continuousDutyAlerts.length === 0 ? (
-              <p className="text-xs text-slate-500 py-3">
+              <p className="text-xs text-slate-500 dark:text-slate-400 py-3">
                 No employees worked 6 or more consecutive duty days in this period.
               </p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] uppercase text-slate-500">
+                    <tr className="border-b border-white/15 text-[10px] uppercase text-slate-500 dark:text-slate-400">
                       <th className="py-2 pr-3">SP Number</th>
                       <th className="py-2 pr-3">Employee</th>
                       <th className="py-2 pr-3">Designation</th>
@@ -518,20 +529,20 @@ export default function ReportsSection({
                       <th className="py-2">Period</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
+                  <tbody className="divide-y divide-slate-200/40 dark:divide-white/10">
                     {data.continuousDutyAlerts.map((alert) => (
                       <tr key={alert.spNumber}>
-                        <td className="py-2.5 pr-3 font-mono font-bold text-sky-600 dark:text-sky-400">
+                        <td className="py-2.5 pr-3 font-mono font-bold text-blue-600 dark:text-cyan-300">
                           {alert.spNumber}
                         </td>
                         <td className="py-2.5 pr-3 font-semibold">
                           {alert.employeeName}
                         </td>
-                        <td className="py-2.5 pr-3 text-slate-500">
+                        <td className="py-2.5 pr-3 text-slate-500 dark:text-slate-400">
                           {alert.designation}
                         </td>
                         <td className="py-2.5 pr-3">
-                          <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white font-extrabold text-[11px]">
+                          <span className="px-2.5 py-0.5 rounded-full bg-rose-600 text-white font-extrabold text-[11px] shadow">
                             {alert.maxStreak} Days
                           </span>
                         </td>
@@ -544,20 +555,20 @@ export default function ReportsSection({
                 </table>
               </div>
             )}
-          </div>
+          </LiquidGlassCard>
 
           {/* Employee-Wise Comparison Table */}
-          <div className="glass-card rounded-3xl p-4 sm:p-5 space-y-3">
+          <LiquidGlassCard className="rounded-[2rem] p-4 sm:p-6 space-y-3">
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-extrabold">
                 Employee-Wise Attendance Summary
               </h4>
-              <Download className="w-4 h-4 text-slate-400" />
+              <Download className="w-4 h-4 text-cyan-400" />
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] uppercase text-slate-500">
+                  <tr className="border-b border-white/15 text-[10px] uppercase text-slate-500 dark:text-slate-400">
                     <th className="py-2 pr-3">SP Number</th>
                     <th className="py-2 pr-3">Name</th>
                     <th className="py-2 pr-3">Designation</th>
@@ -567,19 +578,19 @@ export default function ReportsSection({
                     <th className="py-2 pr-2 text-right">C</th>
                     <th className="py-2 pr-2 text-right">G</th>
                     <th className="py-2 pr-2 text-right text-red-500">OFF</th>
-                    <th className="py-2 text-right text-amber-600">LV</th>
+                    <th className="py-2 text-right text-amber-500">LV</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
+                <tbody className="divide-y divide-slate-200/40 dark:divide-white/10">
                   {data.employeeComparison.map((e) => (
                     <tr key={e.spNumber}>
-                      <td className="py-2.5 pr-3 font-mono font-bold text-sky-600 dark:text-sky-400">
+                      <td className="py-2.5 pr-3 font-mono font-bold text-blue-600 dark:text-cyan-300">
                         {e.spNumber}
                       </td>
                       <td className="py-2.5 pr-3 font-semibold">
                         {e.employeeName}
                       </td>
-                      <td className="py-2.5 pr-3 text-slate-500">
+                      <td className="py-2.5 pr-3 text-slate-500 dark:text-slate-400">
                         {e.designation}
                       </td>
                       <td className="py-2.5 pr-2 text-right font-extrabold">
@@ -589,10 +600,10 @@ export default function ReportsSection({
                       <td className="py-2.5 pr-2 text-right">{e.shiftB}</td>
                       <td className="py-2.5 pr-2 text-right">{e.shiftC}</td>
                       <td className="py-2.5 pr-2 text-right">{e.shiftG}</td>
-                      <td className="py-2.5 pr-2 text-right font-bold text-red-600">
+                      <td className="py-2.5 pr-2 text-right font-bold text-red-500">
                         {e.offDays}
                       </td>
-                      <td className="py-2.5 text-right font-bold text-amber-600">
+                      <td className="py-2.5 text-right font-bold text-amber-500">
                         {e.leaves}
                       </td>
                     </tr>
@@ -601,7 +612,7 @@ export default function ReportsSection({
                     <tr>
                       <td
                         colSpan={10}
-                        className="py-6 text-center text-slate-500"
+                        className="py-6 text-center text-slate-500 dark:text-slate-400"
                       >
                         No attendance data found for this filter.
                       </td>
@@ -610,7 +621,7 @@ export default function ReportsSection({
                 </tbody>
               </table>
             </div>
-          </div>
+          </LiquidGlassCard>
         </>
       )}
     </div>

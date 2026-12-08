@@ -2,67 +2,539 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* ============================================================================
+ * 3D LIQUID GLASS — APPLE visionOS-INSPIRED SPATIAL DESIGN TOKENS
+ * Palette: Midnight Navy · Transparent White Glass · Electric Blue · Violet · Cyan · Teal
+ * Optimized for Android WebView, low-end GPUs, backdrop-filter fallbacks, & reduced-motion
+ * ============================================================================ */
+
 :root {
-  --canvas-bg: #f1f5f9;
-  --glass-bg: rgba(255, 255, 255, 0.78);
-  --glass-border: rgba(148, 163, 184, 0.28);
-  --glass-shadow: 0 12px 40px -12px rgba(15, 23, 42, 0.12);
+  --lg-midnight: #060d1f;
+  --lg-navy-deep: #0b1630;
+  --lg-electric: #2563eb;
+  --lg-violet: #7c3aed;
+  --lg-cyan: #06b6d4;
+  --lg-teal: #14b8a6;
+
+  /* Light Mode (Crystal Frosted Spatial Glass) */
+  --lg-canvas: #eaf1fb;
+  --lg-surface: rgba(255, 255, 255, 0.68);
+  --lg-surface-strong: rgba(255, 255, 255, 0.84);
+  --lg-surface-subtle: rgba(255, 255, 255, 0.48);
+  --lg-surface-fallback: rgba(248, 251, 255, 0.96);
+  --lg-border: rgba(255, 255, 255, 0.85);
+  --lg-border-outer: rgba(37, 99, 235, 0.16);
+  --lg-specular-top: rgba(255, 255, 255, 0.95);
+  --lg-specular-bottom: rgba(6, 182, 212, 0.18);
+  --lg-shadow-card:
+    0 20px 50px -18px rgba(11, 22, 48, 0.16),
+    0 6px 18px -6px rgba(37, 99, 235, 0.1),
+    inset 0 1.5px 0 0 var(--lg-specular-top),
+    inset 0 -1px 0 0 var(--lg-specular-bottom);
+  --lg-shadow-card-hover:
+    0 28px 64px -18px rgba(11, 22, 48, 0.22),
+    0 10px 28px -8px rgba(37, 99, 235, 0.18),
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 1),
+    inset 0 -1px 0 0 rgba(6, 182, 212, 0.28);
+  --lg-dock-bg: rgba(255, 255, 255, 0.76);
+  --lg-dock-shadow:
+    0 20px 50px -12px rgba(11, 22, 48, 0.22),
+    0 0 0 1px rgba(255, 255, 255, 0.9) inset,
+    0 -1px 0 0 rgba(37, 99, 235, 0.15) inset;
+  --lg-input-bg: rgba(255, 255, 255, 0.72);
+  --lg-input-border: rgba(15, 23, 42, 0.14);
+  --lg-blur: 20px;
+  --lg-blur-dock: 26px;
 }
 
 .dark {
-  --canvas-bg: #070d19;
-  --glass-bg: rgba(15, 23, 42, 0.72);
-  --glass-border: rgba(148, 163, 184, 0.16);
-  --glass-shadow: 0 16px 48px -12px rgba(0, 0, 0, 0.55);
+  /* Dark Mode (Midnight Navy 3D Liquid Glass) */
+  --lg-canvas: #040916;
+  --lg-surface: rgba(15, 27, 56, 0.52);
+  --lg-surface-strong: rgba(13, 24, 52, 0.76);
+  --lg-surface-subtle: rgba(255, 255, 255, 0.055);
+  --lg-surface-fallback: rgba(10, 20, 44, 0.96);
+  --lg-border: rgba(255, 255, 255, 0.16);
+  --lg-border-outer: rgba(56, 189, 248, 0.2);
+  --lg-specular-top: rgba(255, 255, 255, 0.28);
+  --lg-specular-bottom: rgba(34, 211, 238, 0.16);
+  --lg-shadow-card:
+    0 24px 60px -16px rgba(0, 0, 0, 0.65),
+    0 8px 24px -10px rgba(37, 99, 235, 0.22),
+    inset 0 1.5px 0 0 var(--lg-specular-top),
+    inset 0 -1px 0 0 var(--lg-specular-bottom);
+  --lg-shadow-card-hover:
+    0 32px 72px -14px rgba(0, 0, 0, 0.75),
+    0 12px 32px -8px rgba(6, 182, 212, 0.28),
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 0.42),
+    inset 0 -1px 0 0 rgba(139, 92, 246, 0.32);
+  --lg-dock-bg: rgba(9, 18, 40, 0.74);
+  --lg-dock-shadow:
+    0 24px 56px -12px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(255, 255, 255, 0.22) inset,
+    0 -1px 0 0 rgba(34, 211, 238, 0.22) inset;
+  --lg-input-bg: rgba(7, 15, 34, 0.62);
+  --lg-input-border: rgba(148, 163, 184, 0.22);
+  --lg-blur: 22px;
+  --lg-blur-dock: 28px;
+}
+
+/* Lighter blur budget on small screens / Android WebView for silky 60fps */
+@media (max-width: 768px) {
+  :root,
+  .dark {
+    --lg-blur: 14px;
+    --lg-blur-dock: 18px;
+  }
 }
 
 html,
 body {
   max-width: 100%;
   overflow-x: hidden;
-  background-color: var(--canvas-bg);
+  background-color: var(--lg-canvas);
   -webkit-tap-highlight-color: transparent;
 }
 
-/* Soft Ambient Floating Mesh Background */
+/* ----------------------------------------------------------------------------
+ * Spatial Midnight Navy / Crystal Aurora Ambient Backdrop
+ * ---------------------------------------------------------------------------- */
 .dms-ambient-bg {
-  background-color: var(--canvas-bg);
+  background-color: var(--lg-canvas);
   background-image:
-    radial-gradient(at 12% 8%, rgba(14, 165, 233, 0.14) 0px, transparent 48%),
-    radial-gradient(at 88% 12%, rgba(99, 102, 241, 0.14) 0px, transparent 46%),
-    radial-gradient(at 50% 92%, rgba(20, 184, 166, 0.11) 0px, transparent 52%);
+    radial-gradient(ellipse 68% 52% at 10% 4%, rgba(37, 99, 235, 0.2) 0%, transparent 62%),
+    radial-gradient(ellipse 60% 48% at 92% 10%, rgba(124, 58, 237, 0.18) 0%, transparent 60%),
+    radial-gradient(ellipse 55% 45% at 75% 92%, rgba(6, 182, 212, 0.16) 0%, transparent 58%),
+    radial-gradient(ellipse 52% 45% at 18% 88%, rgba(20, 184, 166, 0.13) 0%, transparent 58%);
   background-attachment: fixed;
 }
 
 .dark .dms-ambient-bg {
   background-image:
-    radial-gradient(at 12% 8%, rgba(14, 165, 233, 0.16) 0px, transparent 50%),
-    radial-gradient(at 88% 10%, rgba(99, 102, 241, 0.18) 0px, transparent 48%),
-    radial-gradient(at 50% 95%, rgba(20, 184, 166, 0.12) 0px, transparent 50%);
+    radial-gradient(ellipse 72% 55% at 10% 4%, rgba(37, 99, 235, 0.28) 0%, transparent 64%),
+    radial-gradient(ellipse 62% 50% at 92% 8%, rgba(124, 58, 237, 0.26) 0%, transparent 62%),
+    radial-gradient(ellipse 58% 48% at 78% 94%, rgba(6, 182, 212, 0.2) 0%, transparent 60%),
+    radial-gradient(ellipse 52% 48% at 14% 88%, rgba(20, 184, 166, 0.16) 0%, transparent 60%);
 }
 
-/* Floating Glass Card */
-.glass-card {
-  background: var(--glass-bg);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow);
+/* Subtle GPU-composited floating parallax aurora orbs */
+.lg-orb {
+  position: fixed;
+  border-radius: 9999px;
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform;
+  filter: blur(72px);
+  opacity: 0.34;
 }
 
-/* Floating Bottom Dock */
+.dark .lg-orb {
+  opacity: 0.38;
+}
+
+.lg-orb-1 {
+  top: -10%;
+  left: -8%;
+  width: 42vw;
+  max-width: 520px;
+  aspect-ratio: 1 / 1;
+  background: radial-gradient(circle, rgba(37, 99, 235, 0.65), rgba(6, 182, 212, 0.18) 65%, transparent 75%);
+  animation: lg-float-a 18s ease-in-out infinite;
+}
+
+.lg-orb-2 {
+  top: 6%;
+  right: -10%;
+  width: 38vw;
+  max-width: 460px;
+  aspect-ratio: 1 / 1;
+  background: radial-gradient(circle, rgba(124, 58, 237, 0.62), rgba(37, 99, 235, 0.15) 65%, transparent 75%);
+  animation: lg-float-b 22s ease-in-out infinite;
+}
+
+.lg-orb-3 {
+  bottom: -14%;
+  left: 28%;
+  width: 40vw;
+  max-width: 480px;
+  aspect-ratio: 1 / 1;
+  background: radial-gradient(circle, rgba(20, 184, 166, 0.5), rgba(6, 182, 212, 0.18) 65%, transparent 75%);
+  animation: lg-float-c 20s ease-in-out infinite;
+}
+
+/* ----------------------------------------------------------------------------
+ * 3D Liquid Glass Surface / Card (Multi-Layer Refraction + Specular Edge)
+ * ---------------------------------------------------------------------------- */
+.glass-card,
+.lg-panel {
+  position: relative;
+  background:
+    linear-gradient(
+      145deg,
+      rgba(255, 255, 255, 0.24) 0%,
+      rgba(255, 255, 255, 0.04) 45%,
+      rgba(6, 182, 212, 0.04) 100%
+    ),
+    var(--lg-surface);
+  backdrop-filter: blur(var(--lg-blur)) saturate(165%);
+  -webkit-backdrop-filter: blur(var(--lg-blur)) saturate(165%);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow-card);
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 280ms ease;
+}
+
+.dark .glass-card,
+.dark .lg-panel {
+  background:
+    linear-gradient(
+      145deg,
+      rgba(255, 255, 255, 0.12) 0%,
+      rgba(255, 255, 255, 0.02) 48%,
+      rgba(6, 182, 212, 0.06) 100%
+    ),
+    var(--lg-surface);
+}
+
+/* Holographic refractive specular border overlay */
+.lg-holographic-rim::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.65) 0%,
+    rgba(6, 182, 212, 0.42) 32%,
+    rgba(124, 58, 237, 0.38) 68%,
+    rgba(20, 184, 166, 0.45) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  opacity: 0.72;
+  transition: opacity 280ms ease;
+}
+
+.dark .lg-holographic-rim::before {
+  opacity: 0.58;
+}
+
+.lg-holographic-rim:hover::before {
+  opacity: 1;
+}
+
+/* Interactive 3D Floating Glass Card with specular sheen */
+.lg-card-interactive {
+  transform-style: preserve-3d;
+  overflow: hidden;
+}
+
+.lg-card-interactive::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    420px circle at var(--mx, 25%) var(--my, 20%),
+    rgba(255, 255, 255, 0.24),
+    rgba(34, 211, 238, 0.08) 38%,
+    transparent 70%
+  );
+  opacity: 0;
+  transition: opacity 260ms ease;
+  pointer-events: none;
+}
+
+.lg-card-interactive:hover {
+  box-shadow: var(--lg-shadow-card-hover);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.lg-card-interactive:hover::after {
+  opacity: 1;
+}
+
+.lg-card-interactive:active {
+  transform: scale(0.985) translateY(1px);
+}
+
+/* Inner frosted glass sub-panel (cards inside cards, list rows) */
+.lg-subpanel {
+  background: var(--lg-surface-subtle);
+  border: 1px solid var(--lg-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+/* ----------------------------------------------------------------------------
+ * 3D Glossy Liquid Glass Buttons & Press-Depth Effects
+ * ---------------------------------------------------------------------------- */
+.lg-btn {
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 240ms ease,
+    filter 200ms ease,
+    background-color 200ms ease;
+  box-shadow:
+    0 10px 24px -8px rgba(15, 23, 42, 0.32),
+    inset 0 1.5px 0 0 rgba(255, 255, 255, 0.38),
+    inset 0 -1px 0 0 rgba(0, 0, 0, 0.16);
+}
+
+.lg-btn::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 50% 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.02));
+  pointer-events: none;
+}
+
+.lg-btn:hover:not(:disabled) {
+  transform: translateY(-1.5px);
+  filter: brightness(1.05);
+}
+
+.lg-btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.975);
+  box-shadow:
+    0 4px 12px -4px rgba(15, 23, 42, 0.35),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.24);
+}
+
+.lg-btn-electric {
+  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 52%, #06b6d4 100%);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow:
+    0 12px 28px -8px rgba(37, 99, 235, 0.55),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.45);
+}
+
+.lg-btn-violet {
+  background: linear-gradient(135deg, #6366f1 0%, #7c3aed 55%, #2563eb 100%);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow:
+    0 12px 28px -8px rgba(124, 58, 237, 0.55),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.42);
+}
+
+.lg-btn-teal {
+  background: linear-gradient(135deg, #06b6d4 0%, #14b8a6 55%, #0d9488 100%);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  box-shadow:
+    0 12px 28px -8px rgba(20, 184, 166, 0.52),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.45);
+}
+
+.lg-btn-navy {
+  background: linear-gradient(135deg, #0f1d3d 0%, #1e3a8a 55%, #4338ca 100%);
+  color: #ffffff;
+  border: 1px solid rgba(125, 211, 252, 0.32);
+  box-shadow:
+    0 12px 28px -8px rgba(15, 29, 61, 0.65),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.34);
+}
+
+.lg-btn-glass {
+  background: var(--lg-surface-strong);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--lg-border);
+  box-shadow:
+    0 8px 20px -8px rgba(11, 22, 48, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+/* Glossy Circular 3D Glass Action Button */
+.lg-circle-btn {
+  position: relative;
+  overflow: hidden;
+  border-radius: 9999px;
+  background:
+    linear-gradient(155deg, rgba(255, 255, 255, 0.32) 0%, rgba(255, 255, 255, 0.06) 55%),
+    var(--lg-surface-strong);
+  backdrop-filter: blur(16px) saturate(170%);
+  -webkit-backdrop-filter: blur(16px) saturate(170%);
+  border: 1px solid var(--lg-border);
+  box-shadow:
+    0 10px 26px -6px rgba(11, 22, 48, 0.28),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.48),
+    inset 0 -1px 0 rgba(6, 182, 212, 0.2);
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease,
+    border-color 220ms ease;
+}
+
+.lg-circle-btn:hover {
+  transform: translateY(-1.5px) scale(1.04);
+  border-color: rgba(34, 211, 238, 0.55);
+  box-shadow:
+    0 14px 32px -6px rgba(37, 99, 235, 0.38),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.6);
+}
+
+.lg-circle-btn:active {
+  transform: scale(0.93);
+}
+
+/* ----------------------------------------------------------------------------
+ * Recessed Frosted Glass Inputs & Selects
+ * ---------------------------------------------------------------------------- */
+.lg-input {
+  background: var(--lg-input-bg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid var(--lg-input-border);
+  box-shadow:
+    inset 0 2px 5px rgba(2, 6, 23, 0.08),
+    0 1px 0 rgba(255, 255, 255, 0.14);
+  transition: border-color 200ms ease, box-shadow 200ms ease, background-color 200ms ease;
+}
+
+.lg-input:focus {
+  outline: none;
+  border-color: rgba(6, 182, 212, 0.72);
+  box-shadow:
+    0 0 0 3px rgba(6, 182, 212, 0.18),
+    0 0 18px -4px rgba(37, 99, 235, 0.35),
+    inset 0 1px 3px rgba(2, 6, 23, 0.08);
+}
+
+/* ----------------------------------------------------------------------------
+ * visionOS Floating Spatial Pill Dock & Glass Modal
+ * ---------------------------------------------------------------------------- */
 .floating-dock {
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
-  border: 1px solid rgba(148, 163, 184, 0.32);
-  box-shadow: 0 18px 45px -10px rgba(15, 23, 42, 0.22);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.04) 100%),
+    var(--lg-dock-bg);
+  backdrop-filter: blur(var(--lg-blur-dock)) saturate(185%);
+  -webkit-backdrop-filter: blur(var(--lg-blur-dock)) saturate(185%);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-dock-shadow);
 }
 
-.dark .floating-dock {
-  background: rgba(15, 23, 42, 0.88);
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  box-shadow: 0 20px 50px -10px rgba(0, 0, 0, 0.65);
+.lg-modal-backdrop {
+  background: rgba(4, 9, 22, 0.68);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+/* Icon Soft Luminous Halo */
+.lg-icon-glow {
+  filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.45));
+}
+
+/* Smooth lightweight transitions */
+.lg-page-enter {
+  animation: lg-enter 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.lg-modal-enter {
+  animation: lg-modal-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.lg-fab-menu-enter {
+  animation: lg-fab-pop 240ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+@keyframes lg-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes lg-modal-pop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes lg-fab-pop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.88);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes lg-float-a {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(3%, 4%, 0) scale(1.06);
+  }
+}
+
+@keyframes lg-float-b {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-4%, 3%, 0) scale(1.05);
+  }
+}
+
+@keyframes lg-float-c {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(2%, -4%, 0) scale(1.07);
+  }
+}
+
+/* Fallback when backdrop-filter is unsupported (older Android WebViews) */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass-card,
+  .lg-panel,
+  .floating-dock,
+  .lg-circle-btn,
+  .lg-btn-glass {
+    background: var(--lg-surface-fallback);
+  }
+}
+
+/* Accessibility: strictly respect prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  .lg-orb,
+  .lg-page-enter,
+  .lg-modal-enter,
+  .lg-fab-menu-enter {
+    animation: none !important;
+  }
+  .glass-card,
+  .lg-panel,
+  .lg-card-interactive,
+  .lg-btn,
+  .lg-circle-btn {
+    transition: opacity 120ms ease, border-color 120ms ease !important;
+    transform: none !important;
+  }
 }
 
 .safe-top {
@@ -71,4 +543,14 @@ body {
 
 .safe-bottom {
   padding-bottom: max(env(safe-area-inset-bottom, 0px), 0.75rem);
+}
+
+/* Hide bulky native scrollbars on floating horizontal pill bars while keeping smooth touch scroll */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }

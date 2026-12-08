@@ -121,7 +121,6 @@ export default function FaceCaptureModal({
       return;
     }
 
-    // Center-crop square frame from video stream
     const video = videoRef.current;
     const vw = video.videoWidth || 256;
     const vh = video.videoHeight || 256;
@@ -130,9 +129,8 @@ export default function FaceCaptureModal({
     const sy = (vh - side) / 2;
     ctx.drawImage(video, sx, sy, side, side, 0, 0, 256, 256);
 
-    // Extract 64-zone normalized luminance + chrominance descriptor vector
     const imgData = ctx.getImageData(0, 0, 256, 256).data;
-    const grid = 8; // 8x8 = 64 zones
+    const grid = 8;
     const cellW = 256 / grid;
     const descriptor: number[] = [];
 
@@ -140,8 +138,16 @@ export default function FaceCaptureModal({
       for (let gx = 0; gx < grid; gx++) {
         let lumSum = 0;
         let count = 0;
-        for (let y = Math.floor(gy * cellW); y < Math.floor((gy + 1) * cellW); y += 2) {
-          for (let x = Math.floor(gx * cellW); x < Math.floor((gx + 1) * cellW); x += 2) {
+        for (
+          let y = Math.floor(gy * cellW);
+          y < Math.floor((gy + 1) * cellW);
+          y += 2
+        ) {
+          for (
+            let x = Math.floor(gx * cellW);
+            x < Math.floor((gx + 1) * cellW);
+            x += 2
+          ) {
             const idx = (y * 256 + x) * 4;
             const r = imgData[idx] || 0;
             const g = imgData[idx + 1] || 0;
@@ -163,20 +169,20 @@ export default function FaceCaptureModal({
   };
 
   return (
-    <div className="fixed inset-0 z-[120] bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-3 sm:p-5">
-      <div className="w-full max-w-md glass-card rounded-3xl overflow-hidden flex flex-col max-h-[92dvh]">
-        <div className="px-5 py-4 bg-gradient-to-r from-slate-900 via-indigo-950 to-sky-900 text-white flex items-center justify-between gap-3">
+    <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-3 sm:p-5">
+      <div className="lg-modal-enter w-full max-w-md glass-card lg-holographic-rim rounded-[2rem] overflow-hidden flex flex-col max-h-[92dvh]">
+        <div className="px-5 py-4 bg-gradient-to-r from-[#060d1f] via-[#132557] to-[#0e3a5c] text-white flex items-center justify-between gap-3 border-b border-white/15">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-sky-500/20 border border-sky-400/50 flex items-center justify-center shrink-0">
-              <ScanFace className="w-5 h-5 text-sky-300" />
+            <div className="w-10 h-10 rounded-2xl bg-cyan-500/20 border border-cyan-300/45 flex items-center justify-center shrink-0">
+              <ScanFace className="w-5 h-5 text-cyan-300 lg-icon-glow" />
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-bold leading-tight">
+              <h3 className="text-sm font-extrabold leading-tight">
                 {mode === "REGISTER"
                   ? "Capture Face Reference"
                   : "Face Verification — Duty IN"}
               </h3>
-              <p className="text-[11px] text-sky-200 truncate">
+              <p className="text-[11px] text-cyan-200/85 truncate">
                 {spNumber
                   ? `${employeeName ? `${employeeName} · ` : ""}${spNumber}`
                   : "Position your face clearly inside the frame"}
@@ -187,14 +193,14 @@ export default function FaceCaptureModal({
             type="button"
             onClick={onClose}
             aria-label="Close camera modal"
-            className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer shrink-0"
+            className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 flex items-center justify-center cursor-pointer shrink-0 transition"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="p-5 space-y-4 overflow-y-auto">
-          <div className="relative w-full max-w-[260px] aspect-square mx-auto rounded-3xl overflow-hidden bg-slate-900 border-2 border-sky-400/70 shadow-inner flex items-center justify-center">
+          <div className="relative w-full max-w-[260px] aspect-square mx-auto rounded-[2rem] overflow-hidden bg-[#060d1f] border-2 border-cyan-400/70 shadow-[0_0_32px_-6px_rgba(6,182,212,0.45)] flex items-center justify-center">
             <video
               ref={videoRef}
               playsInline
@@ -206,26 +212,26 @@ export default function FaceCaptureModal({
             />
             {!cameraActive && (
               <div className="flex flex-col items-center justify-center text-center p-4 text-slate-300">
-                <Camera className="w-10 h-10 text-sky-400 mb-2 opacity-80" />
+                <Camera className="w-10 h-10 text-cyan-400 mb-2 opacity-80 lg-icon-glow" />
                 <p className="text-xs font-semibold">
                   {cameraError ? "Camera Unavailable" : "Starting camera..."}
                 </p>
               </div>
             )}
-            <div className="absolute inset-4 rounded-full border-2 border-dashed border-sky-300/60 pointer-events-none" />
+            <div className="absolute inset-4 rounded-full border-2 border-dashed border-cyan-300/65 pointer-events-none" />
           </div>
 
           <canvas ref={canvasRef} className="hidden" />
 
           {cameraError && (
-            <div className="flex items-start gap-2.5 p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2.5 p-3 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-rose-800 dark:text-rose-200 text-xs">
+              <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
               <div className="space-y-1.5">
                 <p>{cameraError}</p>
                 <button
                   type="button"
                   onClick={() => startCamera()}
-                  className="text-[11px] font-bold underline cursor-pointer"
+                  className="text-[11px] font-extrabold underline cursor-pointer"
                 >
                   Retry Camera Access
                 </button>
@@ -233,7 +239,7 @@ export default function FaceCaptureModal({
             </div>
           )}
 
-          <p className="text-[11px] text-center text-slate-500 dark:text-slate-400">
+          <p className="text-[11px] text-center text-slate-600 dark:text-slate-300/80">
             Face capture is matched server-side against your enrolled profile.
             Ensure even lighting and face the camera directly.
           </p>
@@ -242,7 +248,7 @@ export default function FaceCaptureModal({
             <button
               type="button"
               onClick={onClose}
-              className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+              className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl lg-btn-glass text-xs font-bold cursor-pointer"
             >
               Cancel
             </button>
@@ -250,7 +256,7 @@ export default function FaceCaptureModal({
               type="button"
               onClick={handleCapture}
               disabled={capturing || !cameraActive}
-              className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white text-xs font-bold shadow-lg flex items-center justify-center gap-2 hover:opacity-95 transition cursor-pointer disabled:opacity-50"
+              className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               {capturing ? (
                 <>

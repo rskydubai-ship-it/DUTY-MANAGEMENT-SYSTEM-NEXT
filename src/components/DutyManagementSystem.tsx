@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   Fingerprint,
   UserCheck,
@@ -21,8 +21,12 @@ import {
   ScanFace,
   LogIn,
   Calendar,
+  ChevronRight,
+  Loader2,
 } from "lucide-react";
 import FloatingNav, { ScreenType } from "./FloatingNav";
+import FloatingGlassFab from "./FloatingGlassFab";
+import LiquidGlassCard from "./LiquidGlassCard";
 import FaceCaptureModal from "./FaceCaptureModal";
 import AttendanceCalendar, {
   CalendarAttendanceItem,
@@ -152,6 +156,13 @@ export default function DutyManagementSystem() {
   } | null>(null);
   const [punchBusy, setPunchBusy] = useState(false);
 
+  // Refs for search cancellation, duplicate-call prevention, and stale-response protection
+  const regAbortRef = useRef<AbortController | null>(null);
+  const regReqSeqRef = useRef(0);
+  const lastValidatedSpRef = useRef<string>("");
+  const punchOutAbortRef = useRef<AbortController | null>(null);
+  const portalAbortRef = useRef<AbortController | null>(null);
+
   const showNotice = useCallback((type: "success" | "error", text: string) => {
     setNotice({ type, text });
     setTimeout(() => {
@@ -217,6 +228,9 @@ export default function DutyManagementSystem() {
 
   const loadPersonalPortal = useCallback(async () => {
     if (!session) return;
+    portalAbortRef.current?.abort();
+    const controller = new AbortController();
+    portalAbortRef.current = controller;
     setPortalLoading(true);
     setPortalNotLinked(false);
     try {
@@ -225,8 +239,11 @@ export default function DutyManagementSystem() {
         month: calMonth,
         ...(session.role === "ADMIN" ? { self: "1" } : {}),
       });
-      const res = await fetch(`/api/duty?${qs.toString()}`);
+      const res = await fetch(`/api/duty?${qs.toString()}`, {
+        signal: controller.signal,
+      });
       const json = await res.json();
+      if (controller.signal.aborted) return;
       if (res.status === 404 && json.notLinked) {
         setPortalNotLinked(true);
         setPortalData(null);
@@ -236,8 +253,12 @@ export default function DutyManagementSystem() {
           setPhoneDraft(json.employee.phoneNumber);
         }
       }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
     } finally {
-      setPortalLoading(false);
+      if (!controller.signal.aborted) {
+        setPortalLoading(false);
+      }
     }
   }, [session, calYear, calMonth]);
 
@@ -275,20 +296,49 @@ export default function DutyManagementSystem() {
     return () => clearTimeout(id);
   }, [session, screen, loadAdminDashboard, loadPersonalPortal]);
 
-  // Real-time SP Number validation for Registration
+  // Real-time SP Number validation for Registration:
+  // - Smart 180ms debounce (snappy feedback without spamming API)
+  // - AbortController cancels outdated in-flight requests when user continues typing
+  // - Monotonic request sequence prevents stale results from overwriting newer results
+  // - Duplicate guard prevents redundant fetches for the exact same normalized SP Number
   useEffect(() => {
     const sp = regForm.spNumber.trim().toUpperCase();
-    const timer = setTimeout(async () => {
-      if (sp.length < 3) {
+
+    // Cancel any previous in-flight request immediately on every input change
+    regAbortRef.current?.abort();
+
+    if (sp.length < 3) {
+      lastValidatedSpRef.current = "";
+      const resetId = setTimeout(() => {
         setRegValidation({ state: "idle" });
-        return;
+      }, 0);
+      return () => clearTimeout(resetId);
+    }
+
+    if (lastValidatedSpRef.current === sp) {
+      return;
+    }
+
+    const reqId = ++regReqSeqRef.current;
+    const checkingId = setTimeout(() => {
+      if (regReqSeqRef.current === reqId) {
+        setRegValidation({ state: "checking" });
       }
-      setRegValidation({ state: "checking" });
+    }, 0);
+
+    const timer = setTimeout(async () => {
+      const controller = new AbortController();
+      regAbortRef.current = controller;
       try {
         const res = await fetch(
-          `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`
+          `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`,
+          { signal: controller.signal, cache: "no-store" }
         );
         const json = await res.json();
+        if (controller.signal.aborted || regReqSeqRef.current !== reqId) {
+          return;
+        }
+        lastValidatedSpRef.current = sp;
         if (json.valid && !json.isRegistered) {
           setRegValidation({
             state: "valid",
@@ -307,11 +357,21 @@ export default function DutyManagementSystem() {
             error: json.error || "SP Number not found in authorized master list.",
           });
         }
-      } catch {
-        setRegValidation({ state: "invalid", error: "Validation failed." });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (regReqSeqRef.current === reqId) {
+          setRegValidation({ state: "invalid", error: "Validation failed." });
+        }
       }
-    }, 350);
-    return () => clearTimeout(timer);
+    }, 180);
+
+    return () => {
+      clearTimeout(checkingId);
+      clearTimeout(timer);
+      regAbortRef.current?.abort();
+    };
   }, [regForm.spNumber]);
 
   const handleLogout = async () => {
@@ -391,7 +451,6 @@ export default function DutyManagementSystem() {
       showNotice("error", json.error || "Registration failed.");
       return;
     }
-    // Requirement: Remain on registration screen and display clear confirmation
     setRegSuccessMsg(json.message);
     showNotice("success", json.message);
     setRegForm({
@@ -437,13 +496,18 @@ export default function DutyManagementSystem() {
   const handleLookupDutyOut = async (e: React.FormEvent) => {
     e.preventDefault();
     const sp = punchOutSp.trim().toUpperCase();
-    if (!sp) return;
+    if (!sp || punchBusy) return;
+    punchOutAbortRef.current?.abort();
+    const controller = new AbortController();
+    punchOutAbortRef.current = controller;
     setPunchBusy(true);
     try {
       const res = await fetch(
-        `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`
+        `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`,
+        { signal: controller.signal, cache: "no-store" }
       );
       const json = await res.json();
+      if (controller.signal.aborted) return;
       if (!json.valid) {
         showNotice("error", json.error || "Invalid SP Number.");
         return;
@@ -455,8 +519,13 @@ export default function DutyManagementSystem() {
         openShift: json.openDutyEntry?.shiftCode,
         openInTime: json.openDutyEntry?.dutyInTime,
       });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      showNotice("error", "Unable to validate SP Number right now.");
     } finally {
-      setPunchBusy(false);
+      if (!controller.signal.aborted) {
+        setPunchBusy(false);
+      }
     }
   };
 
@@ -529,8 +598,6 @@ export default function DutyManagementSystem() {
     }
   };
 
-  // Show authenticated floating bottom navigation ONLY on authenticated screens
-  // (NEVER on Landing, standalone Login, or Public Registration screens!)
   const showFloatingBottomNav =
     Boolean(session) &&
     (screen === "EMPLOYEE_PORTAL" ||
@@ -540,47 +607,48 @@ export default function DutyManagementSystem() {
 
   return (
     <div className="min-h-[100dvh] flex flex-col safe-top">
-      {/* Compact Floating Glass Top Header */}
-      <header className="sticky top-0 z-40 px-3 sm:px-6 pt-2.5 pb-2">
-        <div className="max-w-6xl mx-auto glass-card rounded-2xl px-3.5 sm:px-5 py-2.5 flex items-center justify-between gap-2">
+      {/* Spatial Floating Liquid Glass Top Bar */}
+      <header className="sticky top-0 z-40 px-3 sm:px-6 pt-3 pb-2">
+        <div className="max-w-6xl mx-auto glass-card lg-holographic-rim rounded-full px-3.5 sm:px-5 py-2 flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => setScreen("LANDING")}
-            className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
+            className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer group"
           >
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white flex items-center justify-center shadow shrink-0">
-              <Shield className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-full lg-btn lg-btn-electric flex items-center justify-center shrink-0">
+              <Shield className="w-4.5 h-4.5 lg-icon-glow" />
             </div>
             <div className="min-w-0">
-              <div className="text-xs sm:text-sm font-black tracking-tight truncate">
+              <div className="text-xs sm:text-sm font-black tracking-tight truncate text-slate-900 dark:text-white">
                 DUTY MANAGEMENT SYSTEM
               </div>
-              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+              <div className="text-[10px] text-slate-600 dark:text-cyan-200/75 truncate font-medium">
                 {session
-                  ? `${session.role}: ${session.name} (${session.identifier})`
-                  : "Workforce Attendance & Shift Platform"}
+                  ? `${session.role} · ${session.name} (${session.identifier})`
+                  : "Spatial Workforce Operations"}
               </div>
             </div>
           </button>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setDarkMode((d) => !d)}
               aria-label="Toggle theme"
-              className="w-9 h-9 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 flex items-center justify-center cursor-pointer"
+              title={darkMode ? "Switch to Crystal Light Mode" : "Switch to Midnight Dark Mode"}
+              className="w-9 h-9 lg-circle-btn flex items-center justify-center cursor-pointer"
             >
               {darkMode ? (
-                <Sun className="w-4 h-4 text-amber-400" />
+                <Sun className="w-4 h-4 text-amber-300 lg-icon-glow" />
               ) : (
-                <Moon className="w-4 h-4 text-indigo-600" />
+                <Moon className="w-4 h-4 text-blue-700" />
               )}
             </button>
             {session && (
               <button
                 type="button"
                 onClick={handleLogout}
-                className="px-3 h-9 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 h-9 rounded-full lg-btn bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-700 dark:text-rose-200 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Logout</span>
@@ -590,63 +658,65 @@ export default function DutyManagementSystem() {
         </div>
       </header>
 
-      {/* Global Toast Notice */}
+      {/* Global Liquid Glass Toast Notice */}
       {notice && (
         <div className="px-3 sm:px-6 pt-1">
           <div
-            className={`max-w-3xl mx-auto rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2.5 shadow-lg border ${
+            className={`lg-page-enter max-w-3xl mx-auto glass-card rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2.5 border ${
               notice.type === "success"
-                ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-800 dark:text-emerald-200"
-                : "bg-rose-500/15 border-rose-500/40 text-rose-800 dark:text-rose-200"
+                ? "border-teal-400/50 text-teal-900 dark:text-teal-200 bg-teal-500/15"
+                : "border-rose-400/50 text-rose-900 dark:text-rose-200 bg-rose-500/15"
             }`}
           >
             {notice.type === "success" ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-teal-500 shrink-0" />
             ) : (
-              <AlertCircle className="w-4 h-4 shrink-0" />
+              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
             )}
             <span className="flex-1">{notice.text}</span>
           </div>
         </div>
       )}
 
-      {/* Main Content Area */}
+      {/* Main Spatial Content Stage */}
       <main
         className={`flex-1 w-full max-w-6xl mx-auto px-3 sm:px-6 py-4 ${
-          showFloatingBottomNav ? "pb-24" : "pb-8"
+          showFloatingBottomNav ? "pb-28" : "pb-20"
         }`}
       >
         {/* ----------------------------------------------------------------- */}
-        {/* 1. LANDING PAGE (4 Floating Options Visible Without Scrolling)    */}
+        {/* 1. LANDING PAGE (3D Liquid Glass Spatial Hub — 4 Cards Visible)   */}
         {/* ----------------------------------------------------------------- */}
         {screen === "LANDING" && (
-          <div className="min-h-[calc(100dvh-110px)] flex flex-col justify-center max-w-xl mx-auto py-2">
-            <div className="text-center space-y-2 mb-6">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-sky-500/12 text-sky-700 dark:text-sky-300 border border-sky-400/30">
-                <Clock className="w-3.5 h-3.5" /> IST Synchronized · Enterprise Portal
+          <div className="lg-page-enter min-h-[calc(100dvh-120px)] flex flex-col justify-center max-w-2xl mx-auto py-1 sm:py-4">
+            <div className="text-center space-y-2.5 mb-5 sm:mb-7">
+              <span className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-[11px] font-bold glass-card text-blue-700 dark:text-cyan-300 border border-cyan-400/35">
+                <Clock className="w-3.5 h-3.5 text-cyan-500 dark:text-cyan-300" />
+                <span>IST Synchronized · Enterprise Spatial Portal</span>
               </span>
-              <h1 className="text-2xl sm:text-4xl font-black tracking-tight bg-gradient-to-r from-slate-900 via-indigo-700 to-sky-600 dark:from-white dark:via-sky-300 dark:to-indigo-300 bg-clip-text text-transparent">
+              <h1 className="text-2xl sm:text-4xl font-black tracking-tight bg-gradient-to-r from-[#0b1630] via-blue-600 to-cyan-500 dark:from-white dark:via-cyan-200 dark:to-violet-300 bg-clip-text text-transparent">
                 DUTY MANAGEMENT SYSTEM
               </h1>
-              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                Select an option below to punch duty, access your dashboard, or register.
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300/85 max-w-md mx-auto">
+                Select a module below to punch duty, access your attendance
+                portal, or register.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
               {[
                 {
                   title: "DUTY PUNCH",
                   desc: "Face Duty IN & SP Number Duty OUT",
                   icon: Fingerprint,
-                  grad: "from-sky-500 to-cyan-500",
+                  pod: "from-blue-500 via-cyan-500 to-teal-400 shadow-cyan-500/35",
                   action: () => navigateTo("PUNCH"),
                 },
                 {
                   title: "EMPLOYEE LOGIN",
                   desc: "Attendance calendar, shifts & safety pass",
                   icon: UserCheck,
-                  grad: "from-indigo-500 to-violet-600",
+                  pod: "from-violet-600 via-indigo-500 to-blue-500 shadow-violet-500/35",
                   action: () =>
                     session?.role === "EMPLOYEE"
                       ? navigateTo("EMPLOYEE_PORTAL")
@@ -656,7 +726,7 @@ export default function DutyManagementSystem() {
                   title: "ADMIN LOGIN",
                   desc: "Approvals, roster, reports & master data",
                   icon: Shield,
-                  grad: "from-slate-800 to-indigo-900",
+                  pod: "from-[#0b1630] via-blue-700 to-violet-600 shadow-blue-700/40",
                   action: () =>
                     session?.role === "ADMIN"
                       ? navigateTo("ADMIN_CONSOLE")
@@ -666,32 +736,40 @@ export default function DutyManagementSystem() {
                   title: "REGISTER",
                   desc: "New employee SP verification & face setup",
                   icon: UserPlus,
-                  grad: "from-emerald-500 to-teal-600",
+                  pod: "from-teal-500 via-cyan-500 to-blue-500 shadow-teal-500/35",
                   action: () => navigateTo("REGISTER"),
                 },
               ].map((card) => {
                 const Icon = card.icon;
                 return (
-                  <button
+                  <LiquidGlassCard
                     key={card.title}
-                    type="button"
-                    onClick={card.action}
-                    className="glass-card rounded-3xl p-4 sm:p-5 text-left flex items-center gap-4 hover:scale-[1.015] active:scale-[0.99] transition-all cursor-pointer group"
+                    interactive
+                    holographic
+                    tilt
+                    className="rounded-3xl"
                   >
-                    <div
-                      className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-gradient-to-br ${card.grad} text-white flex items-center justify-center shadow-lg shrink-0 group-hover:shadow-xl transition`}
+                    <button
+                      type="button"
+                      onClick={card.action}
+                      className="w-full p-4 sm:p-5 text-left flex items-center gap-3.5 sm:gap-4 cursor-pointer group"
                     >
-                      <Icon className="w-6 h-6" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-sm sm:text-base font-black tracking-tight">
-                        {card.title}
+                      <div
+                        className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-gradient-to-br ${card.pod} text-white flex items-center justify-center shadow-lg border border-white/30 shrink-0 transition-transform duration-300 group-hover:scale-105`}
+                      >
+                        <Icon className="w-6 h-6 lg-icon-glow" />
                       </div>
-                      <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 leading-snug mt-0.5">
-                        {card.desc}
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm sm:text-base font-black tracking-tight text-slate-900 dark:text-white flex items-center justify-between gap-1">
+                          <span className="truncate">{card.title}</span>
+                          <ChevronRight className="w-4 h-4 text-slate-400 dark:text-cyan-300/70 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                        </div>
+                        <div className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300/80 leading-snug mt-0.5">
+                          {card.desc}
+                        </div>
                       </div>
-                    </div>
-                  </button>
+                    </button>
+                  </LiquidGlassCard>
                 );
               })}
             </div>
@@ -702,34 +780,38 @@ export default function DutyManagementSystem() {
         {/* 2. DUTY PUNCH SCREEN (Face Duty IN + SP Number Duty OUT)          */}
         {/* ----------------------------------------------------------------- */}
         {screen === "PUNCH" && (
-          <div className="max-w-lg mx-auto space-y-4">
+          <div className="lg-page-enter max-w-lg mx-auto space-y-4">
             <button
               type="button"
               onClick={() => setScreen("LANDING")}
-              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-cyan-300 cursor-pointer"
             >
-              <ArrowLeft className="w-4 h-4" /> Back to Home
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
             </button>
 
-            <div className="glass-card rounded-3xl p-5 sm:p-6 space-y-5">
-              <div className="flex items-center justify-between gap-2">
+            <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-7 space-y-5">
+              <div className="flex items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-lg font-black">Duty Punch Station</h2>
-                  <p className="text-xs text-slate-500">
+                  <h2 className="text-lg sm:text-xl font-black tracking-tight">
+                    Duty Punch Station
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-300/80">
                     Record Duty IN via face verification or Duty OUT via SP Number
                   </p>
                 </div>
-                <Fingerprint className="w-7 h-7 text-sky-500 shrink-0" />
+                <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-blue-500 to-cyan-400 text-white flex items-center justify-center shadow-lg border border-white/30 shrink-0">
+                  <Fingerprint className="w-5 h-5 lg-icon-glow" />
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2 p-1.5 rounded-2xl bg-slate-200/70 dark:bg-slate-800/80">
+              <div className="grid grid-cols-2 gap-2 p-1.5 rounded-2xl lg-subpanel">
                 <button
                   type="button"
                   onClick={() => setPunchTab("IN")}
                   className={`py-2.5 rounded-xl text-xs font-extrabold transition cursor-pointer ${
                     punchTab === "IN"
-                      ? "bg-gradient-to-r from-sky-500 to-indigo-600 text-white shadow"
-                      : "text-slate-600 dark:text-slate-300"
+                      ? "lg-btn lg-btn-electric text-white"
+                      : "text-slate-600 dark:text-slate-300 hover:bg-white/30 dark:hover:bg-white/5"
                   }`}
                 >
                   DUTY IN (Face)
@@ -739,8 +821,8 @@ export default function DutyManagementSystem() {
                   onClick={() => setPunchTab("OUT")}
                   className={`py-2.5 rounded-xl text-xs font-extrabold transition cursor-pointer ${
                     punchTab === "OUT"
-                      ? "bg-gradient-to-r from-emerald-500 to-teal-600 text-white shadow"
-                      : "text-slate-600 dark:text-slate-300"
+                      ? "lg-btn lg-btn-teal text-white"
+                      : "text-slate-600 dark:text-slate-300 hover:bg-white/30 dark:hover:bg-white/5"
                   }`}
                 >
                   DUTY OUT (SP No.)
@@ -750,7 +832,7 @@ export default function DutyManagementSystem() {
               {punchTab === "IN" ? (
                 <div className="space-y-4">
                   <div>
-                    <label className="text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5 block">
+                    <label className="text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5 block">
                       SP Number (Optional — speeds up 1:1 face verification)
                     </label>
                     <input
@@ -758,23 +840,23 @@ export default function DutyManagementSystem() {
                       value={punchInSp}
                       onChange={(e) => setPunchInSp(e.target.value.toUpperCase())}
                       placeholder="e.g. TW0924604182"
-                      className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                      className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white placeholder:text-slate-400"
                     />
                   </div>
                   <button
                     type="button"
                     disabled={punchBusy}
                     onClick={() => setFaceModalMode("DUTY_IN")}
-                    className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white font-extrabold text-sm shadow-lg flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   >
-                    <ScanFace className="w-5 h-5" />
+                    <ScanFace className="w-5 h-5 lg-icon-glow" />
                     <span>Open Camera &amp; Punch Duty IN</span>
                   </button>
                 </div>
               ) : (
                 <form onSubmit={handleLookupDutyOut} className="space-y-4">
                   <div>
-                    <label className="text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5 block">
+                    <label className="text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5 block">
                       Enter Your SP Number (Auto-Uppercase)
                     </label>
                     <input
@@ -783,19 +865,26 @@ export default function DutyManagementSystem() {
                       value={punchOutSp}
                       onChange={(e) => setPunchOutSp(e.target.value.toUpperCase())}
                       placeholder="ENTER SP NUMBER"
-                      className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                      className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white placeholder:text-slate-400"
                     />
                   </div>
                   <button
                     type="submit"
                     disabled={punchBusy || !punchOutSp.trim()}
-                    className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white font-extrabold text-sm shadow-lg cursor-pointer disabled:opacity-50"
+                    className="w-full py-3.5 rounded-2xl lg-btn lg-btn-teal font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   >
-                    Validate SP Number &amp; Continue
+                    {punchBusy ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Validating SP Number...</span>
+                      </>
+                    ) : (
+                      <span>Validate SP Number &amp; Continue</span>
+                    )}
                   </button>
                 </form>
               )}
-            </div>
+            </LiquidGlassCard>
           </div>
         )}
 
@@ -803,26 +892,33 @@ export default function DutyManagementSystem() {
         {/* 3. PUBLIC EMPLOYEE REGISTRATION SCREEN                            */}
         {/* ----------------------------------------------------------------- */}
         {screen === "REGISTER" && (
-          <div className="max-w-lg mx-auto space-y-4">
+          <div className="lg-page-enter max-w-lg mx-auto space-y-4">
             <button
               type="button"
               onClick={() => setScreen("LANDING")}
-              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
             >
-              <ArrowLeft className="w-4 h-4" /> Back to Home
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
             </button>
 
-            <div className="glass-card rounded-3xl p-5 sm:p-6 space-y-4">
-              <div>
-                <h2 className="text-lg font-black">Employee Registration</h2>
-                <p className="text-xs text-slate-500">
-                  Verify your authorized SP Number and enroll your face profile.
-                </p>
+            <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-7 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg sm:text-xl font-black tracking-tight">
+                    Employee Registration
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-300/80">
+                    Verify your authorized SP Number and enroll your face profile.
+                  </p>
+                </div>
+                <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-teal-500 to-cyan-500 text-white flex items-center justify-center shadow-lg border border-white/30 shrink-0">
+                  <UserPlus className="w-5 h-5" />
+                </div>
               </div>
 
               {regSuccessMsg && (
-                <div className="p-4 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-800 dark:text-emerald-200 text-xs font-bold flex items-start gap-2.5">
-                  <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
+                <div className="p-4 rounded-2xl bg-emerald-500/15 border border-emerald-400/45 text-emerald-900 dark:text-emerald-200 text-xs font-bold flex items-start gap-2.5">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
                   <div>
                     <p>{regSuccessMsg}</p>
                     <button
@@ -852,11 +948,17 @@ export default function DutyManagementSystem() {
                       })
                     }
                     placeholder="ENTER AUTHORIZED SP NUMBER"
-                    className="w-full rounded-2xl px-4 py-2.5 text-sm font-mono uppercase bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                    className="w-full rounded-2xl px-4 py-2.5 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
                   />
+                  {regValidation.state === "checking" && (
+                    <div className="mt-2 p-2.5 rounded-xl bg-blue-500/12 border border-blue-400/35 text-blue-800 dark:text-cyan-200 text-xs font-bold flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 text-blue-500 dark:text-cyan-300 animate-spin shrink-0" />
+                      <span>Validating SP Number...</span>
+                    </div>
+                  )}
                   {regValidation.state === "valid" && (
-                    <div className="mt-2 p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-800 dark:text-emerald-200 text-xs font-bold flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <div className="mt-2 p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/45 text-emerald-900 dark:text-emerald-200 text-xs font-bold flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
                       <span>
                         Verified: {regValidation.employeeName} (
                         {regValidation.designation})
@@ -864,8 +966,8 @@ export default function DutyManagementSystem() {
                     </div>
                   )}
                   {regValidation.state === "invalid" && (
-                    <div className="mt-2 p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
+                    <div className="mt-2 p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/45 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
                       <span>{regValidation.error}</span>
                     </div>
                   )}
@@ -883,7 +985,7 @@ export default function DutyManagementSystem() {
                       setRegForm({ ...regForm, phoneNumber: e.target.value })
                     }
                     placeholder="10-digit mobile number"
-                    className="w-full rounded-2xl px-4 py-2.5 text-sm bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                    className="w-full rounded-2xl px-4 py-2.5 text-sm lg-input text-slate-900 dark:text-white"
                   />
                 </div>
 
@@ -901,7 +1003,7 @@ export default function DutyManagementSystem() {
                         setRegForm({ ...regForm, password: e.target.value })
                       }
                       placeholder="Min 6 characters"
-                      className="w-full rounded-2xl px-4 py-2.5 text-sm bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                      className="w-full rounded-2xl px-4 py-2.5 text-sm lg-input text-slate-900 dark:text-white"
                     />
                   </div>
                   <div>
@@ -920,23 +1022,23 @@ export default function DutyManagementSystem() {
                         })
                       }
                       placeholder="Repeat password"
-                      className="w-full rounded-2xl px-4 py-2.5 text-sm bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                      className="w-full rounded-2xl px-4 py-2.5 text-sm lg-input text-slate-900 dark:text-white"
                     />
                   </div>
                 </div>
 
                 {/* Mandatory Face Capture */}
-                <div className="p-4 rounded-2xl bg-slate-100/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div className="p-4 rounded-2xl lg-subpanel flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     {regForm.facePhotoData ? (
                       /* eslint-disable-next-line @next/next/no-img-element */
                       <img
                         src={regForm.facePhotoData}
                         alt="Captured face"
-                        className="w-12 h-12 rounded-xl object-cover border-2 border-emerald-500 shrink-0"
+                        className="w-12 h-12 rounded-2xl object-cover border-2 border-teal-400 shadow shrink-0"
                       />
                     ) : (
-                      <div className="w-12 h-12 rounded-xl bg-sky-500/15 text-sky-600 flex items-center justify-center shrink-0">
+                      <div className="w-12 h-12 rounded-2xl bg-cyan-500/15 border border-cyan-400/35 text-cyan-600 dark:text-cyan-300 flex items-center justify-center shrink-0">
                         <Camera className="w-5 h-5" />
                       </div>
                     )}
@@ -946,7 +1048,7 @@ export default function DutyManagementSystem() {
                           ? "Face Reference Captured"
                           : "Face Capture Required *"}
                       </p>
-                      <p className="text-[11px] text-slate-500 truncate">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                         Used for Duty IN verification
                       </p>
                     </div>
@@ -954,7 +1056,7 @@ export default function DutyManagementSystem() {
                   <button
                     type="button"
                     onClick={() => setFaceModalMode("REGISTER")}
-                    className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shrink-0 cursor-pointer"
+                    className="px-4 py-2 rounded-xl lg-btn lg-btn-electric text-xs font-bold shrink-0 cursor-pointer"
                   >
                     {regForm.facePhotoData ? "Retake" : "Capture"}
                   </button>
@@ -965,12 +1067,12 @@ export default function DutyManagementSystem() {
                   disabled={
                     regValidation.state !== "valid" || !regForm.facePhotoData
                   }
-                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white font-extrabold text-sm shadow-lg cursor-pointer disabled:opacity-45"
+                  className="w-full py-3.5 rounded-2xl lg-btn lg-btn-teal font-extrabold text-sm cursor-pointer disabled:opacity-45"
                 >
                   Complete Registration
                 </button>
               </form>
-            </div>
+            </LiquidGlassCard>
           </div>
         )}
 
@@ -978,25 +1080,25 @@ export default function DutyManagementSystem() {
         {/* 4. EMPLOYEE LOGIN & FORGOT PASSWORD                               */}
         {/* ----------------------------------------------------------------- */}
         {screen === "EMPLOYEE_LOGIN" && (
-          <div className="max-w-md mx-auto space-y-4">
+          <div className="lg-page-enter max-w-md mx-auto space-y-4">
             <button
               type="button"
               onClick={() => setScreen("LANDING")}
-              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
             >
-              <ArrowLeft className="w-4 h-4" /> Back to Home
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
             </button>
 
-            <div className="glass-card rounded-3xl p-6 space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white flex items-center justify-center shadow">
-                  <LogIn className="w-5 h-5" />
+            <LiquidGlassCard className="rounded-[2rem] p-6 sm:p-7 space-y-5">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-violet-600 via-indigo-500 to-blue-500 text-white flex items-center justify-center shadow-lg border border-white/30">
+                  <LogIn className="w-5 h-5 lg-icon-glow" />
                 </div>
                 <div>
-                  <h2 className="text-lg font-black">
+                  <h2 className="text-lg font-black tracking-tight">
                     {forgotMode ? "Reset Password" : "Employee Login"}
                   </h2>
-                  <p className="text-xs text-slate-500">
+                  <p className="text-xs text-slate-600 dark:text-slate-300/80">
                     {forgotMode
                       ? "Verify SP Number and registered phone"
                       : "Sign in with your SP Number and password"}
@@ -1005,44 +1107,46 @@ export default function DutyManagementSystem() {
               </div>
 
               {!forgotMode ? (
-                <form onSubmit={handleEmployeeLogin} className="space-y-3.5">
-                  <input
-                    type="text"
-                    required
-                    value={empLogin.spNumber}
-                    onChange={(e) =>
-                      setEmpLogin({
-                        ...empLogin,
-                        spNumber: e.target.value.toUpperCase(),
-                      })
-                    }
-                    placeholder="SP Number"
-                    className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
-                  />
-                  <input
-                    type="password"
-                    required
-                    value={empLogin.password}
-                    onChange={(e) =>
-                      setEmpLogin({ ...empLogin, password: e.target.value })
-                    }
-                    placeholder="Password"
-                    className="w-full rounded-2xl px-4 py-3 text-sm bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
-                  />
-                  <button
-                    type="submit"
-                    className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-indigo-500 to-violet-600 text-white font-extrabold text-sm shadow-lg cursor-pointer"
-                  >
-                    Sign In
-                  </button>
+                <div className="space-y-3.5">
+                  <form onSubmit={handleEmployeeLogin} className="space-y-3.5">
+                    <input
+                      type="text"
+                      required
+                      value={empLogin.spNumber}
+                      onChange={(e) =>
+                        setEmpLogin({
+                          ...empLogin,
+                          spNumber: e.target.value.toUpperCase(),
+                        })
+                      }
+                      placeholder="SP Number"
+                      className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
+                    />
+                    <input
+                      type="password"
+                      required
+                      value={empLogin.password}
+                      onChange={(e) =>
+                        setEmpLogin({ ...empLogin, password: e.target.value })
+                      }
+                      placeholder="Password"
+                      className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      className="w-full py-3.5 rounded-2xl lg-btn lg-btn-violet font-extrabold text-sm cursor-pointer"
+                    >
+                      Sign In
+                    </button>
+                  </form>
                   <button
                     type="button"
                     onClick={() => setForgotMode(true)}
-                    className="w-full text-xs font-bold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                    className="w-full text-xs font-bold text-blue-600 dark:text-cyan-300 hover:underline cursor-pointer"
                   >
                     Forgot Password?
                   </button>
-                </form>
+                </div>
               ) : (
                 <form onSubmit={handleForgotPassword} className="space-y-3.5">
                   <input
@@ -1056,7 +1160,7 @@ export default function DutyManagementSystem() {
                       })
                     }
                     placeholder="SP Number"
-                    className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                    className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
                   />
                   <input
                     type="tel"
@@ -1069,7 +1173,7 @@ export default function DutyManagementSystem() {
                       })
                     }
                     placeholder="Registered Phone Number"
-                    className="w-full rounded-2xl px-4 py-3 text-sm bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                    className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                   />
                   <input
                     type="password"
@@ -1083,24 +1187,24 @@ export default function DutyManagementSystem() {
                       })
                     }
                     placeholder="New Password (min 6 chars)"
-                    className="w-full rounded-2xl px-4 py-3 text-sm bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                    className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                   />
                   <button
                     type="submit"
-                    className="w-full py-3 rounded-2xl bg-sky-600 text-white font-bold text-sm cursor-pointer"
+                    className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-bold text-sm cursor-pointer"
                   >
                     Reset Password
                   </button>
                   <button
                     type="button"
                     onClick={() => setForgotMode(false)}
-                    className="w-full text-xs font-bold text-slate-500 cursor-pointer"
+                    className="w-full text-xs font-bold text-slate-500 dark:text-slate-400 cursor-pointer"
                   >
                     Back to Login
                   </button>
                 </form>
               )}
-            </div>
+            </LiquidGlassCard>
           </div>
         )}
 
@@ -1108,23 +1212,25 @@ export default function DutyManagementSystem() {
         {/* 5. ADMIN LOGIN                                                    */}
         {/* ----------------------------------------------------------------- */}
         {screen === "ADMIN_LOGIN" && (
-          <div className="max-w-md mx-auto space-y-4">
+          <div className="lg-page-enter max-w-md mx-auto space-y-4">
             <button
               type="button"
               onClick={() => setScreen("LANDING")}
-              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
             >
-              <ArrowLeft className="w-4 h-4" /> Back to Home
+              <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
             </button>
 
-            <div className="glass-card rounded-3xl p-6 space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-slate-800 to-indigo-900 text-white flex items-center justify-center shadow">
-                  <Shield className="w-5 h-5" />
+            <LiquidGlassCard className="rounded-[2rem] p-6 sm:p-7 space-y-5">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#0b1630] via-blue-700 to-violet-600 text-white flex items-center justify-center shadow-lg border border-cyan-300/35">
+                  <Shield className="w-5 h-5 lg-icon-glow" />
                 </div>
                 <div>
-                  <h2 className="text-lg font-black">Administrator Login</h2>
-                  <p className="text-xs text-slate-500">
+                  <h2 className="text-lg font-black tracking-tight">
+                    Administrator Login
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-300/80">
                     Authorized duty controllers only
                   </p>
                 </div>
@@ -1142,7 +1248,7 @@ export default function DutyManagementSystem() {
                     })
                   }
                   placeholder="Admin Username"
-                  className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
                 />
                 <input
                   type="password"
@@ -1152,16 +1258,16 @@ export default function DutyManagementSystem() {
                     setAdminLogin({ ...adminLogin, password: e.target.value })
                   }
                   placeholder="Admin Password"
-                  className="w-full rounded-2xl px-4 py-3 text-sm bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                  className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                 />
                 <button
                   type="submit"
-                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-slate-900 to-indigo-800 text-white font-extrabold text-sm shadow-lg cursor-pointer"
+                  className="w-full py-3.5 rounded-2xl lg-btn lg-btn-navy font-extrabold text-sm cursor-pointer"
                 >
                   Sign In as Administrator
                 </button>
               </form>
-            </div>
+            </LiquidGlassCard>
           </div>
         )}
 
@@ -1169,14 +1275,16 @@ export default function DutyManagementSystem() {
         {/* 6. EMPLOYEE PERSONAL DASHBOARD (Employee OR Linked Admin)         */}
         {/* ----------------------------------------------------------------- */}
         {screen === "EMPLOYEE_PORTAL" && (
-          <div className="space-y-5">
+          <div className="lg-page-enter space-y-5">
             {portalNotLinked ? (
-              <div className="glass-card rounded-3xl p-8 text-center max-w-lg mx-auto space-y-3">
-                <AlertCircle className="w-10 h-10 text-amber-500 mx-auto" />
+              <LiquidGlassCard className="rounded-[2rem] p-8 text-center max-w-lg mx-auto space-y-3">
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center">
+                  <AlertCircle className="w-7 h-7 text-amber-400" />
+                </div>
                 <h3 className="text-base font-extrabold">
                   Personal Employee Profile Not Linked
                 </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
+                <p className="text-xs text-slate-600 dark:text-slate-300/85">
                   Your administrator account ({session?.identifier}) is not yet
                   linked to an employee SP Number. Link your own SP Number in
                   the Admin Console Overview to view your personal attendance
@@ -1185,26 +1293,26 @@ export default function DutyManagementSystem() {
                 <button
                   type="button"
                   onClick={() => setScreen("ADMIN_CONSOLE")}
-                  className="px-5 py-2.5 rounded-2xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white text-xs font-bold shadow cursor-pointer"
+                  className="px-5 py-2.5 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer"
                 >
                   Open Admin Console
                 </button>
-              </div>
+              </LiquidGlassCard>
             ) : portalData?.employee ? (
               <>
-                {/* Employee Profile Card */}
-                <div className="glass-card rounded-3xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                {/* Spatial Employee Profile Glass Card */}
+                <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                   <div className="flex items-center gap-4 min-w-0">
                     <div className="relative shrink-0">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
                         src={portalData.employee.profilePhotoUrl || ""}
                         alt={portalData.employee.fullName}
-                        className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-sky-400 shadow"
+                        className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-cyan-400/75 shadow-lg"
                       />
                       <label
                         title="Update Profile Photo"
-                        className="absolute -bottom-1.5 -right-1.5 w-7 h-7 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow cursor-pointer"
+                        className="absolute -bottom-1.5 -right-1.5 w-8 h-8 rounded-full lg-btn lg-btn-electric flex items-center justify-center cursor-pointer"
                       >
                         <Camera className="w-3.5 h-3.5" />
                         <input
@@ -1215,41 +1323,41 @@ export default function DutyManagementSystem() {
                         />
                       </label>
                     </div>
-                    <div className="min-w-0 space-y-1">
-                      <h2 className="text-base sm:text-xl font-black truncate">
+                    <div className="min-w-0 space-y-1.5">
+                      <h2 className="text-base sm:text-xl font-black tracking-tight truncate">
                         {portalData.employee.fullName}
                       </h2>
                       <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="px-2 py-0.5 rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-300 font-mono font-bold">
+                        <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-cyan-700 dark:text-cyan-300 font-mono font-bold">
                           {portalData.employee.spNumber}
                         </span>
-                        <span className="px-2 py-0.5 rounded-lg bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-bold">
+                        <span className="px-2.5 py-0.5 rounded-full bg-violet-500/15 border border-violet-400/35 text-violet-700 dark:text-violet-300 font-bold">
                           Shift {portalData.employee.defaultShift}
                         </span>
                       </div>
-                      <div className="flex flex-wrap gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                      <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300/85">
                         <span className="inline-flex items-center gap-1">
-                          <Briefcase className="w-3 h-3" />{" "}
+                          <Briefcase className="w-3 h-3 text-cyan-500" />{" "}
                           {portalData.employee.designation}
                         </span>
                         <span className="inline-flex items-center gap-1">
-                          <Building2 className="w-3 h-3" />{" "}
+                          <Building2 className="w-3 h-3 text-violet-400" />{" "}
                           {portalData.employee.department}
                         </span>
                         <span className="inline-flex items-center gap-1">
-                          <Phone className="w-3 h-3" />
+                          <Phone className="w-3 h-3 text-teal-400" />
                           {editingPhone ? (
-                            <span className="inline-flex items-center gap-1">
+                            <span className="inline-flex items-center gap-1.5">
                               <input
                                 type="tel"
                                 value={phoneDraft}
                                 onChange={(e) => setPhoneDraft(e.target.value)}
-                                className="w-28 px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-xs"
+                                className="w-28 px-2 py-0.5 rounded-lg lg-input text-xs"
                               />
                               <button
                                 type="button"
                                 onClick={handleUpdatePhone}
-                                className="text-emerald-600 font-bold cursor-pointer"
+                                className="text-teal-500 font-extrabold cursor-pointer"
                               >
                                 Save
                               </button>
@@ -1263,7 +1371,7 @@ export default function DutyManagementSystem() {
                                 <button
                                   type="button"
                                   onClick={() => setEditingPhone(true)}
-                                  className="text-sky-600 font-bold ml-1 cursor-pointer"
+                                  className="text-blue-600 dark:text-cyan-300 font-bold ml-1 cursor-pointer"
                                 >
                                   Edit
                                 </button>
@@ -1278,26 +1386,54 @@ export default function DutyManagementSystem() {
                   <button
                     type="button"
                     onClick={() => setPassModalOpen(true)}
-                    className="px-4 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white text-xs font-extrabold shadow flex items-center gap-2 cursor-pointer shrink-0"
+                    className="px-4 py-2.5 rounded-2xl lg-btn lg-btn-teal text-xs font-extrabold flex items-center gap-2 cursor-pointer shrink-0"
                   >
-                    <ShieldCheck className="w-4 h-4" />
+                    <ShieldCheck className="w-4 h-4 lg-icon-glow" />
                     <span>View Safety Pass</span>
                   </button>
-                </div>
+                </LiquidGlassCard>
 
-                {/* Monthly Summary Cards */}
+                {/* Monthly Summary 3D Glass Stat Row */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
                   {[
-                    { label: "Total Duty", val: portalData.summary.totalDuty, cls: "bg-gradient-to-br from-sky-500 to-indigo-600 text-white" },
-                    { label: "Shift A", val: portalData.summary.aShiftTotal, cls: "glass-card" },
-                    { label: "Shift B", val: portalData.summary.bShiftTotal, cls: "glass-card" },
-                    { label: "Shift C", val: portalData.summary.cShiftTotal, cls: "glass-card" },
-                    { label: "Shift G", val: portalData.summary.gShiftTotal, cls: "glass-card" },
-                    { label: "OFF Days", val: portalData.summary.totalOffDays, cls: "bg-red-500/12 border border-red-400/40 text-red-700 dark:text-red-300" },
-                    { label: "Leaves", val: portalData.summary.totalLeaves, cls: "bg-amber-500/12 border border-amber-400/40 text-amber-700 dark:text-amber-300" },
+                    {
+                      label: "Total Duty",
+                      val: portalData.summary.totalDuty,
+                      cls: "lg-btn lg-btn-electric text-white",
+                    },
+                    {
+                      label: "Shift A",
+                      val: portalData.summary.aShiftTotal,
+                      cls: "glass-card lg-holographic-rim",
+                    },
+                    {
+                      label: "Shift B",
+                      val: portalData.summary.bShiftTotal,
+                      cls: "glass-card lg-holographic-rim",
+                    },
+                    {
+                      label: "Shift C",
+                      val: portalData.summary.cShiftTotal,
+                      cls: "glass-card lg-holographic-rim",
+                    },
+                    {
+                      label: "Shift G",
+                      val: portalData.summary.gShiftTotal,
+                      cls: "glass-card lg-holographic-rim",
+                    },
+                    {
+                      label: "OFF Days",
+                      val: portalData.summary.totalOffDays,
+                      cls: "glass-card bg-red-500/15 border-red-400/50 text-red-700 dark:text-red-300",
+                    },
+                    {
+                      label: "Leaves",
+                      val: portalData.summary.totalLeaves,
+                      cls: "glass-card bg-amber-500/15 border-amber-400/50 text-amber-800 dark:text-amber-300",
+                    },
                   ].map((s) => (
                     <div key={s.label} className={`rounded-2xl p-3.5 ${s.cls}`}>
-                      <div className="text-[10px] font-bold uppercase opacity-80">
+                      <div className="text-[10px] font-bold uppercase tracking-wider opacity-80">
                         {s.label}
                       </div>
                       <div className="text-2xl font-black mt-0.5">{s.val}</div>
@@ -1305,11 +1441,11 @@ export default function DutyManagementSystem() {
                   ))}
                 </div>
 
-                {/* Attendance Calendar Card */}
-                <div className="glass-card rounded-3xl p-4 sm:p-5 space-y-4">
+                {/* Attendance Calendar Spatial Card */}
+                <LiquidGlassCard className="rounded-[2rem] p-4 sm:p-6 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <Calendar className="w-4 h-4 text-sky-500" />
+                      <Calendar className="w-4 h-4 text-cyan-400 lg-icon-glow" />
                       <h3 className="text-sm font-extrabold">
                         Attendance Calendar
                       </h3>
@@ -1318,7 +1454,7 @@ export default function DutyManagementSystem() {
                       <select
                         value={calMonth}
                         onChange={(e) => setCalMonth(e.target.value)}
-                        className="rounded-xl px-2.5 py-1.5 text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                        className="rounded-xl px-3 py-1.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
                       >
                         <option value="ALL">Full Year</option>
                         {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
@@ -1332,7 +1468,7 @@ export default function DutyManagementSystem() {
                       <select
                         value={calYear}
                         onChange={(e) => setCalYear(Number(e.target.value))}
-                        className="rounded-xl px-2.5 py-1.5 text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                        className="rounded-xl px-3 py-1.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
                       >
                         {[
                           now.getFullYear() - 1,
@@ -1359,7 +1495,7 @@ export default function DutyManagementSystem() {
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-xs">
                         <thead>
-                          <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] uppercase text-slate-500">
+                          <tr className="border-b border-white/15 text-[10px] uppercase text-slate-500 dark:text-slate-400">
                             <th className="py-2 pr-3">Date</th>
                             <th className="py-2 pr-3">Shift</th>
                             <th className="py-2 pr-3">IN</th>
@@ -1367,29 +1503,29 @@ export default function DutyManagementSystem() {
                             <th className="py-2">Status</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
+                        <tbody className="divide-y divide-slate-200/40 dark:divide-white/10">
                           {portalData.records.map((r) => (
                             <tr key={r.id}>
-                              <td className="py-2 pr-3 font-mono font-bold">
+                              <td className="py-2.5 pr-3 font-mono font-bold">
                                 {r.displayDate} ({r.dayOfWeek})
                               </td>
-                              <td className="py-2 pr-3 font-bold">
+                              <td className="py-2.5 pr-3 font-bold">
                                 {r.shiftCode}
                               </td>
-                              <td className="py-2 pr-3 font-mono">
+                              <td className="py-2.5 pr-3 font-mono">
                                 {r.dutyInTime}
                               </td>
-                              <td className="py-2 pr-3 font-mono">
+                              <td className="py-2.5 pr-3 font-mono">
                                 {r.dutyOutTime}
                               </td>
-                              <td className="py-2">
+                              <td className="py-2.5">
                                 <span
-                                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${
                                     r.shiftCode === "OFF"
                                       ? "bg-red-600 text-white"
                                       : r.shiftCode === "LEAVE"
                                         ? "bg-amber-500 text-slate-950"
-                                        : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                        : "bg-teal-500/20 text-teal-800 dark:text-teal-200 border border-teal-400/35"
                                   }`}
                                 >
                                   {r.attendanceStatus}
@@ -1401,7 +1537,7 @@ export default function DutyManagementSystem() {
                       </table>
                     </div>
                   )}
-                </div>
+                </LiquidGlassCard>
 
                 <SafetyPassModal
                   isOpen={passModalOpen}
@@ -1412,9 +1548,9 @@ export default function DutyManagementSystem() {
                 />
               </>
             ) : (
-              <div className="glass-card rounded-3xl p-8 text-center text-sm text-slate-500">
+              <LiquidGlassCard className="rounded-3xl p-8 text-center text-sm text-slate-500 dark:text-slate-300">
                 Loading your attendance portal...
-              </div>
+              </LiquidGlassCard>
             )}
           </div>
         )}
@@ -1423,16 +1559,18 @@ export default function DutyManagementSystem() {
         {/* 7. ADMIN MANAGEMENT CONSOLE                                       */}
         {/* ----------------------------------------------------------------- */}
         {screen === "ADMIN_CONSOLE" && session?.role === "ADMIN" && (
-          <AdminConsole
-            data={adminData}
-            loading={adminLoading}
-            onRefresh={loadAdminDashboard}
-            onNotice={showNotice}
-          />
+          <div className="lg-page-enter">
+            <AdminConsole
+              data={adminData}
+              loading={adminLoading}
+              onRefresh={loadAdminDashboard}
+              onNotice={showNotice}
+            />
+          </div>
         )}
       </main>
 
-      {/* Floating Bottom Navigation (Authenticated Screens Only) */}
+      {/* visionOS Floating Pill Bottom Navigation (Authenticated Screens Only) */}
       {showFloatingBottomNav && session && (
         <FloatingNav
           role={session.role}
@@ -1445,25 +1583,36 @@ export default function DutyManagementSystem() {
         />
       )}
 
-      {/* Duty OUT Employee Confirmation Popup */}
+      {/* Expandable Transparent 3D Liquid Glass FAB */}
+      <FloatingGlassFab
+        activeScreen={screen}
+        role={session?.role || null}
+        darkMode={darkMode}
+        hasBottomNav={showFloatingBottomNav}
+        onToggleTheme={() => setDarkMode((d) => !d)}
+        onNavigate={navigateTo}
+        onLogout={handleLogout}
+      />
+
+      {/* Duty OUT Employee Confirmation Liquid Glass Popup */}
       {punchOutConfirm && (
-        <div className="fixed inset-0 z-[120] bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-sm glass-card rounded-3xl p-6 space-y-4 text-center">
-            <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 text-emerald-600 flex items-center justify-center mx-auto">
-              <CheckCircle2 className="w-6 h-6" />
+        <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-4">
+          <LiquidGlassCard className="lg-modal-enter w-full max-w-sm rounded-[2rem] p-6 space-y-4 text-center">
+            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-teal-500 to-cyan-500 text-white flex items-center justify-center mx-auto shadow-lg border border-white/30">
+              <CheckCircle2 className="w-7 h-7 lg-icon-glow" />
             </div>
             <div>
-              <p className="text-[11px] font-bold uppercase text-slate-500">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-300">
                 Confirm Duty OUT
               </p>
               <h3 className="text-lg font-black mt-0.5">
                 {punchOutConfirm.fullName}
               </h3>
-              <p className="text-xs font-mono text-sky-600 dark:text-sky-400">
+              <p className="text-xs font-mono text-blue-600 dark:text-cyan-300">
                 {punchOutConfirm.spNumber} · {punchOutConfirm.designation}
               </p>
               {punchOutConfirm.openInTime && (
-                <p className="text-xs text-slate-500 mt-2">
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-2">
                   Active Shift {punchOutConfirm.openShift} · Punched IN at{" "}
                   <strong>{punchOutConfirm.openInTime}</strong>
                 </p>
@@ -1473,7 +1622,7 @@ export default function DutyManagementSystem() {
               <button
                 type="button"
                 onClick={() => setPunchOutConfirm(null)}
-                className="flex-1 py-2.5 rounded-2xl border border-slate-300 dark:border-slate-700 text-xs font-bold cursor-pointer"
+                className="flex-1 py-2.5 rounded-2xl lg-btn-glass text-xs font-bold cursor-pointer"
               >
                 Cancel
               </button>
@@ -1481,12 +1630,12 @@ export default function DutyManagementSystem() {
                 type="button"
                 disabled={punchBusy}
                 onClick={handleConfirmDutyOut}
-                className="flex-1 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white text-xs font-extrabold shadow cursor-pointer"
+                className="flex-1 py-2.5 rounded-2xl lg-btn lg-btn-teal text-xs font-extrabold cursor-pointer"
               >
                 Confirm Duty OUT
               </button>
             </div>
-          </div>
+          </LiquidGlassCard>
         </div>
       )}
 

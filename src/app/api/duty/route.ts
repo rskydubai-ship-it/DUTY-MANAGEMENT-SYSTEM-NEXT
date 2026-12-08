@@ -24,6 +24,8 @@ import {
 } from "@/lib/duty-utils";
 import { and, desc, eq } from "drizzle-orm";
 
+export const preferredRegion = "sin1";
+
 const FACE_MATCH_THRESHOLD = 0.72;
 
 export async function GET(req: NextRequest) {
