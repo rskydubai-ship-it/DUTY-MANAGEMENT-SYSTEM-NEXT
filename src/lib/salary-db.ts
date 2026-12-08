@@ -16,6 +16,7 @@ import {
   normalizeSkillMatrix,
   SalaryRateConfig,
   SalarySlipData,
+  UNVERIFIED_SKILL_SALARY_MESSAGE,
 } from "@/lib/salary-calc";
 import { and, desc, eq, lte, ne } from "drizzle-orm";
 
@@ -105,6 +106,7 @@ export interface ResolvedEmployeeSalaryResult {
     | "CASE_3_CURRENT_MONTH_LIVE"
     | "CASE_1_PREVIOUS_MONTH_ATTENDANCE"
     | "CASE_2_PREVIOUS_MONTH_EXCEL"
+    | "SKILL_UNVERIFIED"
     | "NOT_FOUND";
 }
 
@@ -217,8 +219,17 @@ export async function resolveEmployeeSalaryForMonth(params: {
       };
     }
 
+    const skill = normalizeSkillMatrix(emp.skillMatrix);
+    if (!skill) {
+      return {
+        found: false,
+        slip: null,
+        caseType: "SKILL_UNVERIFIED",
+        message: UNVERIFIED_SKILL_SALARY_MESSAGE,
+      };
+    }
+
     const activeConfig = await getActiveSalaryConfig();
-    const skill = normalizeSkillMatrix(emp.skillMatrix) || "SEMISKILLED";
     const otHours = adjustment
       ? Number(adjustment.otHours)
       : Number(activeConfig.defaultOtHours || 0);
@@ -253,11 +264,20 @@ export async function resolveEmployeeSalaryForMonth(params: {
   // CASE 1: PREVIOUS MONTH WITH SAVED ATTENDANCE CALENDAR DATA
   // =========================================================================
   if (monthApproved.length > 0 && emp) {
+    const skill = normalizeSkillMatrix(emp.skillMatrix);
+    if (!skill) {
+      return {
+        found: false,
+        slip: null,
+        caseType: "SKILL_UNVERIFIED",
+        message: UNVERIFIED_SKILL_SALARY_MESSAGE,
+      };
+    }
+
     const historicalConfig = await getEffectiveSalaryConfigForMonth(
       year,
       month
     );
-    const skill = normalizeSkillMatrix(emp.skillMatrix) || "SEMISKILLED";
 
     // Fetch historical OT from Admin monthly adjustment first; fallback to uploaded Excel OT if present; never assume 0 when historical OT exists
     const historicalOt = adjustment
@@ -300,7 +320,15 @@ export async function resolveEmployeeSalaryForMonth(params: {
   // CASE 2: PREVIOUS MONTH WITHOUT ATTENDANCE CALENDAR DATA -> EXCEL UPLOAD
   // =========================================================================
   if (excelRec) {
-    const skill = normalizeSkillMatrix(excelRec.skillMatrix) || "SEMISKILLED";
+    const skill = normalizeSkillMatrix(excelRec.skillMatrix);
+    if (!skill) {
+      return {
+        found: false,
+        slip: null,
+        caseType: "SKILL_UNVERIFIED",
+        message: UNVERIFIED_SKILL_SALARY_MESSAGE,
+      };
+    }
     const slip: SalarySlipData = {
       source: "PREVIOUS_MONTH_EXCEL",
       sourceLabel: "Admin-Uploaded Historical Excel Sheet",

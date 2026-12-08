@@ -1531,9 +1531,16 @@ export default function DutyManagementSystem() {
                         <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-cyan-700 dark:text-cyan-300 font-mono font-bold">
                           {portalData.employee.spNumber}
                         </span>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-400/35 text-violet-700 dark:text-violet-300 font-extrabold">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-extrabold border ${
+                            !portalData.employee.skillMatrix ||
+                            portalData.employee.skillMatrix === "UNVERIFIED"
+                              ? "bg-amber-500/18 border-amber-400/50 text-amber-800 dark:text-amber-200"
+                              : "bg-violet-500/15 border-violet-400/35 text-violet-700 dark:text-violet-300"
+                          }`}
+                        >
                           <Award className="w-2.5 h-2.5" />
-                          {portalData.employee.skillMatrix || "UNSKILLED"}
+                          {portalData.employee.skillMatrix || "UNVERIFIED"}
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-600 dark:text-slate-300/85">

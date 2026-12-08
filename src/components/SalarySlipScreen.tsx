@@ -24,10 +24,11 @@ interface SalarySlipScreenProps {
 interface SalaryApiResponse {
   found: boolean;
   caseType:
-    | "CURRENT_LIVE"
-    | "HISTORICAL_ATTENDANCE"
-    | "HISTORICAL_EXCEL"
-    | "MISSING_DATA";
+    | "CASE_3_CURRENT_MONTH_LIVE"
+    | "CASE_1_PREVIOUS_MONTH_ATTENDANCE"
+    | "CASE_2_PREVIOUS_MONTH_EXCEL"
+    | "SKILL_UNVERIFIED"
+    | "NOT_FOUND";
   slip: SalarySlipData | null;
   message: string | null;
   currentIst?: { year: number; month: number };
@@ -257,27 +258,35 @@ export default function SalarySlipScreen({
           </p>
         </LiquidGlassCard>
       ) : !data?.found || !slip ? (
-        /* Missing Previous Month Data Notice (Exact Admin Upload Message) */
+        /* Missing Data or UNVERIFIED Skill Matrix Notice */
         <LiquidGlassCard className="rounded-[2rem] p-7 text-center space-y-3">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/45 flex items-center justify-center">
-            <FileText className="w-7 h-7 text-amber-500" />
+            {data?.caseType === "SKILL_UNVERIFIED" ? (
+              <AlertTriangle className="w-7 h-7 text-amber-500" />
+            ) : (
+              <FileText className="w-7 h-7 text-amber-500" />
+            )}
           </div>
           <h3 className="text-base font-black text-slate-900 dark:text-white">
-            Salary Slip Not Available
+            {data?.caseType === "SKILL_UNVERIFIED"
+              ? "Skill Matrix Verification Required"
+              : "Salary Slip Not Available"}
           </h3>
           <p className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 max-w-md mx-auto">
             {data?.message ||
               "Salary data has not been uploaded by Admin for the selected month. Please contact Admin."}
           </p>
-          <div className="pt-2">
-            <button
-              type="button"
-              onClick={handleBackToCurrent}
-              className="px-5 py-2.5 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer"
-            >
-              Return to Current Month Live Salary
-            </button>
-          </div>
+          {mode === "history" && (
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={handleBackToCurrent}
+                className="px-5 py-2.5 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer"
+              >
+                Return to Current Month Live Salary
+              </button>
+            </div>
+          )}
         </LiquidGlassCard>
       ) : (
         /* Exact KHAN ENTERPRISE Pay Slip View */

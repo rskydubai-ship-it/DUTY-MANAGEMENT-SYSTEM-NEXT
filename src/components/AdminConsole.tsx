@@ -157,7 +157,7 @@ export default function AdminConsole({
     spNumber: "",
     fullName: "",
     department: "DISPATCH",
-    skillMatrix: "SEMISKILLED",
+    skillMatrix: "",
     phoneNumber: "",
     uanNumber: "",
     esicNumber: "",
@@ -168,7 +168,7 @@ export default function AdminConsole({
   const [editForm, setEditForm] = useState({
     fullName: "",
     department: "DISPATCH",
-    skillMatrix: "SEMISKILLED",
+    skillMatrix: "UNVERIFIED",
     phoneNumber: "",
     uanNumber: "",
     esicNumber: "",
@@ -663,7 +663,7 @@ export default function AdminConsole({
                         <div>
                           <p className="text-sm font-bold">{emp.fullName}</p>
                           <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                            {emp.spNumber} · {emp.skillMatrix || "UNSKILLED"} ·{" "}
+                            {emp.spNumber} · {emp.skillMatrix || "UNVERIFIED"} ·{" "}
                             {emp.registeredPhone || "No phone"}
                           </p>
                         </div>
@@ -835,7 +835,16 @@ export default function AdminConsole({
                               {emp.department || "DISPATCH"}
                             </td>
                             <td className="py-2 pr-3 font-bold">
-                              {emp.skillMatrix || "UNSKILLED"}
+                              <span
+                                className={
+                                  !emp.skillMatrix ||
+                                  emp.skillMatrix === "UNVERIFIED"
+                                    ? "px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 text-[10px] font-black"
+                                    : ""
+                                }
+                              >
+                                {emp.skillMatrix || "UNVERIFIED"}
+                              </span>
                             </td>
                             <td className="py-2 font-mono">
                               {emp.registeredPhone || "—"}
@@ -868,7 +877,7 @@ export default function AdminConsole({
                         <div>
                           <p className="text-sm font-bold">{emp.fullName}</p>
                           <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                            {emp.spNumber} · {emp.skillMatrix || "UNSKILLED"} ·{" "}
+                            {emp.spNumber} · {emp.skillMatrix || "UNVERIFIED"} ·{" "}
                             {emp.registeredPhone || "No phone"}
                           </p>
                         </div>
@@ -958,7 +967,7 @@ export default function AdminConsole({
                     <div>
                       <p className="text-sm font-bold">{emp.fullName}</p>
                       <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                        {emp.spNumber} · {emp.skillMatrix || "UNSKILLED"} ·{" "}
+                        {emp.spNumber} · {emp.skillMatrix || "UNVERIFIED"} ·{" "}
                         {emp.department || "DISPATCH"} · {emp.registeredPhone}
                       </p>
                     </div>
@@ -1180,7 +1189,7 @@ export default function AdminConsole({
                       </div>
                       <div className="text-[11px] text-slate-600 dark:text-slate-300">
                         {selectedMediaEmployee.department || "DISPATCH"} ·{" "}
-                        {selectedMediaEmployee.skillMatrix || "UNSKILLED"}
+                        {selectedMediaEmployee.skillMatrix || "UNVERIFIED"}
                       </div>
                     </div>
                   </div>
@@ -1263,6 +1272,7 @@ export default function AdminConsole({
                   }
                   className="rounded-xl px-3 py-2 text-xs font-bold lg-input text-slate-900 dark:text-white"
                 >
+                  <option value="">Select Skill Matrix *</option>
                   <option value="SKILLED">SKILLED</option>
                   <option value="SEMISKILLED">SEMISKILLED</option>
                   <option value="UNSKILLED">UNSKILLED</option>
@@ -1329,7 +1339,7 @@ export default function AdminConsole({
                       spNumber: "",
                       fullName: "",
                       department: "DISPATCH",
-                      skillMatrix: "SEMISKILLED",
+                      skillMatrix: "",
                       phoneNumber: "",
                       uanNumber: "",
                       esicNumber: "",
@@ -1445,9 +1455,15 @@ export default function AdminConsole({
                         <div className="font-bold text-slate-700 dark:text-slate-200">
                           {emp.department || "DISPATCH"}
                         </div>
-                        <div className="inline-flex items-center gap-1 text-[10px] font-extrabold text-violet-700 dark:text-violet-300">
+                        <div
+                          className={`inline-flex items-center gap-1 text-[10px] font-extrabold ${
+                            !emp.skillMatrix || emp.skillMatrix === "UNVERIFIED"
+                              ? "px-2 py-0.5 mt-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-400/45"
+                              : "text-violet-700 dark:text-violet-300"
+                          }`}
+                        >
                           <Award className="w-2.5 h-2.5" />
-                          {emp.skillMatrix || "UNSKILLED"}
+                          {emp.skillMatrix || "UNVERIFIED"}
                         </div>
                       </td>
                       <td className="py-2.5 pr-3">
@@ -1492,7 +1508,7 @@ export default function AdminConsole({
                             setEditForm({
                               fullName: emp.fullName,
                               department: emp.department || "DISPATCH",
-                              skillMatrix: emp.skillMatrix || "UNSKILLED",
+                              skillMatrix: emp.skillMatrix || "UNVERIFIED",
                               phoneNumber: emp.registeredPhone || "",
                               uanNumber: emp.uanNumber || "",
                               esicNumber: emp.esicNumber || "",
@@ -1613,6 +1629,11 @@ export default function AdminConsole({
                   }
                   className="rounded-xl px-3 py-2 text-xs font-bold lg-input text-slate-900 dark:text-white"
                 >
+                  {editForm.skillMatrix === "UNVERIFIED" && (
+                    <option value="UNVERIFIED">
+                      UNVERIFIED (Confirm Skill)
+                    </option>
+                  )}
                   <option value="SKILLED">SKILLED</option>
                   <option value="SEMISKILLED">SEMISKILLED</option>
                   <option value="UNSKILLED">UNSKILLED</option>

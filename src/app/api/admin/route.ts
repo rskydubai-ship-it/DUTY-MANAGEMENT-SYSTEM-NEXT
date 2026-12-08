@@ -31,14 +31,15 @@ import {
 } from "@/lib/duty-utils";
 import { and, desc, eq, sql } from "drizzle-orm";
 
-const ALLOWED_SKILL_MATRICES = new Set(["SKILLED", "SEMISKILLED", "UNSKILLED"]);
-function normalizeSkillMatrix(value: unknown, fallback = "UNSKILLED"): string {
-  const clean = String(value || "").trim().toUpperCase();
-  if (ALLOWED_SKILL_MATRICES.has(clean)) return clean;
-  if (clean.includes("SEMI")) return "SEMISKILLED";
-  if (clean.includes("UN")) return "UNSKILLED";
-  if (clean.includes("SKILL")) return "SKILLED";
-  return fallback;
+function parseVerifiedSkillMatrix(value: unknown): string | null {
+  const clean = String(value ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/[\s_-]+/g, "");
+  if (clean === "SKILLED" || clean === "S") return "SKILLED";
+  if (clean === "SEMISKILLED" || clean === "SS") return "SEMISKILLED";
+  if (clean === "UNSKILLED" || clean === "US") return "UNSKILLED";
+  return null;
 }
 
 export const preferredRegion = "sin1";
@@ -186,7 +187,7 @@ export async function GET(req: NextRequest) {
       return {
         ...emp,
         department: emp.department || "DISPATCH",
-        skillMatrix: emp.skillMatrix || "UNSKILLED",
+        skillMatrix: emp.skillMatrix || "UNVERIFIED",
         hasProfilePhoto: Boolean(emp.hasProfilePhoto),
         profilePhotoUrl: null,
         accountStatus: acc?.accountStatus || "UNREGISTERED",
@@ -208,7 +209,7 @@ export async function GET(req: NextRequest) {
           profilePhotoUrl: "",
           department: emp?.department || "DISPATCH",
           designation: emp?.designation || "",
-          skillMatrix: emp?.skillMatrix || "UNSKILLED",
+          skillMatrix: emp?.skillMatrix || "UNVERIFIED",
         };
       });
 
@@ -845,7 +846,7 @@ export async function POST(req: NextRequest) {
         String(body.department || "").trim() || "DISPATCH";
       const designation =
         String(body.designation || "").trim() || "DISPATCH";
-      const skillMatrix = normalizeSkillMatrix(body.skillMatrix, "UNSKILLED");
+      const skillMatrix = parseVerifiedSkillMatrix(body.skillMatrix);
       const uanNumber = String(body.uanNumber || "").trim() || null;
       const esicNumber = String(body.esicNumber || "").trim() || null;
       const phoneNumber = String(body.phoneNumber || "").replace(/[^\d]/g, "");
@@ -856,6 +857,15 @@ export async function POST(req: NextRequest) {
       if (!spNumber || !fullName) {
         return NextResponse.json(
           { error: "SP Number and Full Name are required." },
+          { status: 400 }
+        );
+      }
+      if (!skillMatrix) {
+        return NextResponse.json(
+          {
+            error:
+              "Please select a verified Skill Matrix (SKILLED, SEMISKILLED, or UNSKILLED).",
+          },
           { status: 400 }
         );
       }
@@ -971,9 +981,23 @@ export async function POST(req: NextRequest) {
       const designation = String(
         body.designation || existing.designation || "DISPATCH"
       ).trim();
-      const skillMatrix = body.skillMatrix
-        ? normalizeSkillMatrix(body.skillMatrix, existing.skillMatrix || "UNSKILLED")
-        : existing.skillMatrix || "UNSKILLED";
+      const requestedSkillRaw = String(body.skillMatrix ?? "").trim().toUpperCase();
+      let skillMatrix = existing.skillMatrix || "UNVERIFIED";
+      if (requestedSkillRaw && requestedSkillRaw !== "UNVERIFIED") {
+        const parsedSkill = parseVerifiedSkillMatrix(requestedSkillRaw);
+        if (!parsedSkill) {
+          return NextResponse.json(
+            {
+              error:
+                "Skill Matrix must be SKILLED, SEMISKILLED, or UNSKILLED.",
+            },
+            { status: 400 }
+          );
+        }
+        skillMatrix = parsedSkill;
+      } else if (requestedSkillRaw === "UNVERIFIED") {
+        skillMatrix = "UNVERIFIED";
+      }
       const uanNumber =
         body.uanNumber !== undefined
           ? String(body.uanNumber || "").trim() || null
@@ -1468,7 +1492,8 @@ export async function POST(req: NextRequest) {
 
           const newDept = department || "DISPATCH";
           const newShift = SHIFT_DEFINITIONS[defaultShift] ? defaultShift : "A";
-          const newSkill = normalizeSkillMatrix(raw?.skillMatrix, "UNSKILLED");
+          const newSkill =
+            parseVerifiedSkillMatrix(raw?.skillMatrix) || "UNVERIFIED";
           const newUan = String(raw?.uanNumber || "").trim() || null;
           const newEsic = String(raw?.esicNumber || "").trim() || null;
           const [created] = await tx

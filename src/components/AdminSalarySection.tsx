@@ -270,7 +270,10 @@ export default function AdminSalarySection({
     : null;
 
   const estimatedOtPreview = useMemo(() => {
-    const skill = (selectedAdjEmp?.skillMatrix || "SEMISKILLED").toUpperCase();
+    const skill = (selectedAdjEmp?.skillMatrix || "UNVERIFIED").toUpperCase();
+    if (!["SKILLED", "SEMISKILLED", "UNSKILLED"].includes(skill)) {
+      return { verified: false, dutyRate: 0, otRate: 0, otPay: 0 };
+    }
     const dutyRate =
       skill === "SKILLED"
         ? Number(configForm.skilledDutyRate) || 491
@@ -280,7 +283,7 @@ export default function AdminSalarySection({
     const otRate = excelRound(dutyRate / 4);
     const hours = Number(adjForm.otHours) || 0;
     const otPay = excelRound(hours * otRate);
-    return { dutyRate, otRate, otPay };
+    return { verified: true, dutyRate, otRate, otPay };
   }, [selectedAdjEmp, configForm, adjForm.otHours]);
 
   // Save SALARY RATES & ALLOWANCES
@@ -1032,7 +1035,7 @@ export default function AdminSalarySection({
               <option value="">Select Employee (SP Number) *</option>
               {filteredAdjEmployees.map((e) => (
                 <option key={e.spNumber} value={e.spNumber}>
-                  {e.spNumber} — {e.fullName} ({e.skillMatrix || "UNSKILLED"})
+                  {e.spNumber} — {e.fullName} ({e.skillMatrix || "UNVERIFIED"})
                 </option>
               ))}
             </select>
@@ -1046,12 +1049,19 @@ export default function AdminSalarySection({
                   ({selectedAdjEmp.spNumber})
                 </span>{" "}
                 · Skill:{" "}
-                <strong>{selectedAdjEmp.skillMatrix || "UNSKILLED"}</strong>
+                <strong>{selectedAdjEmp.skillMatrix || "UNVERIFIED"}</strong>
               </div>
-              <div className="font-mono text-[11px] font-bold text-teal-700 dark:text-teal-300">
-                OT Rate: ₹{estimatedOtPreview.otRate}/hr · Est. OT Pay: ₹
-                {estimatedOtPreview.otPay}
-              </div>
+              {estimatedOtPreview.verified ? (
+                <div className="font-mono text-[11px] font-bold text-teal-700 dark:text-teal-300">
+                  OT Rate: ₹{estimatedOtPreview.otRate}/hr · Est. OT Pay: ₹
+                  {estimatedOtPreview.otPay}
+                </div>
+              ) : (
+                <div className="text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                  UNVERIFIED — Confirm skill in Employees tab before salary
+                  calculation
+                </div>
+              )}
             </div>
           )}
 

@@ -267,7 +267,7 @@ export async function GET(req: NextRequest) {
         ? {
             ...emp,
             department: emp.department || "DISPATCH",
-            skillMatrix: emp.skillMatrix || "UNSKILLED",
+            skillMatrix: emp.skillMatrix || "UNVERIFIED",
           }
         : null,
       safetyPass: pass || null,

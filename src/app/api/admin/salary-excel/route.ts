@@ -248,7 +248,7 @@ export async function POST(req: NextRequest) {
           allowanceFlag: r.allowanceFlag,
           uanNumber: r.uanNumber || null,
           esicNumber: r.esicNumber || null,
-          skillMatrix: r.skillMatrix || "SEMISKILLED",
+          skillMatrix: r.skillMatrix || "UNVERIFIED",
           dutyAttend: r.dutyAttend.toFixed(2),
           otHours: r.otHours.toFixed(2),
           dailyRate: r.dailyRate.toFixed(2),

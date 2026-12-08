@@ -174,7 +174,7 @@ export async function GET(req: NextRequest) {
           fullName: row.full_name,
           department: row.department || "DISPATCH",
           designation: row.designation,
-          skillMatrix: row.skill_matrix || "UNSKILLED",
+          skillMatrix: row.skill_matrix || "UNVERIFIED",
           ...(isAdmin ? { phoneNumber: row.phone_number } : {}),
           defaultShift: row.default_shift,
           scheduledTiming:

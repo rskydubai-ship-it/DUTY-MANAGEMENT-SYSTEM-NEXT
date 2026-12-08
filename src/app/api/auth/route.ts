@@ -134,7 +134,7 @@ export async function GET(req: NextRequest) {
       employee: {
         ...emp,
         department: emp.department || "DISPATCH",
-        skillMatrix: emp.skillMatrix || "UNSKILLED",
+        skillMatrix: emp.skillMatrix || "UNVERIFIED",
         phoneNumber: account.phoneNumber || emp.phoneNumber,
         accountStatus: account.accountStatus,
         lastLoginAt: account.lastLoginAt,
@@ -198,11 +198,11 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      if (rawSkillMatrix && !ALLOWED_SKILLS.has(rawSkillMatrix)) {
+      if (!ALLOWED_SKILLS.has(rawSkillMatrix)) {
         return NextResponse.json(
           {
             error:
-              "Skill Matrix must be SKILLED, SEMISKILLED, or UNSKILLED.",
+              "Please select a verified Skill Matrix (SKILLED, SEMISKILLED, or UNSKILLED).",
           },
           { status: 400 }
         );
@@ -290,21 +290,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const resolvedSkillMatrix = ALLOWED_SKILLS.has(rawSkillMatrix)
-        ? rawSkillMatrix
-        : ALLOWED_SKILLS.has(String(masterEmp.skillMatrix || "").toUpperCase())
-          ? String(masterEmp.skillMatrix).toUpperCase()
-          : "";
-
-      if (!resolvedSkillMatrix) {
-        return NextResponse.json(
-          {
-            error:
-              "Please select your Skill Matrix (SKILLED, SEMISKILLED, or UNSKILLED).",
-          },
-          { status: 400 }
-        );
-      }
+      const resolvedSkillMatrix = rawSkillMatrix;
 
       const initialStatus = requireAdminApproval
         ? "PENDING_APPROVAL"
@@ -355,8 +341,7 @@ export async function POST(req: NextRequest) {
           });
 
         const nextDepartment =
-          !masterEmp.department ||
-          masterEmp.department === "Operations Division"
+          !masterEmp.department || !masterEmp.department.trim()
             ? "DISPATCH"
             : masterEmp.department;
 

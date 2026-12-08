@@ -19,7 +19,7 @@ export const employees = pgTable(
     fullName: text("full_name").notNull(),
     department: text("department").notNull().default("DISPATCH"),
     designation: text("designation").notNull(),
-    skillMatrix: text("skill_matrix").notNull().default("SEMISKILLED"), // SKILLED | SEMISKILLED | UNSKILLED
+    skillMatrix: text("skill_matrix").notNull().default("UNVERIFIED"), // SKILLED | SEMISKILLED | UNSKILLED | UNVERIFIED
     uanNumber: text("uan_number"),
     esicNumber: text("esic_number"),
     phoneNumber: text("phone_number"),

@@ -1,14 +1,33 @@
 -- =============================================================================
--- Duty Management System — Account 1 Additive Migration (0002)
--- Safe, idempotent migration for execution in Account 1 Supabase SQL Editor.
--- ZERO tables dropped. ZERO employee or attendance records deleted.
+-- Duty Management System — Account 1 PREVIEW-ONLY Additive Migration (Revised)
+--
+-- SAFETY GUARANTEES:
+--   * ZERO DROP / TRUNCATE / DELETE statements.
+--   * ZERO UPDATE statements on any existing table.
+--   * Existing employees default to skill_matrix = 'UNVERIFIED' (NOT SEMISKILLED).
+--   * Existing profile_photo_url and department values remain 100% unchanged.
+--   * RLS is NOT enabled on existing tables or new tables in this script.
+--   * 100% additive & safe alongside live Production (`main`).
 -- =============================================================================
 
 BEGIN;
 
--- 1. Extend `employees` with Skill Matrix, UAN, ESIC & default DISPATCH department
+-- 1. Extend `employees` with new columns only (existing rows remain untouched)
 ALTER TABLE employees
-  ADD COLUMN IF NOT EXISTS skill_matrix TEXT NOT NULL DEFAULT 'SEMISKILLED';
+  ADD COLUMN IF NOT EXISTS skill_matrix TEXT NOT NULL DEFAULT 'UNVERIFIED';
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'employees_skill_matrix_check'
+  ) THEN
+    ALTER TABLE employees
+      ADD CONSTRAINT employees_skill_matrix_check
+      CHECK (skill_matrix IN ('SKILLED', 'SEMISKILLED', 'UNSKILLED', 'UNVERIFIED'));
+  END IF;
+END $$;
 
 ALTER TABLE employees
   ADD COLUMN IF NOT EXISTS uan_number TEXT;
@@ -16,30 +35,14 @@ ALTER TABLE employees
 ALTER TABLE employees
   ADD COLUMN IF NOT EXISTS esic_number TEXT;
 
+-- Applies ONLY to future inserts that omit department; existing rows are NOT modified
 ALTER TABLE employees
   ALTER COLUMN department SET DEFAULT 'DISPATCH';
-
--- Backfill only missing/blank or legacy default department to DISPATCH
--- (preserves any custom department previously set by Admin)
-UPDATE employees
-SET department = 'DISPATCH', updated_at = NOW()
-WHERE department IS NULL
-   OR BTRIM(department) = ''
-   OR department = 'Operations Division';
-
--- Enforce strict separation between registration face capture and employee DP:
--- Clear profile_photo_url ONLY where it is an exact copy of face_profiles.reference_photo_data
-UPDATE employees e
-SET profile_photo_url = NULL, updated_at = NOW()
-FROM face_profiles fp
-WHERE e.sp_number = fp.sp_number
-  AND e.profile_photo_url IS NOT NULL
-  AND e.profile_photo_url = fp.reference_photo_data;
 
 CREATE INDEX IF NOT EXISTS employees_skill_matrix_idx
   ON employees (skill_matrix);
 
--- 2. Extend `duty_entries` and `approved_attendance` with Auto Punch Out tracking
+-- 2. Extend `duty_entries` and `approved_attendance` with Auto Duty OUT tracking
 ALTER TABLE duty_entries
   ADD COLUMN IF NOT EXISTS is_auto_punch_out BOOLEAN NOT NULL DEFAULT FALSE;
 
@@ -53,10 +56,10 @@ CREATE INDEX IF NOT EXISTS duty_entries_open_in_idx
   ON duty_entries (sp_number, duty_date)
   WHERE duty_in_time IS NOT NULL AND (duty_out_time IS NULL OR duty_out_time = '');
 
--- 3. New Table: `salary_configs` (Versioned Admin Salary Rates & Allowances with Effective Dates)
+-- 3. New Table: `salary_configs` (Versioned Admin Salary Rates & Allowances)
 CREATE TABLE IF NOT EXISTS salary_configs (
   id SERIAL PRIMARY KEY,
-  effective_from TEXT NOT NULL, -- YYYY-MM-DD (used to resolve historical rates for Case 1)
+  effective_from TEXT NOT NULL, -- YYYY-MM-DD
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   skilled_duty_rate NUMERIC(10, 2) NOT NULL DEFAULT 491.00,
   semiskilled_duty_rate NUMERIC(10, 2) NOT NULL DEFAULT 447.00,
@@ -85,7 +88,7 @@ CREATE INDEX IF NOT EXISTS salary_configs_active_idx
 CREATE INDEX IF NOT EXISTS salary_configs_effective_from_idx
   ON salary_configs (effective_from DESC);
 
--- Seed initial default configuration ONLY if salary_configs is currently empty
+-- Seed 1 baseline rate row ONLY if `salary_configs` is currently empty
 INSERT INTO salary_configs (
   effective_from,
   is_active,
@@ -121,7 +124,7 @@ SELECT
   TO_CHAR(NOW() AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH12:MI AM') || ' IST'
 WHERE NOT EXISTS (SELECT 1 FROM salary_configs);
 
--- 4. New Table: `monthly_salary_adjustments` (Employee-wise Current/Historical OT, Advance, Leave/Holiday/Extra)
+-- 4. New Table: `monthly_salary_adjustments` (Employee-wise OT, Advance, Leave/Holiday/Extra)
 CREATE TABLE IF NOT EXISTS monthly_salary_adjustments (
   id SERIAL PRIMARY KEY,
   sp_number TEXT NOT NULL,
@@ -145,7 +148,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS monthly_salary_adj_sp_ym_uniq
 CREATE INDEX IF NOT EXISTS monthly_salary_adj_ym_idx
   ON monthly_salary_adjustments (salary_year, salary_month);
 
--- 5. New Table: `salary_upload_batches` (Audit metadata for Admin multi-sheet Excel uploads)
+-- 5. New Table: `salary_upload_batches` (Audit metadata for KHAN1/KHAN2 Excel uploads)
 CREATE TABLE IF NOT EXISTS salary_upload_batches (
   id SERIAL PRIMARY KEY,
   salary_year INTEGER NOT NULL,
@@ -168,7 +171,7 @@ CREATE TABLE IF NOT EXISTS salary_upload_batches (
 CREATE INDEX IF NOT EXISTS salary_upload_batches_ym_idx
   ON salary_upload_batches (salary_year, salary_month);
 
--- 6. New Table: `monthly_salary_records` (Immutable historical salary records per employee & month from KHAN1/KHAN2 Excel)
+-- 6. New Table: `monthly_salary_records` (Immutable historical KHAN1/KHAN2 payroll rows)
 CREATE TABLE IF NOT EXISTS monthly_salary_records (
   id SERIAL PRIMARY KEY,
   batch_id INTEGER NOT NULL REFERENCES salary_upload_batches(id) ON DELETE RESTRICT,
@@ -217,7 +220,7 @@ CREATE INDEX IF NOT EXISTS monthly_salary_rec_ym_idx
 CREATE INDEX IF NOT EXISTS monthly_salary_rec_batch_idx
   ON monthly_salary_records (batch_id);
 
--- 7. New Table: `schedule_executions` (Idempotent audit ledger for server-side Automatic Duty OUT schedule runs)
+-- 7. New Table: `schedule_executions` (Idempotent audit log for Auto Duty OUT)
 CREATE TABLE IF NOT EXISTS schedule_executions (
   id SERIAL PRIMARY KEY,
   execution_id TEXT NOT NULL UNIQUE,
@@ -231,25 +234,6 @@ CREATE TABLE IF NOT EXISTS schedule_executions (
 CREATE UNIQUE INDEX IF NOT EXISTS schedule_executions_exec_id_idx
   ON schedule_executions (execution_id);
 
--- 8. Row Level Security (RLS) hardening across all application tables
--- Blocks direct anon/authenticated PostgREST access while server-side PostgreSQL
--- connections (postgres / service_role) remain fully authorized.
-ALTER TABLE employees ENABLE ROW LEVEL SECURITY;
-ALTER TABLE user_accounts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE face_profiles ENABLE ROW LEVEL SECURITY;
-ALTER TABLE safety_passes ENABLE ROW LEVEL SECURITY;
-ALTER TABLE duty_entries ENABLE ROW LEVEL SECURITY;
-ALTER TABLE approved_attendance ENABLE ROW LEVEL SECURITY;
-ALTER TABLE shift_assignments ENABLE ROW LEVEL SECURITY;
-ALTER TABLE leave_records ENABLE ROW LEVEL SECURITY;
-ALTER TABLE off_day_records ENABLE ROW LEVEL SECURITY;
-ALTER TABLE admin_users ENABLE ROW LEVEL SECURITY;
-ALTER TABLE approval_history ENABLE ROW LEVEL SECURITY;
-ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE salary_configs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE monthly_salary_adjustments ENABLE ROW LEVEL SECURITY;
-ALTER TABLE salary_upload_batches ENABLE ROW LEVEL SECURITY;
-ALTER TABLE monthly_salary_records ENABLE ROW LEVEL SECURITY;
-ALTER TABLE schedule_executions ENABLE ROW LEVEL SECURITY;
+-- RLS intentionally NOT enabled on existing or new tables in this Preview migration.
 
 COMMIT;

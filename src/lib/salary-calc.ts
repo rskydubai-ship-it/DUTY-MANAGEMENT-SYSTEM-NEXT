@@ -32,6 +32,9 @@ export const COMPANY_HEADER = {
 export const MISSING_SALARY_DATA_MESSAGE =
   "Salary data has not been uploaded by Admin for the selected month. Please contact Admin.";
 
+export const UNVERIFIED_SKILL_SALARY_MESSAGE =
+  "Your Skill Matrix is currently UNVERIFIED. Please contact Admin to confirm your skill category (SKILLED, SEMISKILLED, or UNSKILLED) before calculating salary.";
+
 export interface SalaryRateConfig {
   id?: number;
   effectiveFrom: string; // YYYY-MM-DD

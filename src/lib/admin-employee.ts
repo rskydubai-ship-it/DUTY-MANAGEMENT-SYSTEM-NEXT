@@ -84,7 +84,7 @@ export async function resolveAdminEmployee(
       fullName: row.full_name,
       department: row.department || "DISPATCH",
       designation: row.designation,
-      skillMatrix: row.skill_matrix || "SEMISKILLED",
+      skillMatrix: row.skill_matrix || "UNVERIFIED",
       uanNumber: row.uan_number,
       esicNumber: row.esic_number,
       phoneNumber: row.phone_number,
