@@ -8,6 +8,7 @@ import {
 } from "@/lib/duty-utils";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = "sin1";
 
 interface ValidateQueryRow {
   id: number;

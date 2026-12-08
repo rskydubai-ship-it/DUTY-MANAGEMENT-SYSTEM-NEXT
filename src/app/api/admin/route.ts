@@ -31,6 +31,8 @@ import {
 } from "@/lib/duty-utils";
 import { and, desc, eq } from "drizzle-orm";
 
+export const preferredRegion = "sin1";
+
 function verifyAdminRequest(req: NextRequest) {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
   const session = verifySessionToken(token);

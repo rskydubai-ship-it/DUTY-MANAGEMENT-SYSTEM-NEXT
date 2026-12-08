@@ -9,6 +9,8 @@ import {
 } from "@/lib/duty-utils";
 import { desc, eq } from "drizzle-orm";
 
+export const preferredRegion = "sin1";
+
 export async function GET(req: NextRequest) {
   try {
     const token = req.cookies.get(SESSION_COOKIE)?.value;

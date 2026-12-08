@@ -23,6 +23,8 @@ import {
 } from "@/lib/duty-utils";
 import { eq } from "drizzle-orm";
 
+export const preferredRegion = "sin1";
+
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = 20;
 const rateBuckets = new Map<string, number[]>();
