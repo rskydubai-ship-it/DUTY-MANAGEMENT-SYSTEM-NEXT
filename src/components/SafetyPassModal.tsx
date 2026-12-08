@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ShieldCheck,
   ZoomIn,
@@ -38,9 +39,9 @@ export default function SafetyPassModal({
 }: SafetyPassModalProps) {
   const [zoom, setZoom] = useState(1);
 
-  if (!isOpen) return null;
+  if (!isOpen || typeof document === "undefined") return null;
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-3 sm:p-6">
       <div className="lg-modal-enter w-full max-w-3xl glass-card lg-holographic-rim rounded-[2rem] overflow-hidden flex flex-col max-h-[92dvh]">
         <div className="px-4 sm:px-6 py-4 bg-gradient-to-r from-[#060d1f] via-[#15285c] to-[#0d3b5c] text-white flex flex-wrap items-center justify-between gap-2 border-b border-white/15">
@@ -159,6 +160,7 @@ export default function SafetyPassModal({
           </>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
