@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import * as XLSX from "xlsx";
 import { jsPDF } from "jspdf";
 import {
@@ -111,8 +111,12 @@ export default function ReportsSection({
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<ReportResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const reportAbortRef = useRef<AbortController | null>(null);
 
   const loadReport = useCallback(async () => {
+    reportAbortRef.current?.abort();
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
@@ -122,14 +126,21 @@ export default function ReportsSection({
         ...(spFilter ? { spNumber: spFilter } : {}),
         ...(designationFilter ? { designation: designationFilter } : {}),
       });
-      const res = await fetch(`/api/reports?${qs.toString()}`);
+      const res = await fetch(`/api/reports?${qs.toString()}`, {
+        signal: controller.signal,
+        cache: "no-store",
+      });
       const json = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(json.error || "Failed to load report");
       setData(json);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "Report failed");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [year, month, spFilter, designationFilter]);
 
@@ -137,7 +148,10 @@ export default function ReportsSection({
     const id = setTimeout(() => {
       void loadReport();
     }, 0);
-    return () => clearTimeout(id);
+    return () => {
+      clearTimeout(id);
+      reportAbortRef.current?.abort();
+    };
   }, [loadReport]);
 
   const exportExcel = () => {

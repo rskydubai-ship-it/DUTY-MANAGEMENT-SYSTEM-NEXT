@@ -1,6 +1,5 @@
-import { db } from "@/db";
-import { adminUsers, employees } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { getPool } from "@/db";
+import { employees } from "@/db/schema";
 
 export type LinkedEmployeeRecord = typeof employees.$inferSelect;
 
@@ -9,9 +8,23 @@ export interface AdminEmployeeLink {
   linkedSpNumber: string | null;
 }
 
+interface LinkedEmployeeRow {
+  id: number;
+  sp_number: string;
+  full_name: string;
+  department: string;
+  designation: string;
+  phone_number: string | null;
+  default_shift: string;
+  is_master_active: boolean;
+  created_at: Date;
+  updated_at: Date;
+}
+
 /**
  * Resolves the active employee record belonging to an authenticated admin
- * using ONLY verified explicit relationships:
+ * using ONLY verified explicit relationships in a single lightweight query
+ * (omitting heavy profile_photo_url blobs):
  * 1. `admin_users.employee_id` -> active `employees.id`
  * 2. `admin_users.sp_number` -> active `employees.sp_number`
  * 3. Exact match of `admin_users.username` against active `employees.sp_number`
@@ -26,61 +39,52 @@ export async function resolveAdminEmployee(
     return { linkedEmployee: null, linkedSpNumber: null };
   }
 
-  const [admin] = await db
-    .select({
-      employeeId: adminUsers.employeeId,
-      spNumber: adminUsers.spNumber,
-    })
-    .from(adminUsers)
-    .where(eq(adminUsers.username, cleanUsername));
+  const res = await getPool().query<LinkedEmployeeRow>(
+    `
+    SELECT
+      e.id,
+      e.sp_number,
+      e.full_name,
+      e.department,
+      e.designation,
+      e.phone_number,
+      e.default_shift,
+      e.is_master_active,
+      e.created_at,
+      e.updated_at
+    FROM admin_users a
+    JOIN employees e
+      ON e.is_master_active = TRUE
+     AND (
+       (a.employee_id IS NOT NULL AND e.id = a.employee_id)
+       OR (a.employee_id IS NULL AND a.sp_number IS NOT NULL AND e.sp_number = UPPER(TRIM(a.sp_number)))
+       OR (a.employee_id IS NULL AND a.sp_number IS NULL AND e.sp_number = UPPER(TRIM(a.username)))
+     )
+    WHERE a.username = $1
+    LIMIT 1
+    `,
+    [cleanUsername]
+  );
 
-  if (admin?.employeeId) {
-    const [byId] = await db
-      .select()
-      .from(employees)
-      .where(
-        and(
-          eq(employees.id, admin.employeeId),
-          eq(employees.isMasterActive, true)
-        )
-      );
-    return byId
-      ? { linkedEmployee: byId, linkedSpNumber: byId.spNumber }
-      : { linkedEmployee: null, linkedSpNumber: null };
+  const row = res.rows[0];
+  if (!row) {
+    return { linkedEmployee: null, linkedSpNumber: null };
   }
 
-  if (admin?.spNumber) {
-    const cleanSp = admin.spNumber.trim().toUpperCase();
-    const [bySp] = await db
-      .select()
-      .from(employees)
-      .where(
-        and(
-          eq(employees.spNumber, cleanSp),
-          eq(employees.isMasterActive, true)
-        )
-      );
-    return bySp
-      ? { linkedEmployee: bySp, linkedSpNumber: bySp.spNumber }
-      : { linkedEmployee: null, linkedSpNumber: null };
-  }
-
-  const [directMatch] = await db
-    .select()
-    .from(employees)
-    .where(
-      and(
-        eq(employees.spNumber, cleanUsername),
-        eq(employees.isMasterActive, true)
-      )
-    );
-
-  if (directMatch) {
-    return {
-      linkedEmployee: directMatch,
-      linkedSpNumber: directMatch.spNumber,
-    };
-  }
-
-  return { linkedEmployee: null, linkedSpNumber: null };
+  return {
+    linkedEmployee: {
+      id: row.id,
+      spNumber: row.sp_number,
+      fullName: row.full_name,
+      department: row.department,
+      designation: row.designation,
+      phoneNumber: row.phone_number,
+      defaultShift: row.default_shift,
+      profilePhotoUrl: null,
+      isMasterActive: row.is_master_active,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    },
+    linkedSpNumber: row.sp_number,
+  };
 }

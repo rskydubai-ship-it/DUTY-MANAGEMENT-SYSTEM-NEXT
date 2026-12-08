@@ -1,14 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/db";
-import {
-  dutyEntries,
-  employees,
-  faceProfiles,
-  safetyPasses,
-  userAccounts,
-} from "@/db/schema";
-import { ensureAdminBootstrapped } from "@/lib/bootstrap";
-import { desc, eq } from "drizzle-orm";
+import { getPool } from "@/db";
 import {
   getNowIST,
   SESSION_COOKIE,
@@ -16,111 +7,192 @@ import {
   verifySessionToken,
 } from "@/lib/duty-utils";
 
+export const dynamic = "force-dynamic";
+
+interface ValidateQueryRow {
+  id: number;
+  sp_number: string;
+  full_name: string;
+  department: string;
+  designation: string;
+  phone_number: string | null;
+  default_shift: string;
+  is_master_active: boolean;
+  profile_photo_url?: string | null;
+  account_status: string | null;
+  has_face_profile: boolean;
+  has_safety_pass: boolean;
+  open_duty_entry: Record<string, unknown> | null;
+  today_duty_entry: Record<string, unknown> | null;
+}
+
+function mapDutyEntryRow(row: Record<string, unknown> | null) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    spNumber: row.sp_number,
+    employeeId: row.employee_id,
+    employeeName: row.employee_name,
+    dutyDate: row.duty_date,
+    shiftCode: row.shift_code,
+    scheduledTiming: row.scheduled_timing,
+    dutyInTime: row.duty_in_time,
+    dutyInTimestamp: row.duty_in_timestamp,
+    dutyInMethod: row.duty_in_method,
+    dutyInFaceScore: row.duty_in_face_score,
+    dutyOutTime: row.duty_out_time,
+    dutyOutTimestamp: row.duty_out_timestamp,
+    dutyOutMethod: row.duty_out_method,
+    dutyOutFaceScore: row.duty_out_face_score,
+    approvalStatus: row.approval_status,
+    approvedBy: row.approved_by,
+    approvedAt: row.approved_at,
+    rejectionReason: row.rejection_reason,
+    remarks: row.remarks,
+  };
+}
+
 export async function GET(req: NextRequest) {
   try {
-    await ensureAdminBootstrapped();
     const token = req.cookies.get(SESSION_COOKIE)?.value;
     const session = verifySessionToken(token);
     const isAdmin = session?.role === "ADMIN";
 
     const { searchParams } = new URL(req.url);
     const spNumber = (searchParams.get("spNumber") || "").trim().toUpperCase();
+    const includePhoto = searchParams.get("includePhoto") === "1";
 
     if (!spNumber) {
       return NextResponse.json(
         { valid: false, error: "Please enter an SP Number." },
-        { status: 400 }
+        { status: 400, headers: { "Cache-Control": "no-store" } }
       );
     }
 
-    const [emp] = await db
-      .select()
-      .from(employees)
-      .where(eq(employees.spNumber, spNumber));
+    const nowIst = getNowIST();
 
-    if (!emp) {
-      return NextResponse.json({
-        valid: false,
-        spNumber,
-        error: `SP Number "${spNumber}" was not found in the authorized Employee Master.`,
-      });
+    // Single indexed round-trip combining employee, user_account, face_profile,
+    // safety_pass, open duty entry, and today's duty entry without transferring
+    // multi-megabyte base64 profile_photo_url blobs unless explicitly requested.
+    const queryText = `
+      SELECT
+        e.id,
+        e.sp_number,
+        e.full_name,
+        e.department,
+        e.designation,
+        e.phone_number,
+        e.default_shift,
+        e.is_master_active,
+        ${includePhoto ? "e.profile_photo_url," : ""}
+        ua.account_status,
+        EXISTS(SELECT 1 FROM face_profiles fp WHERE fp.sp_number = e.sp_number) AS has_face_profile,
+        EXISTS(SELECT 1 FROM safety_passes sp WHERE sp.sp_number = e.sp_number) AS has_safety_pass,
+        (
+          SELECT row_to_json(de_open)
+          FROM (
+            SELECT id, sp_number, employee_id, employee_name, duty_date, shift_code,
+                   scheduled_timing, duty_in_time, duty_in_timestamp, duty_in_method,
+                   duty_in_face_score, duty_out_time, duty_out_timestamp, duty_out_method,
+                   duty_out_face_score, approval_status, approved_by, approved_at,
+                   rejection_reason, remarks
+            FROM duty_entries
+            WHERE sp_number = e.sp_number
+              AND duty_in_time IS NOT NULL
+              AND duty_in_time <> ''
+              AND (duty_out_time IS NULL OR duty_out_time = '')
+              AND approval_status <> 'REJECTED'
+            ORDER BY id DESC
+            LIMIT 1
+          ) de_open
+        ) AS open_duty_entry,
+        (
+          SELECT row_to_json(de_today)
+          FROM (
+            SELECT id, sp_number, employee_id, employee_name, duty_date, shift_code,
+                   scheduled_timing, duty_in_time, duty_in_timestamp, duty_in_method,
+                   duty_in_face_score, duty_out_time, duty_out_timestamp, duty_out_method,
+                   duty_out_face_score, approval_status, approved_by, approved_at,
+                   rejection_reason, remarks
+            FROM duty_entries
+            WHERE sp_number = e.sp_number
+              AND duty_date = $2
+            ORDER BY id DESC
+            LIMIT 1
+          ) de_today
+        ) AS today_duty_entry
+      FROM employees e
+      LEFT JOIN user_accounts ua ON ua.sp_number = e.sp_number
+      WHERE e.sp_number = $1
+      LIMIT 1
+    `;
+
+    const result = await getPool().query<ValidateQueryRow>(queryText, [
+      spNumber,
+      nowIst.dateStr,
+    ]);
+    const row = result.rows[0];
+
+    if (!row) {
+      return NextResponse.json(
+        {
+          valid: false,
+          spNumber,
+          error: `SP Number "${spNumber}" was not found in the authorized Employee Master.`,
+        },
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
-
-    const [account] = await db
-      .select()
-      .from(userAccounts)
-      .where(eq(userAccounts.spNumber, spNumber));
 
     if (
-      !emp.isMasterActive ||
-      account?.accountStatus === "DEACTIVATED" ||
-      account?.accountStatus === "REJECTED"
+      !row.is_master_active ||
+      row.account_status === "DEACTIVATED" ||
+      row.account_status === "REJECTED"
     ) {
-      return NextResponse.json({
-        valid: false,
-        spNumber,
-        error:
-          "This employee account is inactive or deactivated. Please contact the Administrator.",
-      });
+      return NextResponse.json(
+        {
+          valid: false,
+          spNumber,
+          error:
+            "This employee account is inactive or deactivated. Please contact the Administrator.",
+        },
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
 
-    const [[face], [pass], recentEntries] = await Promise.all([
-      db
-        .select({ id: faceProfiles.id })
-        .from(faceProfiles)
-        .where(eq(faceProfiles.spNumber, spNumber)),
-      db
-        .select({ id: safetyPasses.id })
-        .from(safetyPasses)
-        .where(eq(safetyPasses.spNumber, spNumber)),
-      db
-        .select()
-        .from(dutyEntries)
-        .where(eq(dutyEntries.spNumber, spNumber))
-        .orderBy(desc(dutyEntries.id))
-        .limit(5),
-    ]);
-
-    const nowIst = getNowIST();
-    const openDutyEntry =
-      recentEntries.find(
-        (e) =>
-          Boolean(e.dutyInTime) &&
-          !e.dutyOutTime &&
-          e.approvalStatus !== "REJECTED"
-      ) || null;
-    const todayDutyEntry =
-      recentEntries.find((e) => e.dutyDate === nowIst.dateStr) || null;
-
     // Security: NEVER expose employee phone number on public validation endpoint
-    return NextResponse.json({
-      valid: true,
-      employee: {
-        id: emp.id,
-        spNumber: emp.spNumber,
-        fullName: emp.fullName,
-        department: emp.department,
-        designation: emp.designation,
-        ...(isAdmin ? { phoneNumber: emp.phoneNumber } : {}),
-        defaultShift: emp.defaultShift,
-        scheduledTiming:
-          SHIFT_DEFINITIONS[emp.defaultShift]?.timing || "06:00 AM – 02:00 PM",
-        profilePhotoUrl: emp.profilePhotoUrl,
-        isMasterActive: emp.isMasterActive,
+    return NextResponse.json(
+      {
+        valid: true,
+        employee: {
+          id: row.id,
+          spNumber: row.sp_number,
+          fullName: row.full_name,
+          department: row.department,
+          designation: row.designation,
+          ...(isAdmin ? { phoneNumber: row.phone_number } : {}),
+          defaultShift: row.default_shift,
+          scheduledTiming:
+            SHIFT_DEFINITIONS[row.default_shift]?.timing ||
+            "06:00 AM – 02:00 PM",
+          profilePhotoUrl: includePhoto ? (row.profile_photo_url ?? null) : null,
+          isMasterActive: row.is_master_active,
+        },
+        isRegistered: Boolean(row.account_status),
+        accountStatus: row.account_status || "UNREGISTERED",
+        hasFaceProfile: Boolean(row.has_face_profile),
+        hasSafetyPass: Boolean(row.has_safety_pass),
+        openDutyEntry: mapDutyEntryRow(row.open_duty_entry),
+        todayDutyEntry: mapDutyEntryRow(row.today_duty_entry),
+        currentIst: nowIst,
       },
-      isRegistered: Boolean(account),
-      accountStatus: account?.accountStatus || "UNREGISTERED",
-      hasFaceProfile: Boolean(face),
-      hasSafetyPass: Boolean(pass),
-      openDutyEntry,
-      todayDutyEntry,
-      currentIst: nowIst,
-    });
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (error) {
     console.error("[Validate SP] Error:", error);
     return NextResponse.json(
       { valid: false, error: "Unable to validate SP Number right now." },
-      { status: 500 }
+      { status: 500, headers: { "Cache-Control": "no-store" } }
     );
   }
 }

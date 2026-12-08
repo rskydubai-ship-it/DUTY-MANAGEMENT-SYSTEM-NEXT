@@ -28,7 +28,16 @@ export async function GET(req: NextRequest) {
     const designationFilter = (searchParams.get("designation") || "").trim();
 
     const [allEmployees, yearRecords] = await Promise.all([
-      db.select().from(employees).orderBy(employees.spNumber),
+      db
+        .select({
+          spNumber: employees.spNumber,
+          fullName: employees.fullName,
+          designation: employees.designation,
+          department: employees.department,
+          isMasterActive: employees.isMasterActive,
+        })
+        .from(employees)
+        .orderBy(employees.spNumber),
       db
         .select()
         .from(approvedAttendance)

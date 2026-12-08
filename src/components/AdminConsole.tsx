@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   Users,
   ClipboardCheck,
@@ -192,7 +192,63 @@ export default function AdminConsole({
     employeeName: string;
     spNumber: string;
     safetyPass: SafetyPassData | null;
+    loading?: boolean;
   } | null>(null);
+
+  const calAbortRef = useRef<AbortController | null>(null);
+  const passAbortRef = useRef<AbortController | null>(null);
+
+  const openSafetyPassViewer = async (emp: AdminEmployee) => {
+    passAbortRef.current?.abort();
+    if (!emp.safetyPass) {
+      setPassViewer({
+        employeeName: emp.fullName,
+        spNumber: emp.spNumber,
+        safetyPass: null,
+        loading: false,
+      });
+      return;
+    }
+    if (emp.safetyPass.passImageData) {
+      setPassViewer({
+        employeeName: emp.fullName,
+        spNumber: emp.spNumber,
+        safetyPass: emp.safetyPass,
+        loading: false,
+      });
+      return;
+    }
+    const controller = new AbortController();
+    passAbortRef.current = controller;
+    setPassViewer({
+      employeeName: emp.fullName,
+      spNumber: emp.spNumber,
+      safetyPass: emp.safetyPass,
+      loading: true,
+    });
+    try {
+      const res = await fetch(
+        `/api/admin?safetyPassSp=${encodeURIComponent(emp.spNumber)}`,
+        { signal: controller.signal, cache: "no-store" }
+      );
+      const json = await res.json();
+      if (controller.signal.aborted) return;
+      setPassViewer({
+        employeeName: emp.fullName,
+        spNumber: emp.spNumber,
+        safetyPass: json.safetyPass || emp.safetyPass,
+        loading: false,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setPassViewer({
+        employeeName: emp.fullName,
+        spNumber: emp.spNumber,
+        safetyPass: emp.safetyPass,
+        loading: false,
+      });
+    }
+  };
 
   const postAdmin = async (payload: Record<string, unknown>) => {
     setBusy(true);
@@ -216,20 +272,24 @@ export default function AdminConsole({
   };
 
   const loadEmployeeCalendar = useCallback(async () => {
+    calAbortRef.current?.abort();
     if (!attSp) {
       setAttRecords([]);
       return;
     }
+    const controller = new AbortController();
+    calAbortRef.current = controller;
     try {
       const res = await fetch(
-        `/api/duty?spNumber=${encodeURIComponent(attSp)}&year=${attYear}&month=${attMonth}`
+        `/api/duty?spNumber=${encodeURIComponent(attSp)}&year=${attYear}&month=${attMonth}`,
+        { signal: controller.signal, cache: "no-store" }
       );
       const json = await res.json();
-      if (res.ok && Array.isArray(json.records)) {
+      if (!controller.signal.aborted && res.ok && Array.isArray(json.records)) {
         setAttRecords(json.records);
       }
     } catch {
-      // ignore transient
+      // ignore aborted or transient
     }
   }, [attSp, attYear, attMonth]);
 
@@ -299,6 +359,37 @@ export default function AdminConsole({
     e.target.value = "";
   };
 
+  // Precompute normalized lowercase search index once per data refresh for
+  // sub-millisecond employee filtering without redundant API calls.
+  const indexedEmployees = useMemo(() => {
+    const list = data?.employees || [];
+    return list.map((e) => ({
+      emp: e,
+      haystack: `${e.spNumber} ${e.fullName} ${e.designation} ${e.department}`.toLowerCase(),
+    }));
+  }, [data?.employees]);
+
+  const activeEmployeesList = useMemo(
+    () => (data?.employees || []).filter((e) => e.isMasterActive),
+    [data?.employees]
+  );
+
+  const filteredEmployees = useMemo(() => {
+    const q = empSearch.trim().toLowerCase();
+    if (!q) return indexedEmployees.map((x) => x.emp);
+    return indexedEmployees
+      .filter((x) => x.haystack.includes(q))
+      .map((x) => x.emp);
+  }, [indexedEmployees, empSearch]);
+
+  const pendingRegList = useMemo(
+    () =>
+      (data?.employees || []).filter(
+        (e) => e.isMasterActive && e.accountStatus === "PENDING_APPROVAL"
+      ),
+    [data?.employees]
+  );
+
   if (!data) {
     return (
       <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
@@ -307,17 +398,6 @@ export default function AdminConsole({
     );
   }
 
-  const activeEmployeesList = data.employees.filter((e) => e.isMasterActive);
-  const filteredEmployees = data.employees.filter((e) => {
-    const q = empSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      e.spNumber.toLowerCase().includes(q) ||
-      e.fullName.toLowerCase().includes(q) ||
-      e.designation.toLowerCase().includes(q) ||
-      e.department.toLowerCase().includes(q)
-    );
-  });
   const totalPages = Math.max(
     1,
     Math.ceil(filteredEmployees.length / PAGE_SIZE)
@@ -325,10 +405,6 @@ export default function AdminConsole({
   const pagedEmployees = filteredEmployees.slice(
     (empPage - 1) * PAGE_SIZE,
     empPage * PAGE_SIZE
-  );
-
-  const pendingRegList = data.employees.filter(
-    (e) => e.isMasterActive && e.accountStatus === "PENDING_APPROVAL"
   );
 
   const tabs: Array<{
@@ -1145,13 +1221,7 @@ export default function AdminConsole({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() =>
-                      setPassViewer({
-                        employeeName: emp.fullName,
-                        spNumber: emp.spNumber,
-                        safetyPass: emp.safetyPass,
-                      })
-                    }
+                    onClick={() => openSafetyPassViewer(emp)}
                     className="flex-1 py-2 rounded-xl lg-btn-glass text-xs font-bold cursor-pointer"
                   >
                     View Pass
@@ -1336,10 +1406,14 @@ export default function AdminConsole({
 
       <SafetyPassModal
         isOpen={Boolean(passViewer)}
-        onClose={() => setPassViewer(null)}
+        onClose={() => {
+          passAbortRef.current?.abort();
+          setPassViewer(null);
+        }}
         employeeName={passViewer?.employeeName || ""}
         spNumber={passViewer?.spNumber || ""}
         safetyPass={passViewer?.safetyPass || null}
+        loading={Boolean(passViewer?.loading)}
       />
     </div>
   );

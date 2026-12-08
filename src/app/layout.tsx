@@ -37,7 +37,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark" suppressHydrationWarning>
+    <html lang="en" suppressHydrationWarning>
       <body
         className={`${plusJakarta.variable} ${jetbrainsMono.variable} font-sans antialiased dms-ambient-bg text-slate-900 dark:text-slate-100 min-h-[100dvh] relative selection:bg-cyan-500/30 selection:text-cyan-950 dark:selection:text-cyan-100`}
       >

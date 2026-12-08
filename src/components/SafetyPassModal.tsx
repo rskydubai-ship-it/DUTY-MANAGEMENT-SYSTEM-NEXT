@@ -25,6 +25,7 @@ interface SafetyPassModalProps {
   employeeName: string;
   spNumber: string;
   safetyPass: SafetyPassData | null;
+  loading?: boolean;
 }
 
 export default function SafetyPassModal({
@@ -33,6 +34,7 @@ export default function SafetyPassModal({
   employeeName,
   spNumber,
   safetyPass,
+  loading = false,
 }: SafetyPassModalProps) {
   const [zoom, setZoom] = useState(1);
 
@@ -104,7 +106,13 @@ export default function SafetyPassModal({
           </div>
         </div>
 
-        {!safetyPass ? (
+        {loading ? (
+          <div className="p-8 sm:p-12 text-center">
+            <p className="text-sm font-bold text-slate-600 dark:text-slate-300">
+              Loading Safety Pass certificate...
+            </p>
+          </div>
+        ) : !safetyPass || !safetyPass.passImageData ? (
           <div className="p-8 sm:p-12 text-center">
             <div className="w-16 h-16 mx-auto rounded-2xl lg-subpanel flex items-center justify-center">
               <Lock className="w-7 h-7 text-slate-400" />

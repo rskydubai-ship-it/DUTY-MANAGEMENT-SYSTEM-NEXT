@@ -42,7 +42,6 @@ function verifyAdminRequest(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   try {
-    await ensureAdminBootstrapped();
     const adminSession = verifyAdminRequest(req);
     if (!adminSession) {
       return NextResponse.json(
@@ -51,8 +50,30 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const { searchParams } = new URL(req.url);
+    const safetyPassSp = (searchParams.get("safetyPassSp") || "")
+      .trim()
+      .toUpperCase();
+
+    // Fast on-demand single Safety Pass image fetch (avoids transferring
+    // megabytes of pass_image_data for every employee on initial Admin load)
+    if (safetyPassSp) {
+      const [pass] = await db
+        .select()
+        .from(safetyPasses)
+        .where(eq(safetyPasses.spNumber, safetyPassSp));
+      return NextResponse.json(
+        { safetyPass: pass || null },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    await ensureAdminBootstrapped();
+
     const nowIst = getNowIST();
 
+    // Select lightweight columns only: omit multi-megabyte profile_photo_url,
+    // pass_image_data, and sensitive password_hash from the bulk directory load.
     const [
       allEmployees,
       allAccounts,
@@ -65,9 +86,42 @@ export async function GET(req: NextRequest) {
       allAudits,
       { linkedEmployee, linkedSpNumber },
     ] = await Promise.all([
-      db.select().from(employees).orderBy(employees.spNumber),
-      db.select().from(userAccounts),
-      db.select().from(safetyPasses),
+      db
+        .select({
+          id: employees.id,
+          spNumber: employees.spNumber,
+          fullName: employees.fullName,
+          department: employees.department,
+          designation: employees.designation,
+          phoneNumber: employees.phoneNumber,
+          defaultShift: employees.defaultShift,
+          isMasterActive: employees.isMasterActive,
+          createdAt: employees.createdAt,
+          updatedAt: employees.updatedAt,
+        })
+        .from(employees)
+        .orderBy(employees.spNumber),
+      db
+        .select({
+          spNumber: userAccounts.spNumber,
+          phoneNumber: userAccounts.phoneNumber,
+          accountStatus: userAccounts.accountStatus,
+          lastLoginAt: userAccounts.lastLoginAt,
+        })
+        .from(userAccounts),
+      db
+        .select({
+          id: safetyPasses.id,
+          spNumber: safetyPasses.spNumber,
+          employeeId: safetyPasses.employeeId,
+          passNumber: safetyPasses.passNumber,
+          issueDate: safetyPasses.issueDate,
+          expiryDate: safetyPasses.expiryDate,
+          hazardClearanceLevel: safetyPasses.hazardClearanceLevel,
+          issuedByAdmin: safetyPasses.issuedByAdmin,
+          isActive: safetyPasses.isActive,
+        })
+        .from(safetyPasses),
       db.select({ spNumber: faceProfiles.spNumber }).from(faceProfiles),
       db.select().from(dutyEntries).orderBy(desc(dutyEntries.id)).limit(300),
       db
@@ -91,11 +145,12 @@ export async function GET(req: NextRequest) {
       const pass = passMap.get(emp.spNumber);
       return {
         ...emp,
+        profilePhotoUrl: null,
         accountStatus: acc?.accountStatus || "UNREGISTERED",
         isRegistered: Boolean(acc),
         registeredPhone: acc?.phoneNumber || emp.phoneNumber || "",
         lastLoginAt: acc?.lastLoginAt || null,
-        safetyPass: pass || null,
+        safetyPass: pass ? { ...pass, passImageData: "" } : null,
         hasFaceProfile: faceSet.has(emp.spNumber),
       };
     });
@@ -106,11 +161,15 @@ export async function GET(req: NextRequest) {
         const emp = empMap.get(d.spNumber);
         return {
           ...d,
-          profilePhotoUrl: emp?.profilePhotoUrl || "",
+          profilePhotoUrl: "",
           department: emp?.department || "",
           designation: emp?.designation || "",
         };
       });
+
+    const linkedEmployeeLite = linkedEmployee
+      ? { ...linkedEmployee, profilePhotoUrl: null }
+      : null;
 
     const activeSpSet = new Set(
       allEmployees.filter((e) => e.isMasterActive).map((e) => e.spNumber)
@@ -143,32 +202,35 @@ export async function GET(req: NextRequest) {
       (a) => a.attendanceStatus === "Leave"
     ).length;
 
-    return NextResponse.json({
-      admin: {
-        ...adminSession,
-        linkedSpNumber,
+    return NextResponse.json(
+      {
+        admin: {
+          ...adminSession,
+          linkedSpNumber,
+        },
+        linkedEmployee: linkedEmployeeLite,
+        kpis: {
+          totalMasterEmployees,
+          activeEmployees,
+          pendingRegistrations,
+          approvedEmployees,
+          rejectedRegistrations,
+          totalDutyEntries: allDutyEntries.length,
+          pendingDutyApprovals,
+          todayPresentEmployees,
+          todayOffEmployees,
+          employeesOnLeave,
+        },
+        employees: enrichedEmployees,
+        pendingDutyApprovalsList: pendingDutyList,
+        allDutyEntries: allDutyEntries.slice(0, 120),
+        approvedAttendanceList: allApproved.slice(0, 200),
+        shiftAssignmentsList: allShifts,
+        approvalHistoryList: allHistory,
+        auditLogsList: allAudits,
       },
-      linkedEmployee,
-      kpis: {
-        totalMasterEmployees,
-        activeEmployees,
-        pendingRegistrations,
-        approvedEmployees,
-        rejectedRegistrations,
-        totalDutyEntries: allDutyEntries.length,
-        pendingDutyApprovals,
-        todayPresentEmployees,
-        todayOffEmployees,
-        employeesOnLeave,
-      },
-      employees: enrichedEmployees,
-      pendingDutyApprovalsList: pendingDutyList,
-      allDutyEntries: allDutyEntries.slice(0, 120),
-      approvedAttendanceList: allApproved.slice(0, 200),
-      shiftAssignmentsList: allShifts,
-      approvalHistoryList: allHistory,
-      auditLogsList: allAudits,
-    });
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (error) {
     console.error("[Admin GET] Error:", error);
     return NextResponse.json(

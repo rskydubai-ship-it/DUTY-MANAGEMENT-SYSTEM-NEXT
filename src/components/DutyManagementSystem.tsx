@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   Fingerprint,
   UserCheck,
@@ -22,6 +22,7 @@ import {
   LogIn,
   Calendar,
   ChevronRight,
+  Loader2,
 } from "lucide-react";
 import FloatingNav, { ScreenType } from "./FloatingNav";
 import FloatingGlassFab from "./FloatingGlassFab";
@@ -83,7 +84,7 @@ interface DutyPortalData {
 }
 
 export default function DutyManagementSystem() {
-  const [darkMode, setDarkMode] = useState(true);
+  const [darkMode, setDarkMode] = useState(false);
   const [screen, setScreen] = useState<ScreenType>("LANDING");
   const [, setHistoryStack] = useState<ScreenType[]>([]);
   const [notice, setNotice] = useState<{
@@ -155,6 +156,13 @@ export default function DutyManagementSystem() {
   } | null>(null);
   const [punchBusy, setPunchBusy] = useState(false);
 
+  // Refs for search cancellation, duplicate-call prevention, and stale-response protection
+  const regAbortRef = useRef<AbortController | null>(null);
+  const regReqSeqRef = useRef(0);
+  const lastValidatedSpRef = useRef<string>("");
+  const punchOutAbortRef = useRef<AbortController | null>(null);
+  const portalAbortRef = useRef<AbortController | null>(null);
+
   const showNotice = useCallback((type: "success" | "error", text: string) => {
     setNotice({ type, text });
     setTimeout(() => {
@@ -220,6 +228,9 @@ export default function DutyManagementSystem() {
 
   const loadPersonalPortal = useCallback(async () => {
     if (!session) return;
+    portalAbortRef.current?.abort();
+    const controller = new AbortController();
+    portalAbortRef.current = controller;
     setPortalLoading(true);
     setPortalNotLinked(false);
     try {
@@ -228,8 +239,11 @@ export default function DutyManagementSystem() {
         month: calMonth,
         ...(session.role === "ADMIN" ? { self: "1" } : {}),
       });
-      const res = await fetch(`/api/duty?${qs.toString()}`);
+      const res = await fetch(`/api/duty?${qs.toString()}`, {
+        signal: controller.signal,
+      });
       const json = await res.json();
+      if (controller.signal.aborted) return;
       if (res.status === 404 && json.notLinked) {
         setPortalNotLinked(true);
         setPortalData(null);
@@ -239,8 +253,12 @@ export default function DutyManagementSystem() {
           setPhoneDraft(json.employee.phoneNumber);
         }
       }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
     } finally {
-      setPortalLoading(false);
+      if (!controller.signal.aborted) {
+        setPortalLoading(false);
+      }
     }
   }, [session, calYear, calMonth]);
 
@@ -278,20 +296,49 @@ export default function DutyManagementSystem() {
     return () => clearTimeout(id);
   }, [session, screen, loadAdminDashboard, loadPersonalPortal]);
 
-  // Real-time SP Number validation for Registration
+  // Real-time SP Number validation for Registration:
+  // - Smart 180ms debounce (snappy feedback without spamming API)
+  // - AbortController cancels outdated in-flight requests when user continues typing
+  // - Monotonic request sequence prevents stale results from overwriting newer results
+  // - Duplicate guard prevents redundant fetches for the exact same normalized SP Number
   useEffect(() => {
     const sp = regForm.spNumber.trim().toUpperCase();
-    const timer = setTimeout(async () => {
-      if (sp.length < 3) {
+
+    // Cancel any previous in-flight request immediately on every input change
+    regAbortRef.current?.abort();
+
+    if (sp.length < 3) {
+      lastValidatedSpRef.current = "";
+      const resetId = setTimeout(() => {
         setRegValidation({ state: "idle" });
-        return;
+      }, 0);
+      return () => clearTimeout(resetId);
+    }
+
+    if (lastValidatedSpRef.current === sp) {
+      return;
+    }
+
+    const reqId = ++regReqSeqRef.current;
+    const checkingId = setTimeout(() => {
+      if (regReqSeqRef.current === reqId) {
+        setRegValidation({ state: "checking" });
       }
-      setRegValidation({ state: "checking" });
+    }, 0);
+
+    const timer = setTimeout(async () => {
+      const controller = new AbortController();
+      regAbortRef.current = controller;
       try {
         const res = await fetch(
-          `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`
+          `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`,
+          { signal: controller.signal, cache: "no-store" }
         );
         const json = await res.json();
+        if (controller.signal.aborted || regReqSeqRef.current !== reqId) {
+          return;
+        }
+        lastValidatedSpRef.current = sp;
         if (json.valid && !json.isRegistered) {
           setRegValidation({
             state: "valid",
@@ -310,11 +357,21 @@ export default function DutyManagementSystem() {
             error: json.error || "SP Number not found in authorized master list.",
           });
         }
-      } catch {
-        setRegValidation({ state: "invalid", error: "Validation failed." });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (regReqSeqRef.current === reqId) {
+          setRegValidation({ state: "invalid", error: "Validation failed." });
+        }
       }
-    }, 350);
-    return () => clearTimeout(timer);
+    }, 180);
+
+    return () => {
+      clearTimeout(checkingId);
+      clearTimeout(timer);
+      regAbortRef.current?.abort();
+    };
   }, [regForm.spNumber]);
 
   const handleLogout = async () => {
@@ -439,13 +496,18 @@ export default function DutyManagementSystem() {
   const handleLookupDutyOut = async (e: React.FormEvent) => {
     e.preventDefault();
     const sp = punchOutSp.trim().toUpperCase();
-    if (!sp) return;
+    if (!sp || punchBusy) return;
+    punchOutAbortRef.current?.abort();
+    const controller = new AbortController();
+    punchOutAbortRef.current = controller;
     setPunchBusy(true);
     try {
       const res = await fetch(
-        `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`
+        `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`,
+        { signal: controller.signal, cache: "no-store" }
       );
       const json = await res.json();
+      if (controller.signal.aborted) return;
       if (!json.valid) {
         showNotice("error", json.error || "Invalid SP Number.");
         return;
@@ -457,8 +519,13 @@ export default function DutyManagementSystem() {
         openShift: json.openDutyEntry?.shiftCode,
         openInTime: json.openDutyEntry?.dutyInTime,
       });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      showNotice("error", "Unable to validate SP Number right now.");
     } finally {
-      setPunchBusy(false);
+      if (!controller.signal.aborted) {
+        setPunchBusy(false);
+      }
     }
   };
 
@@ -804,9 +871,16 @@ export default function DutyManagementSystem() {
                   <button
                     type="submit"
                     disabled={punchBusy || !punchOutSp.trim()}
-                    className="w-full py-3.5 rounded-2xl lg-btn lg-btn-teal font-extrabold text-sm cursor-pointer disabled:opacity-50"
+                    className="w-full py-3.5 rounded-2xl lg-btn lg-btn-teal font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   >
-                    Validate SP Number &amp; Continue
+                    {punchBusy ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Validating SP Number...</span>
+                      </>
+                    ) : (
+                      <span>Validate SP Number &amp; Continue</span>
+                    )}
                   </button>
                 </form>
               )}
@@ -876,6 +950,12 @@ export default function DutyManagementSystem() {
                     placeholder="ENTER AUTHORIZED SP NUMBER"
                     className="w-full rounded-2xl px-4 py-2.5 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
                   />
+                  {regValidation.state === "checking" && (
+                    <div className="mt-2 p-2.5 rounded-xl bg-blue-500/12 border border-blue-400/35 text-blue-800 dark:text-cyan-200 text-xs font-bold flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 text-blue-500 dark:text-cyan-300 animate-spin shrink-0" />
+                      <span>Validating SP Number...</span>
+                    </div>
+                  )}
                   {regValidation.state === "valid" && (
                     <div className="mt-2 p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/45 text-emerald-900 dark:text-emerald-200 text-xs font-bold flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
