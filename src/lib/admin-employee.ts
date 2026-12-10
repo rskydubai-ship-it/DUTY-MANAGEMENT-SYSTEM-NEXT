@@ -14,6 +14,9 @@ interface LinkedEmployeeRow {
   full_name: string;
   department: string;
   designation: string;
+  skill_matrix: string | null;
+  uan_number: string | null;
+  esic_number: string | null;
   phone_number: string | null;
   default_shift: string;
   is_master_active: boolean;
@@ -47,6 +50,9 @@ export async function resolveAdminEmployee(
       e.full_name,
       e.department,
       e.designation,
+      e.skill_matrix,
+      e.uan_number,
+      e.esic_number,
       e.phone_number,
       e.default_shift,
       e.is_master_active,
@@ -76,8 +82,11 @@ export async function resolveAdminEmployee(
       id: row.id,
       spNumber: row.sp_number,
       fullName: row.full_name,
-      department: row.department,
+      department: row.department || "DISPATCH",
       designation: row.designation,
+      skillMatrix: row.skill_matrix || "UNVERIFIED",
+      uanNumber: row.uan_number,
+      esicNumber: row.esic_number,
       phoneNumber: row.phone_number,
       defaultShift: row.default_shift,
       profilePhotoUrl: null,

@@ -49,6 +49,8 @@ async function runBootstrap(): Promise<void> {
     .values({
       username: defaultUsername,
       fullName: "System Administrator",
+      email:
+        process.env.ADMIN_RESET_EMAIL?.trim() || "prasenjithembram246@gmail.com",
       role: "CHIEF_DUTY_CONTROLLER",
       passwordHash: hashPassword(defaultPassword),
       lastLoginAt: nowIst.isoIst,

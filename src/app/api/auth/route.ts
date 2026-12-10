@@ -133,6 +133,8 @@ export async function GET(req: NextRequest) {
       },
       employee: {
         ...emp,
+        department: emp.department || "DISPATCH",
+        skillMatrix: emp.skillMatrix || "UNVERIFIED",
         phoneNumber: account.phoneNumber || emp.phoneNumber,
         accountStatus: account.accountStatus,
         lastLoginAt: account.lastLoginAt,
@@ -180,15 +182,28 @@ export async function POST(req: NextRequest) {
     if (action === "REGISTER") {
       const spNumber = String(body.spNumber || "").trim().toUpperCase();
       const phoneNumber = String(body.phoneNumber || "").replace(/[^\d]/g, "");
+      const rawSkillMatrix = String(body.skillMatrix || "")
+        .trim()
+        .toUpperCase();
       const password = String(body.password || "");
       const confirmPassword = String(body.confirmPassword || "");
       const facePhotoData = String(body.facePhotoData || "");
       const parsedDescriptor = parseFaceDescriptor(body.faceDescriptor);
       const requireAdminApproval = body.requireAdminApproval !== false;
+      const ALLOWED_SKILLS = new Set(["SKILLED", "SEMISKILLED", "UNSKILLED"]);
 
       if (!spNumber) {
         return NextResponse.json(
           { error: "SP Number is required." },
+          { status: 400 }
+        );
+      }
+      if (!ALLOWED_SKILLS.has(rawSkillMatrix)) {
+        return NextResponse.json(
+          {
+            error:
+              "Please select a verified Skill Matrix (SKILLED, SEMISKILLED, or UNSKILLED).",
+          },
           { status: 400 }
         );
       }
@@ -275,6 +290,8 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const resolvedSkillMatrix = rawSkillMatrix;
+
       const initialStatus = requireAdminApproval
         ? "PENDING_APPROVAL"
         : "ACTIVE";
@@ -297,6 +314,9 @@ export async function POST(req: NextRequest) {
           lastLoginAt: null,
         });
 
+        // STRICT IMAGE SEPARATION: Registration face capture is stored ONLY
+        // inside `face_profiles` for face verification, NEVER copied to
+        // `employees.profile_photo_url` (employee DP).
         await tx
           .insert(faceProfiles)
           .values({
@@ -320,11 +340,17 @@ export async function POST(req: NextRequest) {
             },
           });
 
+        const nextDepartment =
+          !masterEmp.department || !masterEmp.department.trim()
+            ? "DISPATCH"
+            : masterEmp.department;
+
         await tx
           .update(employees)
           .set({
             phoneNumber,
-            profilePhotoUrl: facePhotoData,
+            skillMatrix: resolvedSkillMatrix,
+            department: nextDepartment,
             updatedAt: new Date(),
           })
           .where(eq(employees.id, masterEmp.id));
@@ -337,6 +363,7 @@ export async function POST(req: NextRequest) {
           targetIdentifier: spNumber,
           afterSnapshot: JSON.stringify({
             fullName: masterEmp.fullName,
+            skillMatrix: resolvedSkillMatrix,
             accountStatus: initialStatus,
             faceEnrolled: true,
           }),
@@ -640,16 +667,13 @@ export async function POST(req: NextRequest) {
         dataUrl: profilePhotoUrl,
       });
 
+      // STRICT IMAGE SEPARATION: Profile Photo (DP) updates ONLY
+      // `employees.profile_photo_url` and NEVER modifies `face_profiles`.
       await db.transaction(async (tx) => {
         await tx
           .update(employees)
           .set({ profilePhotoUrl, updatedAt: new Date() })
           .where(eq(employees.id, emp.id));
-
-        await tx
-          .update(faceProfiles)
-          .set({ referencePhotoData: profilePhotoUrl, updatedAt: new Date() })
-          .where(eq(faceProfiles.spNumber, targetSp));
 
         await tx.insert(auditLogs).values({
           actorRole: session.role,

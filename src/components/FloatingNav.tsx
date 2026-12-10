@@ -16,6 +16,7 @@ export type ScreenType =
   | "ADMIN_LOGIN"
   | "REGISTER"
   | "EMPLOYEE_PORTAL"
+  | "SALARY_SLIP"
   | "ADMIN_CONSOLE";
 
 interface FloatingNavProps {
@@ -82,7 +83,9 @@ export default function FloatingNav({
       >
         {items.map((item) => {
           const Icon = item.icon;
-          const active = activeScreen === item.id;
+          const active =
+            activeScreen === item.id ||
+            (activeScreen === "SALARY_SLIP" && item.id === "EMPLOYEE_PORTAL");
           return (
             <button
               key={item.id}

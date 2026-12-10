@@ -13,20 +13,99 @@ import {
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import {
+  computeEffectiveAttendanceStart,
   computeFaceSimilarity,
+  formatIstTime12h,
   formatToDDMMYYYY,
   getDayOfWeekFromDateStr,
   getNowIST,
+  isWorkShiftCode,
   parseFaceDescriptor,
   SESSION_COOKIE,
-  SHIFT_DEFINITIONS,
   verifySessionToken,
 } from "@/lib/duty-utils";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull, or } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
 
 const FACE_MATCH_THRESHOLD = 0.72;
+
+async function verifyFaceAgainstRegistration(
+  rawSp: string,
+  capturedDescriptor: number[]
+): Promise<
+  | { ok: true; spNumber: string; confidenceScore: string }
+  | { ok: false; error: string; status: number }
+> {
+  const probeJson = JSON.stringify(capturedDescriptor);
+
+  if (rawSp) {
+    const [targetFace] = await db
+      .select()
+      .from(faceProfiles)
+      .where(eq(faceProfiles.spNumber, rawSp));
+
+    if (!targetFace) {
+      return {
+        ok: false,
+        error: `No registered face profile found for SP Number ${rawSp}. Please complete Registration first.`,
+        status: 404,
+      };
+    }
+
+    const sim = computeFaceSimilarity(targetFace.faceDescriptor, probeJson);
+    if (sim < FACE_MATCH_THRESHOLD) {
+      return {
+        ok: false,
+        error: `Face verification did not match registered face data for ${rawSp} (score ${(sim * 100).toFixed(1)}%). Ensure good lighting and face the camera directly.`,
+        status: 401,
+      };
+    }
+
+    return {
+      ok: true,
+      spNumber: targetFace.spNumber,
+      confidenceScore: `${(sim * 100).toFixed(1)}%`,
+    };
+  }
+
+  // 1:N identification across active registered face profiles
+  const [allProfiles, activeEmps] = await Promise.all([
+    db.select().from(faceProfiles),
+    db
+      .select({ spNumber: employees.spNumber })
+      .from(employees)
+      .where(eq(employees.isMasterActive, true)),
+  ]);
+
+  const activeSet = new Set(activeEmps.map((e) => e.spNumber));
+  let bestMatch: (typeof allProfiles)[number] | null = null;
+  let bestSim = 0;
+
+  for (const fp of allProfiles) {
+    if (!activeSet.has(fp.spNumber)) continue;
+    const sim = computeFaceSimilarity(fp.faceDescriptor, probeJson);
+    if (sim > bestSim) {
+      bestSim = sim;
+      bestMatch = fp;
+    }
+  }
+
+  if (!bestMatch || bestSim < FACE_MATCH_THRESHOLD) {
+    return {
+      ok: false,
+      error:
+        "Face could not be matched to any active registered employee. Enter your SP Number or retry in better lighting.",
+      status: 401,
+    };
+  }
+
+  return {
+    ok: true,
+    spNumber: bestMatch.spNumber,
+    confidenceScore: `${(bestSim * 100).toFixed(1)}%`,
+  };
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -159,7 +238,14 @@ export async function GET(req: NextRequest) {
         shiftCode: p.shiftCode,
         scheduledTiming: p.scheduledTiming,
         dutyInTime: p.dutyInTime || "----",
-        dutyOutTime: p.dutyOutTime || "Pending OUT",
+        actualPunchInTime: p.actualPunchInAt
+          ? formatIstTime12h(p.actualPunchInAt)
+          : null,
+        dutyOutTime: p.dutyOutTime || "",
+        isDutyOutPending: !p.dutyOutTime || p.dutyOutTime.trim() === "",
+        dutyInMethod: p.dutyInMethod,
+        dutyOutMethod: p.dutyOutMethod,
+        isAutoPunchOut: Boolean(p.isAutoPunchOut),
         attendanceStatus: "Pending Approval",
         isOvernightShift: p.shiftCode === "C",
         approvalStatus: "PENDING",
@@ -174,7 +260,13 @@ export async function GET(req: NextRequest) {
         shiftCode: a.shiftCode,
         scheduledTiming: a.scheduledTiming,
         dutyInTime: a.dutyInTime,
+        actualPunchInTime: a.actualPunchInAt
+          ? formatIstTime12h(a.actualPunchInAt)
+          : null,
         dutyOutTime: a.dutyOutTime,
+        isDutyOutPending:
+          !a.dutyOutTime || a.dutyOutTime.trim().toUpperCase() === "PENDING",
+        isAutoPunchOut: Boolean(a.isAutoPunchOut),
         attendanceStatus: a.attendanceStatus,
         isOvernightShift: a.isOvernightShift,
         approvalStatus: "APPROVED",
@@ -182,7 +274,13 @@ export async function GET(req: NextRequest) {
     ].sort((a, b) => b.dutyDate.localeCompare(a.dutyDate));
 
     return NextResponse.json({
-      employee: emp || null,
+      employee: emp
+        ? {
+            ...emp,
+            department: emp.department || "DISPATCH",
+            skillMatrix: emp.skillMatrix || "UNVERIFIED",
+          }
+        : null,
       safetyPass: pass || null,
       filters: { year: yearParam, month: monthParam },
       summary: {
@@ -224,93 +322,45 @@ export async function POST(req: NextRequest) {
     const nowIst = getNowIST();
     let verifiedSpNumber = "";
     let faceConfidenceScore: string | null = null;
+    let resolvedMethod: "FACE_RECOGNITION" | "SP_NUMBER_PUNCH" =
+      method === "FACE_RECOGNITION" ? "FACE_RECOGNITION" : "SP_NUMBER_PUNCH";
 
-    if (punchType === "DUTY_IN") {
-      // Duty IN requires face verification against stored biometric descriptor
-      if (method !== "FACE_RECOGNITION" || !capturedDescriptor) {
-        return NextResponse.json(
-          {
-            error:
-              "Duty IN requires live camera face verification. Please capture your face.",
-          },
-          { status: 400 }
+    if (punchType === "DUTY_IN" || punchType === "DUTY_OUT") {
+      if (method === "FACE_RECOGNITION") {
+        if (!capturedDescriptor) {
+          return NextResponse.json(
+            {
+              error: `Camera face verification is required for ${punchType === "DUTY_IN" ? "Duty IN" : "Duty OUT"} with Face Scan. Please capture your face.`,
+            },
+            { status: 400 }
+          );
+        }
+        const match = await verifyFaceAgainstRegistration(
+          rawSp,
+          capturedDescriptor
         );
-      }
-
-      const probeJson = JSON.stringify(capturedDescriptor);
-
-      if (rawSp) {
-        const [targetFace] = await db
-          .select()
-          .from(faceProfiles)
-          .where(eq(faceProfiles.spNumber, rawSp));
-
-        if (!targetFace) {
+        if (!match.ok) {
           return NextResponse.json(
-            {
-              error: `No registered face profile found for SP Number ${rawSp}. Please complete Registration first.`,
-            },
-            { status: 404 }
+            { error: match.error },
+            { status: match.status }
           );
         }
-
-        const sim = computeFaceSimilarity(targetFace.faceDescriptor, probeJson);
-        if (sim < FACE_MATCH_THRESHOLD) {
-          return NextResponse.json(
-            {
-              error: `Face verification did not match enrolled profile for ${rawSp} (score ${(sim * 100).toFixed(1)}%). Ensure good lighting and face the camera directly.`,
-            },
-            { status: 401 }
-          );
-        }
-
-        verifiedSpNumber = targetFace.spNumber;
-        faceConfidenceScore = `${(sim * 100).toFixed(1)}%`;
+        verifiedSpNumber = match.spNumber;
+        faceConfidenceScore = match.confidenceScore;
+        resolvedMethod = "FACE_RECOGNITION";
       } else {
-        // 1:N identification across active enrolled profiles
-        const [allProfiles, activeEmps] = await Promise.all([
-          db.select().from(faceProfiles),
-          db
-            .select({ spNumber: employees.spNumber })
-            .from(employees)
-            .where(eq(employees.isMasterActive, true)),
-        ]);
-
-        const activeSet = new Set(activeEmps.map((e) => e.spNumber));
-        let bestMatch: (typeof allProfiles)[number] | null = null;
-        let bestSim = 0;
-
-        for (const fp of allProfiles) {
-          if (!activeSet.has(fp.spNumber)) continue;
-          const sim = computeFaceSimilarity(fp.faceDescriptor, probeJson);
-          if (sim > bestSim) {
-            bestSim = sim;
-            bestMatch = fp;
-          }
-        }
-
-        if (!bestMatch || bestSim < FACE_MATCH_THRESHOLD) {
+        // Option 1: Enter SP Number (supported for BOTH Duty IN and Duty OUT)
+        if (!rawSp) {
           return NextResponse.json(
             {
-              error:
-                "Face could not be matched to any active registered employee. Enter your SP Number or retry in better lighting.",
+              error: `SP Number is required for ${punchType === "DUTY_IN" ? "Duty IN" : "Duty OUT"}.`,
             },
-            { status: 401 }
+            { status: 400 }
           );
         }
-
-        verifiedSpNumber = bestMatch.spNumber;
-        faceConfidenceScore = `${(bestSim * 100).toFixed(1)}%`;
+        verifiedSpNumber = rawSp;
+        resolvedMethod = "SP_NUMBER_PUNCH";
       }
-    } else if (punchType === "DUTY_OUT") {
-      // Duty OUT supports SP Number workflow (with confirmation popup on client)
-      if (!rawSp) {
-        return NextResponse.json(
-          { error: "SP Number is required for Duty OUT." },
-          { status: 400 }
-        );
-      }
-      verifiedSpNumber = rawSp;
     } else {
       return NextResponse.json(
         { error: "Invalid punchType. Expected DUTY_IN or DUTY_OUT." },
@@ -351,23 +401,16 @@ export async function POST(req: NextRequest) {
     }
 
     if (punchType === "DUTY_IN") {
-      const [assignedRoster] = await db
-        .select()
-        .from(shiftAssignments)
-        .where(
-          and(
-            eq(shiftAssignments.spNumber, verifiedSpNumber),
-            eq(shiftAssignments.dutyDate, nowIst.dateStr)
-          )
+      // Shift selection is MANDATORY during Duty IN (Shift A, B, C, or G)
+      if (!isWorkShiftCode(requestedShift)) {
+        return NextResponse.json(
+          {
+            error:
+              "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before confirming Duty IN.",
+          },
+          { status: 400 }
         );
-
-      const shiftCode =
-        (SHIFT_DEFINITIONS[requestedShift] ? requestedShift : "") ||
-        assignedRoster?.shiftCode ||
-        emp.defaultShift ||
-        "A";
-      const scheduledTiming =
-        SHIFT_DEFINITIONS[shiftCode]?.timing || "06:00 AM – 02:00 PM";
+      }
 
       const existingToday = await db
         .select()
@@ -386,11 +429,31 @@ export async function POST(req: NextRequest) {
       if (activeEntry && activeEntry.dutyInTime) {
         return NextResponse.json(
           {
+            code: "ALREADY_PUNCHED_IN",
+            alreadyPunchedIn: true,
+            message:
+              "Already Registered! You have already punched in for this duty.",
             error: `Duplicate Duty IN blocked: ${emp.fullName} (${verifiedSpNumber}) already punched IN at ${activeEntry.dutyInTime} on ${formatToDDMMYYYY(nowIst.dateStr)}.`,
           },
           { status: 409 }
         );
       }
+
+      // Attendance Start Time = Later of (Actual Punch IN Time, Scheduled Shift Start Time)
+      // Preserves BOTH `actual_punch_in_at` (audit) and `attendance_start_at` (effective display/calc).
+      const timing = computeEffectiveAttendanceStart({
+        shiftCode: requestedShift,
+        dutyDate: nowIst.dateStr,
+        actualPunchInDate: nowIst.nowDate,
+      });
+
+      const methodLabel =
+        resolvedMethod === "FACE_RECOGNITION"
+          ? "Face Verification"
+          : "SP Number Verification";
+      const remarks = timing.wasAdjustedToShiftStart
+        ? `Duty IN via ${methodLabel} (Shift ${timing.shiftCode} · Actual IN ${timing.actualPunchInDisplay} → Effective Start ${timing.effectiveDutyInTime})`
+        : `Duty IN via ${methodLabel} (Shift ${timing.shiftCode} · IN ${timing.effectiveDutyInTime})`;
 
       const [created] = await db.transaction(async (tx) => {
         const inserted = await tx
@@ -400,16 +463,22 @@ export async function POST(req: NextRequest) {
             employeeId: emp.id,
             employeeName: emp.fullName,
             dutyDate: nowIst.dateStr,
-            shiftCode,
-            scheduledTiming,
-            dutyInTime: nowIst.timeStr,
+            shiftCode: timing.shiftCode,
+            scheduledTiming: timing.scheduledTiming,
+            scheduledStartTime: timing.scheduledStartTime,
+            scheduledEndTime: timing.scheduledEndTime,
+            dutyInTime: timing.effectiveDutyInTime,
             dutyInTimestamp: nowIst.isoIst,
-            dutyInMethod: "FACE_RECOGNITION",
+            actualPunchInAt: timing.actualPunchInAt,
+            attendanceStartAt: timing.attendanceStartAt,
+            dutyInMethod: resolvedMethod,
             dutyInFaceScore: faceConfidenceScore,
             dutyOutTime: null,
             dutyOutTimestamp: null,
+            actualPunchOutAt: null,
+            isAutoPunchOut: false,
             approvalStatus: "PENDING",
-            remarks: `Duty IN via Face Verification (${shiftCode} Shift)`,
+            remarks,
           })
           .returning();
 
@@ -421,8 +490,15 @@ export async function POST(req: NextRequest) {
           targetIdentifier: String(inserted[0].id),
           afterSnapshot: JSON.stringify({
             dutyDate: nowIst.dateStr,
-            dutyInTime: nowIst.timeStr,
-            shiftCode,
+            shiftCode: timing.shiftCode,
+            scheduledStartTime: timing.scheduledStartTime,
+            scheduledEndTime: timing.scheduledEndTime,
+            actualPunchInAt: timing.actualPunchInAt.toISOString(),
+            actualPunchInTime: timing.actualPunchInDisplay,
+            attendanceStartAt: timing.attendanceStartAt.toISOString(),
+            effectiveDutyInTime: timing.effectiveDutyInTime,
+            wasAdjustedToShiftStart: timing.wasAdjustedToShiftStart,
+            dutyInMethod: resolvedMethod,
             faceScore: faceConfidenceScore,
           }),
           timestampIst: nowIst.isoIst,
@@ -436,7 +512,9 @@ export async function POST(req: NextRequest) {
         entry: created,
         employee: emp,
         faceConfidenceScore,
-        message: `Duty IN recorded for ${emp.fullName} (${verifiedSpNumber}) at ${nowIst.timeStr} IST (${shiftCode} Shift). Pending Admin Approval.`,
+        message: timing.wasAdjustedToShiftStart
+          ? `Duty IN recorded for ${emp.fullName} (${verifiedSpNumber}) — Shift ${timing.shiftCode}. Effective Attendance Start: ${timing.effectiveDutyInTime} (Actual Punch IN: ${timing.actualPunchInDisplay}). Pending Admin Approval.`
+          : `Duty IN recorded for ${emp.fullName} (${verifiedSpNumber}) at ${timing.effectiveDutyInTime} IST (Shift ${timing.shiftCode}, ${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"}). Pending Admin Approval.`,
       });
     }
 
@@ -465,7 +543,9 @@ export async function POST(req: NextRequest) {
       if (alreadyOutToday) {
         return NextResponse.json(
           {
-            error: `Duplicate Duty OUT blocked: ${emp.fullName} (${verifiedSpNumber}) already punched OUT at ${alreadyOutToday.dutyOutTime}.`,
+            error: alreadyOutToday.isAutoPunchOut
+              ? `Duty OUT for ${emp.fullName} (${verifiedSpNumber}) was already auto-generated at ${alreadyOutToday.dutyOutTime} (AUTO PUNCH OUT). Contact Admin if a correction is needed.`
+              : `Duplicate Duty OUT blocked: ${emp.fullName} (${verifiedSpNumber}) already punched OUT at ${alreadyOutToday.dutyOutTime}.`,
           },
           { status: 409 }
         );
@@ -488,15 +568,47 @@ export async function POST(req: NextRequest) {
         .set({
           dutyOutTime: nowIst.timeStr,
           dutyOutTimestamp: nowIst.isoIst,
-          dutyOutMethod: method || "SP_NUMBER_PUNCH",
+          actualPunchOutAt: nowIst.nowDate,
+          dutyOutMethod: resolvedMethod,
+          dutyOutFaceScore: faceConfidenceScore,
+          isAutoPunchOut: false,
           approvalStatus: "PENDING",
           remarks: isOvernightC
-            ? `Overnight Shift C (${openInEntry.dutyDate}): IN ${openInEntry.dutyInTime} → OUT ${nowIst.timeStr} (Next Day)`
-            : `Duty IN (${openInEntry.dutyInTime}) → OUT (${nowIst.timeStr}) completed`,
+            ? `Overnight Shift C (${openInEntry.dutyDate}): IN ${openInEntry.dutyInTime} → OUT ${nowIst.timeStr} (Next Day, ${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"})`
+            : `Shift ${openInEntry.shiftCode}: IN (${openInEntry.dutyInTime}) → OUT (${nowIst.timeStr}) completed (${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"})`,
           updatedAt: new Date(),
         })
-        .where(eq(dutyEntries.id, openInEntry.id))
+        .where(
+          and(
+            eq(dutyEntries.id, openInEntry.id),
+            or(isNull(dutyEntries.dutyOutTime), eq(dutyEntries.dutyOutTime, ""))
+          )
+        )
         .returning();
+
+      if (rows.length === 0) {
+        return [];
+      }
+
+      // If Admin had already approved the Duty IN while Duty OUT was PENDING,
+      // update that approved_attendance row with the actual Duty OUT time too.
+      await tx
+        .update(approvedAttendance)
+        .set({
+          dutyOutTime: nowIst.timeStr,
+          actualPunchOutAt: nowIst.nowDate,
+          isAutoPunchOut: false,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(approvedAttendance.dutyEntryId, rows[0].id),
+            or(
+              eq(approvedAttendance.dutyOutTime, "PENDING"),
+              eq(approvedAttendance.dutyOutTime, "")
+            )
+          )
+        );
 
       await tx.insert(auditLogs).values({
         actorRole: "EMPLOYEE",
@@ -506,8 +618,12 @@ export async function POST(req: NextRequest) {
         targetIdentifier: String(rows[0].id),
         afterSnapshot: JSON.stringify({
           dutyDate: rows[0].dutyDate,
+          shiftCode: rows[0].shiftCode,
           dutyInTime: rows[0].dutyInTime,
           dutyOutTime: nowIst.timeStr,
+          actualPunchOutAt: nowIst.nowDate.toISOString(),
+          dutyOutMethod: resolvedMethod,
+          faceScore: faceConfidenceScore,
           isOvernightC,
         }),
         timestampIst: nowIst.isoIst,
@@ -516,11 +632,21 @@ export async function POST(req: NextRequest) {
       return rows;
     });
 
+    if (!updated) {
+      return NextResponse.json(
+        {
+          error: `Duty OUT was already recorded for ${emp.fullName} (${verifiedSpNumber}). Duplicate Duty OUT blocked.`,
+        },
+        { status: 409 }
+      );
+    }
+
     return NextResponse.json({
       success: true,
       entry: updated,
       employee: emp,
-      message: `Duty OUT recorded for ${emp.fullName} (${verifiedSpNumber}) at ${nowIst.timeStr} IST${isOvernightC ? ` (credited to overnight Shift C on ${formatToDDMMYYYY(openInEntry.dutyDate)})` : ""}.`,
+      faceConfidenceScore,
+      message: `Duty OUT recorded for ${emp.fullName} (${verifiedSpNumber}) — Shift ${openInEntry.shiftCode} at ${nowIst.timeStr} IST (${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"})${isOvernightC ? ` — credited to overnight Shift C on ${formatToDDMMYYYY(openInEntry.dutyDate)}` : ""}.`,
     });
   } catch (error) {
     console.error("[Duty POST] Error:", error);

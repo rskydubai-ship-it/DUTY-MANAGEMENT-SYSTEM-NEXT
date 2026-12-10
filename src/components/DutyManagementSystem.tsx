@@ -16,13 +16,18 @@ import {
   Clock,
   ArrowLeft,
   Phone,
-  Briefcase,
+  Award,
+  Calculator,
   Building2,
   ScanFace,
   LogIn,
   Calendar,
   ChevronRight,
   Loader2,
+  Mail,
+  Lock,
+  AlertTriangle,
+  X,
 } from "lucide-react";
 import FloatingNav, { ScreenType } from "./FloatingNav";
 import FloatingGlassFab from "./FloatingGlassFab";
@@ -32,7 +37,9 @@ import AttendanceCalendar, {
   CalendarAttendanceItem,
 } from "./AttendanceCalendar";
 import SafetyPassModal, { SafetyPassData } from "./SafetyPassModal";
+import SalarySlipScreen from "./SalarySlipScreen";
 import AdminConsole, { AdminDashboardPayload } from "./AdminConsole";
+import PasswordInput from "./PasswordInput";
 
 interface AuthSession {
   role: "ADMIN" | "EMPLOYEE";
@@ -47,10 +54,74 @@ interface EmployeeProfile {
   fullName: string;
   department: string;
   designation: string;
+  skillMatrix?: string;
   phoneNumber: string | null;
   defaultShift: string;
   profilePhotoUrl: string | null;
   accountStatus?: string;
+}
+
+function getInitials(name: string): string {
+  const parts = (name || "EM").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "EM";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+type DutyInShiftCode = "A" | "B" | "C" | "G";
+
+const DUTY_IN_SHIFT_OPTIONS: Array<{
+  code: DutyInShiftCode;
+  label: string;
+  timing: string;
+}> = [
+  {
+    code: "A",
+    label: "Shift A — 06:00 AM to 02:00 PM",
+    timing: "06:00 AM – 02:00 PM",
+  },
+  {
+    code: "B",
+    label: "Shift B — 02:00 PM to 10:00 PM",
+    timing: "02:00 PM – 10:00 PM",
+  },
+  {
+    code: "C",
+    label: "Shift C — 10:00 PM to 06:00 AM (Next Day)",
+    timing: "10:00 PM – 06:00 AM (Next Day)",
+  },
+  {
+    code: "G",
+    label: "Shift G — 09:00 AM to 05:00 PM",
+    timing: "09:00 AM – 05:00 PM",
+  },
+];
+
+function getShiftTimingLabel(code: string): string {
+  const upper = (code || "").trim().toUpperCase();
+  const found = DUTY_IN_SHIFT_OPTIONS.find((s) => s.code === upper);
+  return found ? found.timing : "";
+}
+
+const ALREADY_PUNCHED_IN_NOTICE =
+  "Already Registered! You have already punched in for this duty.";
+
+function isDuplicateDutyInResponse(
+  status: number,
+  payload: { alreadyPunchedIn?: boolean; code?: string; error?: string } | null | undefined
+): boolean {
+  if (!payload) return false;
+  if (payload.alreadyPunchedIn === true || payload.code === "ALREADY_PUNCHED_IN") {
+    return true;
+  }
+  if (
+    status === 409 &&
+    typeof payload.error === "string" &&
+    /already punched in|duplicate duty in/i.test(payload.error)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface DutyPortalData {
@@ -90,6 +161,7 @@ export default function DutyManagementSystem() {
   const [notice, setNotice] = useState<{
     type: "success" | "error";
     text: string;
+    prominent?: boolean;
   } | null>(null);
 
   // Session state
@@ -114,6 +186,13 @@ export default function DutyManagementSystem() {
     username: "ADMIN01",
     password: "",
   });
+  const [adminForgotMode, setAdminForgotMode] = useState(false);
+  const [adminResetEmail, setAdminResetEmail] = useState("");
+  const [adminResetBusy, setAdminResetBusy] = useState(false);
+  const [adminResetSentMsg, setAdminResetSentMsg] = useState<string | null>(
+    null
+  );
+  const [adminResetError, setAdminResetError] = useState<string | null>(null);
   const [forgotMode, setForgotMode] = useState(false);
   const [forgotForm, setForgotForm] = useState({
     spNumber: "",
@@ -124,6 +203,7 @@ export default function DutyManagementSystem() {
   // Registration form
   const [regForm, setRegForm] = useState({
     spNumber: "",
+    skillMatrix: "",
     phoneNumber: "",
     password: "",
     confirmPassword: "",
@@ -134,40 +214,132 @@ export default function DutyManagementSystem() {
   const [regValidation, setRegValidation] = useState<{
     state: "idle" | "checking" | "valid" | "invalid";
     employeeName?: string;
-    designation?: string;
     department?: string;
+    skillMatrix?: string;
     error?: string;
   }>({ state: "idle" });
   const [regSuccessMsg, setRegSuccessMsg] = useState<string | null>(null);
-  const [faceModalMode, setFaceModalMode] = useState<"REGISTER" | "DUTY_IN" | null>(
-    null
-  );
+  const [faceModalMode, setFaceModalMode] = useState<
+    "REGISTER" | "DUTY_IN" | "DUTY_OUT" | null
+  >(null);
 
   // Duty Punch state
   const [punchTab, setPunchTab] = useState<"IN" | "OUT">("IN");
+  const [punchInShift, setPunchInShift] = useState<"" | DutyInShiftCode>("");
   const [punchInSp, setPunchInSp] = useState("");
   const [punchOutSp, setPunchOutSp] = useState("");
+  const [punchOutOpenInfo, setPunchOutOpenInfo] = useState<{
+    state: "idle" | "checking" | "open" | "none";
+    spNumber?: string;
+    fullName?: string;
+    shiftCode?: string;
+    scheduledTiming?: string;
+    dutyInTime?: string;
+    dutyDate?: string;
+    message?: string;
+  }>({ state: "idle" });
+  const [punchInConfirm, setPunchInConfirm] = useState<{
+    spNumber: string;
+    fullName: string;
+    department: string;
+    skillMatrix?: string;
+    shiftCode: DutyInShiftCode;
+    scheduledTiming: string;
+  } | null>(null);
   const [punchOutConfirm, setPunchOutConfirm] = useState<{
     spNumber: string;
     fullName: string;
-    designation: string;
-    openShift?: string;
-    openInTime?: string;
+    department: string;
+    openShift: string;
+    openScheduledTiming: string;
+    openInTime: string;
+    openDutyDate?: string;
   } | null>(null);
   const [punchBusy, setPunchBusy] = useState(false);
+  const [punchInConfirmError, setPunchInConfirmError] = useState<string | null>(
+    null
+  );
+  const [faceVerifyError, setFaceVerifyError] = useState<string | null>(null);
 
   // Refs for search cancellation, duplicate-call prevention, and stale-response protection
   const regAbortRef = useRef<AbortController | null>(null);
   const regReqSeqRef = useRef(0);
   const lastValidatedSpRef = useRef<string>("");
+  const punchInAbortRef = useRef<AbortController | null>(null);
   const punchOutAbortRef = useRef<AbortController | null>(null);
+  const punchOutPreviewAbortRef = useRef<AbortController | null>(null);
   const portalAbortRef = useRef<AbortController | null>(null);
+  const postCloseNoticeTimerRef = useRef<number | null>(null);
+  const noticeAutoDismissTimerRef = useRef<number | null>(null);
 
-  const showNotice = useCallback((type: "success" | "error", text: string) => {
-    setNotice({ type, text });
-    setTimeout(() => {
-      setNotice((prev) => (prev?.text === text ? null : prev));
-    }, 6000);
+  const showNotice = useCallback(
+    (
+      type: "success" | "error",
+      text: string,
+      options?: { prominent?: boolean; durationMs?: number }
+    ) => {
+      if (noticeAutoDismissTimerRef.current !== null) {
+        window.clearTimeout(noticeAutoDismissTimerRef.current);
+        noticeAutoDismissTimerRef.current = null;
+      }
+      const prominent = Boolean(options?.prominent);
+      const durationMs = options?.durationMs ?? (prominent ? 6500 : 6000);
+      setNotice({ type, text, prominent });
+      noticeAutoDismissTimerRef.current = window.setTimeout(() => {
+        noticeAutoDismissTimerRef.current = null;
+        setNotice((prev) => (prev?.text === text ? null : prev));
+      }, durationMs);
+    },
+    []
+  );
+
+  const scheduleNoticeAfterModalClose = (
+    type: "success" | "error",
+    text: string,
+    options?: { prominent?: boolean; durationMs?: number }
+  ) => {
+    if (postCloseNoticeTimerRef.current !== null) {
+      window.clearTimeout(postCloseNoticeTimerRef.current);
+      postCloseNoticeTimerRef.current = null;
+    }
+    const fire = () => {
+      postCloseNoticeTimerRef.current = null;
+      showNotice(type, text, options);
+    };
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      window.requestAnimationFrame(() => {
+        postCloseNoticeTimerRef.current = window.setTimeout(fire, 80);
+      });
+    } else {
+      setTimeout(fire, 80);
+    }
+  };
+
+  const closeDutyInAndShowAlreadyPunchedNotice = () => {
+    setPunchInConfirm(null);
+    setPunchInConfirmError(null);
+    setFaceModalMode(null);
+    setFaceVerifyError(null);
+    setPunchInSp("");
+    setPunchInShift("");
+    scheduleNoticeAfterModalClose("error", ALREADY_PUNCHED_IN_NOTICE, {
+      prominent: true,
+      durationMs: 6500,
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (postCloseNoticeTimerRef.current !== null) {
+        window.clearTimeout(postCloseNoticeTimerRef.current);
+      }
+      if (noticeAutoDismissTimerRef.current !== null) {
+        window.clearTimeout(noticeAutoDismissTimerRef.current);
+      }
+    };
   }, []);
 
   const navigateTo = useCallback(
@@ -279,10 +451,92 @@ export default function DutyManagementSystem() {
 
   useEffect(() => {
     const id = setTimeout(() => {
+      if (typeof window !== "undefined") {
+        const params = new URLSearchParams(window.location.search);
+        const requestedScreen = params.get("screen");
+        if (requestedScreen === "ADMIN_LOGIN") {
+          setScreen("ADMIN_LOGIN");
+        }
+      }
       void restoreSession();
     }, 0);
     return () => clearTimeout(id);
   }, [restoreSession]);
+
+  // Automatically identify ONLY the previously selected shift from the employee's
+  // active open Duty IN record when viewing the Duty OUT tab.
+  useEffect(() => {
+    punchOutPreviewAbortRef.current?.abort();
+    if (screen !== "PUNCH" || punchTab !== "OUT") {
+      return;
+    }
+
+    const typedSp = punchOutSp.trim().toUpperCase();
+    const fallbackSp =
+      session?.role === "EMPLOYEE"
+        ? session.identifier
+        : session?.linkedSpNumber || "";
+    const targetSp = typedSp || fallbackSp;
+
+    if (targetSp.length < 3) {
+      const resetTimer = setTimeout(() => {
+        setPunchOutOpenInfo({ state: "idle" });
+      }, 0);
+      return () => clearTimeout(resetTimer);
+    }
+
+    const timer = setTimeout(async () => {
+      const controller = new AbortController();
+      punchOutPreviewAbortRef.current = controller;
+      setPunchOutOpenInfo({ state: "checking", spNumber: targetSp });
+      try {
+        const res = await fetch(
+          `/api/employees/validate?spNumber=${encodeURIComponent(targetSp)}`,
+          { signal: controller.signal, cache: "no-store" }
+        );
+        const json = await res.json();
+        if (controller.signal.aborted) return;
+
+        if (!json.valid) {
+          setPunchOutOpenInfo({ state: "idle" });
+          return;
+        }
+        if (json.openDutyEntry) {
+          const code = String(json.openDutyEntry.shiftCode || "").toUpperCase();
+          setPunchOutOpenInfo({
+            state: "open",
+            spNumber: json.employee.spNumber,
+            fullName: json.employee.fullName,
+            shiftCode: code,
+            scheduledTiming:
+              json.openDutyEntry.scheduledTiming || getShiftTimingLabel(code),
+            dutyInTime: json.openDutyEntry.dutyInTime,
+            dutyDate: json.openDutyEntry.dutyDate,
+          });
+        } else {
+          const alreadyOut = json.todayDutyEntry?.dutyOutTime;
+          setPunchOutOpenInfo({
+            state: "none",
+            spNumber: json.employee.spNumber,
+            fullName: json.employee.fullName,
+            message: alreadyOut
+              ? json.todayDutyEntry.isAutoPunchOut
+                ? `Duty OUT was already auto-recorded at ${alreadyOut} (AUTO PUNCH OUT).`
+                : `Duty OUT was already completed at ${alreadyOut}.`
+              : "No active open Duty IN record found. Please punch Duty IN first.",
+          });
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setPunchOutOpenInfo({ state: "idle" });
+      }
+    }, 240);
+
+    return () => {
+      clearTimeout(timer);
+      punchOutPreviewAbortRef.current?.abort();
+    };
+  }, [screen, punchTab, punchOutSp, session]);
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -340,12 +594,18 @@ export default function DutyManagementSystem() {
         }
         lastValidatedSpRef.current = sp;
         if (json.valid && !json.isRegistered) {
+          const masterSkill = String(json.employee.skillMatrix || "").toUpperCase();
           setRegValidation({
             state: "valid",
             employeeName: json.employee.fullName,
-            designation: json.employee.designation,
-            department: json.employee.department,
+            department: json.employee.department || "DISPATCH",
+            skillMatrix: masterSkill,
           });
+          if (["SKILLED", "SEMISKILLED", "UNSKILLED"].includes(masterSkill)) {
+            setRegForm((prev) =>
+              prev.skillMatrix ? prev : { ...prev, skillMatrix: masterSkill }
+            );
+          }
         } else if (json.valid && json.isRegistered) {
           setRegValidation({
             state: "invalid",
@@ -422,6 +682,56 @@ export default function DutyManagementSystem() {
     showNotice("success", `Administrator signed in (${json.username}).`);
   };
 
+  const handleAdminForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (adminResetBusy) return;
+    const email = adminResetEmail.trim().toLowerCase();
+    setAdminResetSentMsg(null);
+    setAdminResetError(null);
+
+    if (!email) {
+      const msg = "Please enter your email address.";
+      setAdminResetError(msg);
+      showNotice("error", msg);
+      return;
+    }
+
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      const msg = "Please enter a valid email address.";
+      setAdminResetError(msg);
+      showNotice("error", msg);
+      return;
+    }
+
+    setAdminResetBusy(true);
+    try {
+      const res = await fetch("/api/auth/admin-reset/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        const errMsg =
+          json.error || "Unable to process password reset request.";
+        setAdminResetError(errMsg);
+        showNotice("error", errMsg);
+        return;
+      }
+      const msg =
+        json.message ||
+        "If that email address matches a registered administrator account, a secure password reset link has been sent. Please check your inbox.";
+      setAdminResetSentMsg(msg);
+      showNotice("success", msg);
+    } catch {
+      const errMsg = "Unable to reach the password reset service right now.";
+      setAdminResetError(errMsg);
+      showNotice("error", errMsg);
+    } finally {
+      setAdminResetBusy(false);
+    }
+  };
+
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     const res = await fetch("/api/auth", {
@@ -455,6 +765,7 @@ export default function DutyManagementSystem() {
     showNotice("success", json.message);
     setRegForm({
       spNumber: "",
+      skillMatrix: "",
       phoneNumber: "",
       password: "",
       confirmPassword: "",
@@ -465,12 +776,109 @@ export default function DutyManagementSystem() {
     setRegValidation({ state: "idle" });
   };
 
+  const handleLookupDutyIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!punchInShift) {
+      showNotice(
+        "error",
+        "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before Duty IN."
+      );
+      return;
+    }
+    const sp = punchInSp.trim().toUpperCase();
+    if (!sp || punchBusy) return;
+    punchInAbortRef.current?.abort();
+    const controller = new AbortController();
+    punchInAbortRef.current = controller;
+    setPunchBusy(true);
+    try {
+      const res = await fetch(
+        `/api/employees/validate?spNumber=${encodeURIComponent(sp)}`,
+        { signal: controller.signal, cache: "no-store" }
+      );
+      const json = await res.json();
+      if (controller.signal.aborted) return;
+      if (!json.valid) {
+        showNotice("error", json.error || "Invalid SP Number.");
+        return;
+      }
+      if (
+        json.todayDutyEntry &&
+        json.todayDutyEntry.dutyInTime &&
+        json.todayDutyEntry.approvalStatus !== "REJECTED"
+      ) {
+        closeDutyInAndShowAlreadyPunchedNotice();
+        return;
+      }
+      setPunchInConfirmError(null);
+      setPunchInConfirm({
+        spNumber: json.employee.spNumber,
+        fullName: json.employee.fullName,
+        department: json.employee.department || "DISPATCH",
+        skillMatrix: json.employee.skillMatrix,
+        shiftCode: punchInShift,
+        scheduledTiming: getShiftTimingLabel(punchInShift),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      showNotice("error", "Unable to verify SP Number right now.");
+    } finally {
+      if (!controller.signal.aborted) {
+        setPunchBusy(false);
+      }
+    }
+  };
+
+  const handleConfirmDutyIn = async () => {
+    if (!punchInConfirm || punchBusy) return;
+    setPunchBusy(true);
+    setPunchInConfirmError(null);
+    try {
+      const res = await fetch("/api/duty", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          punchType: "DUTY_IN",
+          method: "SP_NUMBER_PUNCH",
+          spNumber: punchInConfirm.spNumber,
+          shiftCode: punchInConfirm.shiftCode,
+        }),
+      });
+      const json = await res.json();
+      if (isDuplicateDutyInResponse(res.status, json)) {
+        closeDutyInAndShowAlreadyPunchedNotice();
+        return;
+      }
+      if (!res.ok) {
+        setPunchInConfirmError(json.error || "Duty IN failed.");
+        return;
+      }
+      setPunchInConfirm(null);
+      setPunchInConfirmError(null);
+      setPunchInSp("");
+      setPunchInShift("");
+      scheduleNoticeAfterModalClose("success", json.message);
+    } catch (err) {
+      setPunchInConfirmError(
+        err instanceof Error ? err.message : "Duty IN error."
+      );
+    } finally {
+      setPunchBusy(false);
+    }
+  };
+
   const handleDutyInFaceVerified = async (result: {
     photoDataUrl: string;
     faceDescriptor: string;
   }) => {
-    setFaceModalMode(null);
+    if (!punchInShift) {
+      setFaceVerifyError(
+        "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before Duty IN."
+      );
+      return;
+    }
     setPunchBusy(true);
+    setFaceVerifyError(null);
     try {
       const res = await fetch("/api/duty", {
         method: "POST",
@@ -479,15 +887,65 @@ export default function DutyManagementSystem() {
           punchType: "DUTY_IN",
           method: "FACE_RECOGNITION",
           spNumber: punchInSp.trim().toUpperCase(),
+          shiftCode: punchInShift,
           faceDescriptor: result.faceDescriptor,
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Duty IN failed");
-      showNotice("success", json.message);
+      if (isDuplicateDutyInResponse(res.status, json)) {
+        closeDutyInAndShowAlreadyPunchedNotice();
+        return;
+      }
+      if (!res.ok) {
+        // Keep the Face Verification modal open on unrelated errors (e.g. face mismatch)
+        setFaceVerifyError(json.error || "Face verification failed.");
+        return;
+      }
+      setFaceModalMode(null);
+      setFaceVerifyError(null);
       setPunchInSp("");
+      setPunchInShift("");
+      scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
-      showNotice("error", err instanceof Error ? err.message : "Duty IN error");
+      setFaceVerifyError(
+        err instanceof Error ? err.message : "Duty IN error."
+      );
+    } finally {
+      setPunchBusy(false);
+    }
+  };
+
+  const handleDutyOutFaceVerified = async (result: {
+    photoDataUrl: string;
+    faceDescriptor: string;
+  }) => {
+    setPunchBusy(true);
+    setFaceVerifyError(null);
+    try {
+      const res = await fetch("/api/duty", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          punchType: "DUTY_OUT",
+          method: "FACE_RECOGNITION",
+          spNumber: punchOutSp.trim().toUpperCase(),
+          faceDescriptor: result.faceDescriptor,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setFaceVerifyError(json.error || "Duty OUT failed.");
+        return;
+      }
+      setFaceModalMode(null);
+      setFaceVerifyError(null);
+      setPunchOutSp("");
+      setPunchOutOpenInfo({ state: "idle" });
+      scheduleNoticeAfterModalClose("success", json.message);
+    } catch (err) {
+      setFaceVerifyError(
+        err instanceof Error ? err.message : "Duty OUT error."
+      );
     } finally {
       setPunchBusy(false);
     }
@@ -512,12 +970,36 @@ export default function DutyManagementSystem() {
         showNotice("error", json.error || "Invalid SP Number.");
         return;
       }
+      if (!json.openDutyEntry) {
+        const alreadyOut = json.todayDutyEntry?.dutyOutTime;
+        if (alreadyOut) {
+          showNotice(
+            "error",
+            json.todayDutyEntry.isAutoPunchOut
+              ? `Duty OUT for ${json.employee.fullName} (${json.employee.spNumber}) was already auto-generated at ${alreadyOut} (AUTO PUNCH OUT).`
+              : `Duplicate Duty OUT blocked: ${json.employee.fullName} (${json.employee.spNumber}) already punched OUT at ${alreadyOut}.`
+          );
+        } else {
+          showNotice(
+            "error",
+            `No active open Duty IN record found for ${json.employee.fullName} (${json.employee.spNumber}). Please punch Duty IN first.`
+          );
+        }
+        return;
+      }
+      const openShiftCode = String(
+        json.openDutyEntry.shiftCode || ""
+      ).toUpperCase();
       setPunchOutConfirm({
         spNumber: json.employee.spNumber,
         fullName: json.employee.fullName,
-        designation: json.employee.designation,
-        openShift: json.openDutyEntry?.shiftCode,
-        openInTime: json.openDutyEntry?.dutyInTime,
+        department: json.employee.department || "DISPATCH",
+        openShift: openShiftCode,
+        openScheduledTiming:
+          json.openDutyEntry.scheduledTiming ||
+          getShiftTimingLabel(openShiftCode),
+        openInTime: json.openDutyEntry.dutyInTime,
+        openDutyDate: json.openDutyEntry.dutyDate,
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -547,6 +1029,7 @@ export default function DutyManagementSystem() {
       showNotice("success", json.message);
       setPunchOutConfirm(null);
       setPunchOutSp("");
+      setPunchOutOpenInfo({ state: "idle" });
     } catch (err) {
       showNotice("error", err instanceof Error ? err.message : "Duty OUT error");
     } finally {
@@ -601,6 +1084,7 @@ export default function DutyManagementSystem() {
   const showFloatingBottomNav =
     Boolean(session) &&
     (screen === "EMPLOYEE_PORTAL" ||
+      screen === "SALARY_SLIP" ||
       screen === "ADMIN_CONSOLE" ||
       (session?.role === "ADMIN" &&
         (screen === "PUNCH" || screen === "REGISTER")));
@@ -659,24 +1143,64 @@ export default function DutyManagementSystem() {
       </header>
 
       {/* Global Liquid Glass Toast Notice */}
-      {notice && (
-        <div className="px-3 sm:px-6 pt-1">
+      {notice &&
+        (notice.prominent ? (
           <div
-            className={`lg-page-enter max-w-3xl mx-auto glass-card rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2.5 border ${
-              notice.type === "success"
-                ? "border-teal-400/50 text-teal-900 dark:text-teal-200 bg-teal-500/15"
-                : "border-rose-400/50 text-rose-900 dark:text-rose-200 bg-rose-500/15"
-            }`}
+            className="fixed inset-x-0 top-0 z-[200] pointer-events-none flex justify-center px-3 sm:px-6"
+            style={{
+              paddingTop: "calc(env(safe-area-inset-top, 0px) + 14px)",
+            }}
           >
-            {notice.type === "success" ? (
-              <CheckCircle2 className="w-4 h-4 text-teal-500 shrink-0" />
-            ) : (
-              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
-            )}
-            <span className="flex-1">{notice.text}</span>
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="lg-modal-enter pointer-events-auto w-full max-w-lg sm:max-w-xl rounded-3xl px-4 py-4 sm:px-6 sm:py-5 bg-gradient-to-r from-red-600/95 via-rose-600/95 to-red-700/95 backdrop-blur-xl border border-red-200/55 shadow-[0_22px_50px_-10px_rgba(220,38,38,0.68),inset_0_1.5px_0_rgba(255,255,255,0.38)] text-white flex items-center gap-3.5 sm:gap-4"
+            >
+              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-white/20 border border-white/35 flex items-center justify-center shrink-0 shadow-inner">
+                <AlertTriangle
+                  className="w-5 h-5 sm:w-6 sm:h-6 text-white drop-shadow"
+                  aria-hidden="true"
+                />
+              </div>
+              <p className="flex-1 text-sm sm:text-base font-extrabold leading-snug tracking-tight text-white">
+                {notice.text}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  if (noticeAutoDismissTimerRef.current !== null) {
+                    window.clearTimeout(noticeAutoDismissTimerRef.current);
+                    noticeAutoDismissTimerRef.current = null;
+                  }
+                  setNotice(null);
+                }}
+                aria-label="Dismiss notification"
+                className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        ) : (
+          <div className="sticky top-[68px] z-50 px-3 sm:px-6 pt-1">
+            <div
+              role="status"
+              aria-live="polite"
+              className={`lg-page-enter max-w-3xl mx-auto glass-card rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2.5 border ${
+                notice.type === "success"
+                  ? "border-teal-400/50 text-teal-900 dark:text-teal-200 bg-teal-500/15"
+                  : "border-rose-400/50 text-rose-900 dark:text-rose-200 bg-rose-500/15"
+              }`}
+            >
+              {notice.type === "success" ? (
+                <CheckCircle2 className="w-4 h-4 text-teal-500 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+              )}
+              <span className="flex-1">{notice.text}</span>
+            </div>
+          </div>
+        ))}
 
       {/* Main Spatial Content Stage */}
       <main
@@ -707,7 +1231,7 @@ export default function DutyManagementSystem() {
               {[
                 {
                   title: "DUTY PUNCH",
-                  desc: "Face Duty IN & SP Number Duty OUT",
+                  desc: "SP Number & Face Verification IN / OUT",
                   icon: Fingerprint,
                   pod: "from-blue-500 via-cyan-500 to-teal-400 shadow-cyan-500/35",
                   action: () => navigateTo("PUNCH"),
@@ -777,7 +1301,7 @@ export default function DutyManagementSystem() {
         )}
 
         {/* ----------------------------------------------------------------- */}
-        {/* 2. DUTY PUNCH SCREEN (Face Duty IN + SP Number Duty OUT)          */}
+        {/* 2. DUTY PUNCH SCREEN (SP Number + Face Verification for IN & OUT) */}
         {/* ----------------------------------------------------------------- */}
         {screen === "PUNCH" && (
           <div className="lg-page-enter max-w-lg mx-auto space-y-4">
@@ -796,7 +1320,8 @@ export default function DutyManagementSystem() {
                     Duty Punch Station
                   </h2>
                   <p className="text-xs text-slate-600 dark:text-slate-300/80">
-                    Record Duty IN via face verification or Duty OUT via SP Number
+                    Choose SP Number verification or Camera Face Scan for Duty IN
+                    and Duty OUT
                   </p>
                 </div>
                 <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-blue-500 to-cyan-400 text-white flex items-center justify-center shadow-lg border border-white/30 shrink-0">
@@ -814,7 +1339,7 @@ export default function DutyManagementSystem() {
                       : "text-slate-600 dark:text-slate-300 hover:bg-white/30 dark:hover:bg-white/5"
                   }`}
                 >
-                  DUTY IN (Face)
+                  DUTY IN
                 </button>
                 <button
                   type="button"
@@ -825,64 +1350,200 @@ export default function DutyManagementSystem() {
                       : "text-slate-600 dark:text-slate-300 hover:bg-white/30 dark:hover:bg-white/5"
                   }`}
                 >
-                  DUTY OUT (SP No.)
+                  DUTY OUT
                 </button>
               </div>
 
               {punchTab === "IN" ? (
                 <div className="space-y-4">
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5 block">
-                      SP Number (Optional — speeds up 1:1 face verification)
+                  {/* Mandatory Shift Selection for Duty IN ONLY */}
+                  <div className="p-4 rounded-2xl lg-subpanel space-y-2 border border-blue-400/25">
+                    <label
+                      htmlFor="duty-in-shift-select"
+                      className="text-[11px] font-black uppercase tracking-wider text-blue-700 dark:text-cyan-300 flex items-center gap-1.5"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>Select Shift (Required for Duty IN) *</span>
                     </label>
+                    <select
+                      id="duty-in-shift-select"
+                      required
+                      value={punchInShift}
+                      onChange={(e) =>
+                        setPunchInShift(e.target.value as "" | DutyInShiftCode)
+                      }
+                      className="w-full rounded-2xl px-4 py-3 text-sm font-bold lg-input text-slate-900 dark:text-white"
+                    >
+                      <option value="">-- Choose Your Shift --</option>
+                      {DUTY_IN_SHIFT_OPTIONS.map((shift) => (
+                        <option key={shift.code} value={shift.code}>
+                          {shift.label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Select Shift A, B, C, or G before confirming Duty IN via
+                      SP Number or Camera.
+                    </p>
+                  </div>
+
+                  {/* Option 1: Enter SP Number */}
+                  <form
+                    onSubmit={handleLookupDutyIn}
+                    className="p-4 rounded-2xl lg-subpanel space-y-3"
+                  >
+                    <div className="text-[11px] font-black uppercase tracking-wider text-blue-700 dark:text-cyan-300">
+                      Option 1 · Enter SP Number
+                    </div>
                     <input
                       type="text"
+                      required
                       value={punchInSp}
                       onChange={(e) => setPunchInSp(e.target.value.toUpperCase())}
-                      placeholder="e.g. TW0924604182"
+                      placeholder="ENTER SP NUMBER (AUTO-UPPERCASE)"
                       className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white placeholder:text-slate-400"
                     />
+                    <button
+                      type="submit"
+                      disabled={punchBusy || !punchInSp.trim() || !punchInShift}
+                      className="w-full py-3 rounded-2xl lg-btn lg-btn-electric font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      {punchBusy ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Verifying SP Number...</span>
+                        </>
+                      ) : (
+                        <span>Submit SP Number &amp; Punch IN</span>
+                      )}
+                    </button>
+                  </form>
+
+                  <div className="flex items-center gap-3 text-[10px] font-extrabold uppercase tracking-widest text-slate-400">
+                    <span className="flex-1 h-px bg-slate-300/60 dark:bg-white/15" />
+                    <span>OR</span>
+                    <span className="flex-1 h-px bg-slate-300/60 dark:bg-white/15" />
                   </div>
-                  <button
-                    type="button"
-                    disabled={punchBusy}
-                    onClick={() => setFaceModalMode("DUTY_IN")}
-                    className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                  >
-                    <ScanFace className="w-5 h-5 lg-icon-glow" />
-                    <span>Open Camera &amp; Punch Duty IN</span>
-                  </button>
+
+                  {/* Option 2: Open Camera & Punch IN */}
+                  <div className="p-4 rounded-2xl lg-subpanel space-y-2.5">
+                    <div className="text-[11px] font-black uppercase tracking-wider text-cyan-700 dark:text-cyan-300">
+                      Option 2 · Face Verification
+                    </div>
+                    <button
+                      type="button"
+                      disabled={punchBusy || !punchInShift}
+                      onClick={() => {
+                        if (!punchInShift) {
+                          showNotice(
+                            "error",
+                            "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before opening the camera."
+                          );
+                          return;
+                        }
+                        setFaceVerifyError(null);
+                        setFaceModalMode("DUTY_IN");
+                      }}
+                      className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      <ScanFace className="w-5 h-5 lg-icon-glow" />
+                      <span>Open Camera &amp; Punch IN</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
-                <form onSubmit={handleLookupDutyOut} className="space-y-4">
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5 block">
-                      Enter Your SP Number (Auto-Uppercase)
-                    </label>
+                <div className="space-y-4">
+                  {/* Locked Shift Display for Duty OUT (No 4-shift selector) */}
+                  <div className="p-3.5 rounded-2xl lg-subpanel border border-teal-400/25 space-y-1.5">
+                    <div className="text-[11px] font-black uppercase tracking-wider text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Active Duty Shift (Locked from Duty IN)</span>
+                    </div>
+                    {punchOutOpenInfo.state === "checking" ? (
+                      <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-500" />
+                        <span>Checking active Duty IN shift...</span>
+                      </div>
+                    ) : punchOutOpenInfo.state === "open" ? (
+                      <div className="rounded-xl px-3 py-2 bg-teal-500/15 border border-teal-400/40 text-xs text-teal-900 dark:text-teal-100 flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-extrabold">
+                          Shift {punchOutOpenInfo.shiftCode} (
+                          {punchOutOpenInfo.scheduledTiming})
+                        </span>
+                        <span className="font-mono text-[11px] font-bold opacity-90">
+                          IN: {punchOutOpenInfo.dutyInTime}
+                        </span>
+                      </div>
+                    ) : punchOutOpenInfo.state === "none" ? (
+                      <div className="rounded-xl px-3 py-2 bg-amber-500/15 border border-amber-400/40 text-xs font-bold text-amber-900 dark:text-amber-200">
+                        {punchOutOpenInfo.fullName} ({punchOutOpenInfo.spNumber}
+                        ): {punchOutOpenInfo.message}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Your shift is automatically loaded from your open Duty
+                        IN record and cannot be changed during Duty OUT.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Option 1: Enter SP Number */}
+                  <form
+                    onSubmit={handleLookupDutyOut}
+                    className="p-4 rounded-2xl lg-subpanel space-y-3"
+                  >
+                    <div className="text-[11px] font-black uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                      Option 1 · Enter SP Number
+                    </div>
                     <input
                       type="text"
                       required
                       value={punchOutSp}
                       onChange={(e) => setPunchOutSp(e.target.value.toUpperCase())}
-                      placeholder="ENTER SP NUMBER"
+                      placeholder="ENTER SP NUMBER (AUTO-UPPERCASE)"
                       className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white placeholder:text-slate-400"
                     />
+                    <button
+                      type="submit"
+                      disabled={punchBusy || !punchOutSp.trim()}
+                      className="w-full py-3 rounded-2xl lg-btn lg-btn-teal font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      {punchBusy ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Verifying SP Number...</span>
+                        </>
+                      ) : (
+                        <span>Submit SP Number &amp; Punch OUT</span>
+                      )}
+                    </button>
+                  </form>
+
+                  <div className="flex items-center gap-3 text-[10px] font-extrabold uppercase tracking-widest text-slate-400">
+                    <span className="flex-1 h-px bg-slate-300/60 dark:bg-white/15" />
+                    <span>OR</span>
+                    <span className="flex-1 h-px bg-slate-300/60 dark:bg-white/15" />
                   </div>
-                  <button
-                    type="submit"
-                    disabled={punchBusy || !punchOutSp.trim()}
-                    className="w-full py-3.5 rounded-2xl lg-btn lg-btn-teal font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-                  >
-                    {punchBusy ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Validating SP Number...</span>
-                      </>
-                    ) : (
-                      <span>Validate SP Number &amp; Continue</span>
-                    )}
-                  </button>
-                </form>
+
+                  {/* Option 2: Open Camera & Punch OUT */}
+                  <div className="p-4 rounded-2xl lg-subpanel space-y-2.5">
+                    <div className="text-[11px] font-black uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                      Option 2 · Face Verification
+                    </div>
+                    <button
+                      type="button"
+                      disabled={punchBusy}
+                      onClick={() => {
+                        setFaceVerifyError(null);
+                        setFaceModalMode("DUTY_OUT");
+                      }}
+                      className="w-full py-3.5 rounded-2xl lg-btn lg-btn-teal font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      <ScanFace className="w-5 h-5 lg-icon-glow" />
+                      <span>Open Camera &amp; Punch OUT</span>
+                    </button>
+                  </div>
+                </div>
               )}
             </LiquidGlassCard>
           </div>
@@ -961,7 +1622,7 @@ export default function DutyManagementSystem() {
                       <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
                       <span>
                         Verified: {regValidation.employeeName} (
-                        {regValidation.designation})
+                        {regValidation.department || "DISPATCH"})
                       </span>
                     </div>
                   )}
@@ -971,6 +1632,25 @@ export default function DutyManagementSystem() {
                       <span>{regValidation.error}</span>
                     </div>
                   )}
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold mb-1 block">
+                    Skill Matrix *
+                  </label>
+                  <select
+                    required
+                    value={regForm.skillMatrix}
+                    onChange={(e) =>
+                      setRegForm({ ...regForm, skillMatrix: e.target.value })
+                    }
+                    className="w-full rounded-2xl px-4 py-2.5 text-sm font-bold lg-input text-slate-900 dark:text-white"
+                  >
+                    <option value="">Select Skill Matrix</option>
+                    <option value="SKILLED">SKILLED</option>
+                    <option value="SEMISKILLED">SEMISKILLED</option>
+                    <option value="UNSKILLED">UNSKILLED</option>
+                  </select>
                 </div>
 
                 <div>
@@ -989,31 +1669,32 @@ export default function DutyManagementSystem() {
                   />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3">
                   <div>
                     <label className="text-xs font-bold mb-1 block">
                       Password *
                     </label>
-                    <input
-                      type="password"
+                    <PasswordInput
                       required
                       minLength={6}
+                      inputSize="medium"
+                      autoComplete="new-password"
                       value={regForm.password}
                       onChange={(e) =>
                         setRegForm({ ...regForm, password: e.target.value })
                       }
                       placeholder="Min 6 characters"
-                      className="w-full rounded-2xl px-4 py-2.5 text-sm lg-input text-slate-900 dark:text-white"
                     />
                   </div>
                   <div>
                     <label className="text-xs font-bold mb-1 block">
                       Confirm Password *
                     </label>
-                    <input
-                      type="password"
+                    <PasswordInput
                       required
                       minLength={6}
+                      inputSize="medium"
+                      autoComplete="new-password"
                       value={regForm.confirmPassword}
                       onChange={(e) =>
                         setRegForm({
@@ -1022,12 +1703,11 @@ export default function DutyManagementSystem() {
                         })
                       }
                       placeholder="Repeat password"
-                      className="w-full rounded-2xl px-4 py-2.5 text-sm lg-input text-slate-900 dark:text-white"
                     />
                   </div>
                 </div>
 
-                {/* Mandatory Face Capture */}
+                {/* Mandatory Face Capture (Strict separation from DP) */}
                 <div className="p-4 rounded-2xl lg-subpanel flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     {regForm.facePhotoData ? (
@@ -1049,13 +1729,16 @@ export default function DutyManagementSystem() {
                           : "Face Capture Required *"}
                       </p>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        Used for Duty IN verification
+                        Face verification only (separate from Profile Photo)
                       </p>
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setFaceModalMode("REGISTER")}
+                    onClick={() => {
+                      setFaceVerifyError(null);
+                      setFaceModalMode("REGISTER");
+                    }}
                     className="px-4 py-2 rounded-xl lg-btn lg-btn-electric text-xs font-bold shrink-0 cursor-pointer"
                   >
                     {regForm.facePhotoData ? "Retake" : "Capture"}
@@ -1065,7 +1748,9 @@ export default function DutyManagementSystem() {
                 <button
                   type="submit"
                   disabled={
-                    regValidation.state !== "valid" || !regForm.facePhotoData
+                    regValidation.state !== "valid" ||
+                    !regForm.skillMatrix ||
+                    !regForm.facePhotoData
                   }
                   className="w-full py-3.5 rounded-2xl lg-btn lg-btn-teal font-extrabold text-sm cursor-pointer disabled:opacity-45"
                 >
@@ -1122,15 +1807,14 @@ export default function DutyManagementSystem() {
                       placeholder="SP Number"
                       className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
                     />
-                    <input
-                      type="password"
+                    <PasswordInput
                       required
+                      autoComplete="current-password"
                       value={empLogin.password}
                       onChange={(e) =>
                         setEmpLogin({ ...empLogin, password: e.target.value })
                       }
                       placeholder="Password"
-                      className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                     />
                     <button
                       type="submit"
@@ -1175,10 +1859,10 @@ export default function DutyManagementSystem() {
                     placeholder="Registered Phone Number"
                     className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                   />
-                  <input
-                    type="password"
+                  <PasswordInput
                     required
                     minLength={6}
+                    autoComplete="new-password"
                     value={forgotForm.newPassword}
                     onChange={(e) =>
                       setForgotForm({
@@ -1187,7 +1871,6 @@ export default function DutyManagementSystem() {
                       })
                     }
                     placeholder="New Password (min 6 chars)"
-                    className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                   />
                   <button
                     type="submit"
@@ -1209,13 +1892,18 @@ export default function DutyManagementSystem() {
         )}
 
         {/* ----------------------------------------------------------------- */}
-        {/* 5. ADMIN LOGIN                                                    */}
+        {/* 5. ADMIN LOGIN & SECURE PASSWORD RESET                            */}
         {/* ----------------------------------------------------------------- */}
         {screen === "ADMIN_LOGIN" && (
           <div className="lg-page-enter max-w-md mx-auto space-y-4">
             <button
               type="button"
-              onClick={() => setScreen("LANDING")}
+              onClick={() => {
+                setAdminForgotMode(false);
+                setAdminResetSentMsg(null);
+                setAdminResetError(null);
+                setScreen("LANDING");
+              }}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
@@ -1224,58 +1912,140 @@ export default function DutyManagementSystem() {
             <LiquidGlassCard className="rounded-[2rem] p-6 sm:p-7 space-y-5">
               <div className="flex items-center gap-3.5">
                 <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#0b1630] via-blue-700 to-violet-600 text-white flex items-center justify-center shadow-lg border border-cyan-300/35">
-                  <Shield className="w-5 h-5 lg-icon-glow" />
+                  {adminForgotMode ? (
+                    <Mail className="w-5 h-5 lg-icon-glow" />
+                  ) : (
+                    <Shield className="w-5 h-5 lg-icon-glow" />
+                  )}
                 </div>
                 <div>
                   <h2 className="text-lg font-black tracking-tight">
-                    Administrator Login
+                    {adminForgotMode
+                      ? "Admin Password Reset"
+                      : "Administrator Login"}
                   </h2>
                   <p className="text-xs text-slate-600 dark:text-slate-300/80">
-                    Authorized duty controllers only
+                    {adminForgotMode
+                      ? "Enter your registered Admin email to receive a reset link"
+                      : "Authorized duty controllers only"}
                   </p>
                 </div>
               </div>
 
-              <form onSubmit={handleAdminLogin} className="space-y-3.5">
-                <input
-                  type="text"
-                  required
-                  value={adminLogin.username}
-                  onChange={(e) =>
-                    setAdminLogin({
-                      ...adminLogin,
-                      username: e.target.value.toUpperCase(),
-                    })
-                  }
-                  placeholder="Admin Username"
-                  className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
-                />
-                <input
-                  type="password"
-                  required
-                  value={adminLogin.password}
-                  onChange={(e) =>
-                    setAdminLogin({ ...adminLogin, password: e.target.value })
-                  }
-                  placeholder="Admin Password"
-                  className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
-                />
-                <button
-                  type="submit"
-                  className="w-full py-3.5 rounded-2xl lg-btn lg-btn-navy font-extrabold text-sm cursor-pointer"
-                >
-                  Sign In as Administrator
-                </button>
-              </form>
+              {!adminForgotMode ? (
+                <div className="space-y-3.5">
+                  <form onSubmit={handleAdminLogin} className="space-y-3.5">
+                    <input
+                      type="text"
+                      required
+                      value={adminLogin.username}
+                      onChange={(e) =>
+                        setAdminLogin({
+                          ...adminLogin,
+                          username: e.target.value.toUpperCase(),
+                        })
+                      }
+                      placeholder="Admin Username"
+                      className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
+                    />
+                    <PasswordInput
+                      required
+                      autoComplete="current-password"
+                      value={adminLogin.password}
+                      onChange={(e) =>
+                        setAdminLogin({
+                          ...adminLogin,
+                          password: e.target.value,
+                        })
+                      }
+                      placeholder="Admin Password"
+                    />
+                    <button
+                      type="submit"
+                      className="w-full py-3.5 rounded-2xl lg-btn lg-btn-navy font-extrabold text-sm cursor-pointer"
+                    >
+                      Sign In as Administrator
+                    </button>
+                  </form>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminResetSentMsg(null);
+                      setAdminResetError(null);
+                      setAdminForgotMode(true);
+                    }}
+                    className="w-full text-xs font-bold text-blue-600 dark:text-cyan-300 hover:underline cursor-pointer"
+                  >
+                    Forgot Password?
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3.5">
+                  {adminResetError && (
+                    <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/45 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                      <span>{adminResetError}</span>
+                    </div>
+                  )}
+                  {adminResetSentMsg && (
+                    <div className="p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-400/45 text-emerald-900 dark:text-emerald-200 text-xs font-bold flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                      <span>{adminResetSentMsg}</span>
+                    </div>
+                  )}
+                  <form
+                    onSubmit={handleAdminForgotSubmit}
+                    noValidate
+                    className="space-y-3.5"
+                  >
+                    <input
+                      type="email"
+                      autoComplete="email"
+                      value={adminResetEmail}
+                      onChange={(e) => {
+                        setAdminResetEmail(e.target.value);
+                        if (adminResetError) setAdminResetError(null);
+                      }}
+                      placeholder="Registered Admin Email Address"
+                      className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={adminResetBusy}
+                      className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      {adminResetBusy ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Sending Reset Link...</span>
+                        </>
+                      ) : (
+                        <span>Send Reset Link</span>
+                      )}
+                    </button>
+                  </form>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminForgotMode(false);
+                      setAdminResetSentMsg(null);
+                      setAdminResetError(null);
+                    }}
+                    className="w-full text-xs font-bold text-slate-500 dark:text-slate-400 hover:underline cursor-pointer"
+                  >
+                    Back to Admin Login
+                  </button>
+                </div>
+              )}
             </LiquidGlassCard>
           </div>
         )}
 
         {/* ----------------------------------------------------------------- */}
-        {/* 6. EMPLOYEE PERSONAL DASHBOARD (Employee OR Linked Admin)         */}
+        {/* 6. EMPLOYEE PERSONAL DASHBOARD (Compact One-Screen Mobile Fit)    */}
         {/* ----------------------------------------------------------------- */}
         {screen === "EMPLOYEE_PORTAL" && (
-          <div className="lg-page-enter space-y-5">
+          <div className="lg-page-enter space-y-2.5 sm:space-y-3">
             {portalNotLinked ? (
               <LiquidGlassCard className="rounded-[2rem] p-8 text-center max-w-lg mx-auto space-y-3">
                 <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center">
@@ -1300,21 +2070,27 @@ export default function DutyManagementSystem() {
               </LiquidGlassCard>
             ) : portalData?.employee ? (
               <>
-                {/* Spatial Employee Profile Glass Card */}
-                <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                  <div className="flex items-center gap-4 min-w-0">
+                {/* Compact Spatial Employee Profile Glass Card */}
+                <LiquidGlassCard className="rounded-3xl p-3 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 sm:gap-4">
+                  <div className="flex items-center gap-3 min-w-0">
                     <div className="relative shrink-0">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={portalData.employee.profilePhotoUrl || ""}
-                        alt={portalData.employee.fullName}
-                        className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-cyan-400/75 shadow-lg"
-                      />
+                      {portalData.employee.profilePhotoUrl ? (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img
+                          src={portalData.employee.profilePhotoUrl}
+                          alt={portalData.employee.fullName}
+                          className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover border-2 border-cyan-400/75 shadow-lg"
+                        />
+                      ) : (
+                        <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-br from-blue-600 via-cyan-500 to-teal-400 text-white font-black text-lg flex items-center justify-center border-2 border-cyan-300/75 shadow-lg select-none">
+                          {getInitials(portalData.employee.fullName)}
+                        </div>
+                      )}
                       <label
-                        title="Update Profile Photo"
-                        className="absolute -bottom-1.5 -right-1.5 w-8 h-8 rounded-full lg-btn lg-btn-electric flex items-center justify-center cursor-pointer"
+                        title="Upload or Replace Profile Photo (DP)"
+                        className="absolute -bottom-1 -right-1 w-6 h-6 sm:w-7 sm:h-7 rounded-full lg-btn lg-btn-electric flex items-center justify-center cursor-pointer"
                       >
-                        <Camera className="w-3.5 h-3.5" />
+                        <Camera className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                         <input
                           type="file"
                           accept="image/png,image/jpeg,image/webp"
@@ -1323,36 +2099,40 @@ export default function DutyManagementSystem() {
                         />
                       </label>
                     </div>
-                    <div className="min-w-0 space-y-1.5">
-                      <h2 className="text-base sm:text-xl font-black tracking-tight truncate">
+                    <div className="min-w-0 space-y-1 flex-1">
+                      <h2 className="text-sm sm:text-lg font-black tracking-tight truncate leading-tight">
                         {portalData.employee.fullName}
                       </h2>
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-cyan-700 dark:text-cyan-300 font-mono font-bold">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] sm:text-xs">
+                        <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-cyan-700 dark:text-cyan-300 font-mono font-bold">
                           {portalData.employee.spNumber}
                         </span>
-                        <span className="px-2.5 py-0.5 rounded-full bg-violet-500/15 border border-violet-400/35 text-violet-700 dark:text-violet-300 font-bold">
-                          Shift {portalData.employee.defaultShift}
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-extrabold border ${
+                            !portalData.employee.skillMatrix ||
+                            portalData.employee.skillMatrix === "UNVERIFIED"
+                              ? "bg-amber-500/18 border-amber-400/50 text-amber-800 dark:text-amber-200"
+                              : "bg-violet-500/15 border-violet-400/35 text-violet-700 dark:text-violet-300"
+                          }`}
+                        >
+                          <Award className="w-2.5 h-2.5" />
+                          {portalData.employee.skillMatrix || "UNVERIFIED"}
                         </span>
                       </div>
-                      <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300/85">
-                        <span className="inline-flex items-center gap-1">
-                          <Briefcase className="w-3 h-3 text-cyan-500" />{" "}
-                          {portalData.employee.designation}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <Building2 className="w-3 h-3 text-violet-400" />{" "}
-                          {portalData.employee.department}
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-600 dark:text-slate-300/85">
+                        <span className="inline-flex items-center gap-1 font-bold">
+                          <Building2 className="w-3 h-3 text-violet-400" />
+                          {portalData.employee.department || "DISPATCH"}
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <Phone className="w-3 h-3 text-teal-400" />
                           {editingPhone ? (
-                            <span className="inline-flex items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1">
                               <input
                                 type="tel"
                                 value={phoneDraft}
                                 onChange={(e) => setPhoneDraft(e.target.value)}
-                                className="w-28 px-2 py-0.5 rounded-lg lg-input text-xs"
+                                className="w-24 px-1.5 py-0.5 rounded-lg lg-input text-[11px]"
                               />
                               <button
                                 type="button"
@@ -1371,7 +2151,7 @@ export default function DutyManagementSystem() {
                                 <button
                                   type="button"
                                   onClick={() => setEditingPhone(true)}
-                                  className="text-blue-600 dark:text-cyan-300 font-bold ml-1 cursor-pointer"
+                                  className="text-blue-600 dark:text-cyan-300 font-bold ml-0.5 cursor-pointer"
                                 >
                                   Edit
                                 </button>
@@ -1383,78 +2163,112 @@ export default function DutyManagementSystem() {
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setPassModalOpen(true)}
-                    className="px-4 py-2.5 rounded-2xl lg-btn lg-btn-teal text-xs font-extrabold flex items-center gap-2 cursor-pointer shrink-0"
-                  >
-                    <ShieldCheck className="w-4 h-4 lg-icon-glow" />
-                    <span>View Safety Pass</span>
-                  </button>
+                  {/* Side-by-side VIEW SAFETY PASS + small CALCULATE SALARY buttons */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPassModalOpen(true)}
+                      className="flex-1 sm:flex-initial px-3 py-2 rounded-xl lg-btn lg-btn-teal text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 lg-icon-glow" />
+                      <span>VIEW SAFETY PASS</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigateTo("SALARY_SLIP")}
+                      className="flex-1 sm:flex-initial px-3 py-2 rounded-xl lg-btn lg-btn-electric text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <Calculator className="w-3.5 h-3.5 lg-icon-glow" />
+                      <span>CALCULATE SALARY</span>
+                    </button>
+                  </div>
                 </LiquidGlassCard>
 
-                {/* Monthly Summary 3D Glass Stat Row */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
-                  {[
-                    {
-                      label: "Total Duty",
-                      val: portalData.summary.totalDuty,
-                      cls: "lg-btn lg-btn-electric text-white",
-                    },
-                    {
-                      label: "Shift A",
-                      val: portalData.summary.aShiftTotal,
-                      cls: "glass-card lg-holographic-rim",
-                    },
-                    {
-                      label: "Shift B",
-                      val: portalData.summary.bShiftTotal,
-                      cls: "glass-card lg-holographic-rim",
-                    },
-                    {
-                      label: "Shift C",
-                      val: portalData.summary.cShiftTotal,
-                      cls: "glass-card lg-holographic-rim",
-                    },
-                    {
-                      label: "Shift G",
-                      val: portalData.summary.gShiftTotal,
-                      cls: "glass-card lg-holographic-rim",
-                    },
-                    {
-                      label: "OFF Days",
-                      val: portalData.summary.totalOffDays,
-                      cls: "glass-card bg-red-500/15 border-red-400/50 text-red-700 dark:text-red-300",
-                    },
-                    {
-                      label: "Leaves",
-                      val: portalData.summary.totalLeaves,
-                      cls: "glass-card bg-amber-500/15 border-amber-400/50 text-amber-800 dark:text-amber-300",
-                    },
-                  ].map((s) => (
-                    <div key={s.label} className={`rounded-2xl p-3.5 ${s.cls}`}>
-                      <div className="text-[10px] font-bold uppercase tracking-wider opacity-80">
-                        {s.label}
+                {/* Duty Summary: 7 Compact Boxes in EXACTLY Two Rows (4 + 3) */}
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
+                    {[
+                      {
+                        label: "Total Duty",
+                        val: portalData.summary.totalDuty,
+                        cls: "lg-btn lg-btn-electric text-white",
+                      },
+                      {
+                        label: "Shift A",
+                        val: portalData.summary.aShiftTotal,
+                        cls: "glass-card lg-holographic-rim",
+                      },
+                      {
+                        label: "Shift B",
+                        val: portalData.summary.bShiftTotal,
+                        cls: "glass-card lg-holographic-rim",
+                      },
+                      {
+                        label: "Shift C",
+                        val: portalData.summary.cShiftTotal,
+                        cls: "glass-card lg-holographic-rim",
+                      },
+                    ].map((s) => (
+                      <div
+                        key={s.label}
+                        className={`rounded-xl px-2 py-1.5 sm:px-3 sm:py-2 ${s.cls}`}
+                      >
+                        <div className="text-[8.5px] sm:text-[10px] font-bold uppercase tracking-wider opacity-85 truncate">
+                          {s.label}
+                        </div>
+                        <div className="text-base sm:text-xl font-black leading-tight mt-0.5">
+                          {s.val}
+                        </div>
                       </div>
-                      <div className="text-2xl font-black mt-0.5">{s.val}</div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
+                    {[
+                      {
+                        label: "Shift G",
+                        val: portalData.summary.gShiftTotal,
+                        cls: "glass-card lg-holographic-rim",
+                      },
+                      {
+                        label: "OFF Days",
+                        val: portalData.summary.totalOffDays,
+                        cls: "glass-card bg-red-500/15 border-red-400/50 text-red-700 dark:text-red-300",
+                      },
+                      {
+                        label: "Leaves",
+                        val: portalData.summary.totalLeaves,
+                        cls: "glass-card bg-amber-500/15 border-amber-400/50 text-amber-800 dark:text-amber-300",
+                      },
+                    ].map((s) => (
+                      <div
+                        key={s.label}
+                        className={`rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 ${s.cls}`}
+                      >
+                        <div className="text-[8.5px] sm:text-[10px] font-bold uppercase tracking-wider opacity-85 truncate">
+                          {s.label}
+                        </div>
+                        <div className="text-base sm:text-xl font-black leading-tight mt-0.5">
+                          {s.val}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
 
-                {/* Attendance Calendar Spatial Card */}
-                <LiquidGlassCard className="rounded-[2rem] p-4 sm:p-6 space-y-4">
+                {/* Compact Attendance Calendar Spatial Card */}
+                <LiquidGlassCard className="rounded-3xl p-2.5 sm:p-4 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Calendar className="w-4 h-4 text-cyan-400 lg-icon-glow" />
-                      <h3 className="text-sm font-extrabold">
+                    <div className="flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5 text-cyan-400 lg-icon-glow" />
+                      <h3 className="text-xs sm:text-sm font-extrabold">
                         Attendance Calendar
                       </h3>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                       <select
                         value={calMonth}
                         onChange={(e) => setCalMonth(e.target.value)}
-                        className="rounded-xl px-3 py-1.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
+                        className="rounded-xl px-2.5 py-1 text-[11px] font-semibold lg-input text-slate-900 dark:text-white"
                       >
                         <option value="ALL">Full Year</option>
                         {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
@@ -1468,7 +2282,7 @@ export default function DutyManagementSystem() {
                       <select
                         value={calYear}
                         onChange={(e) => setCalYear(Number(e.target.value))}
-                        className="rounded-xl px-3 py-1.5 text-xs font-semibold lg-input text-slate-900 dark:text-white"
+                        className="rounded-xl px-2.5 py-1 text-[11px] font-semibold lg-input text-slate-900 dark:text-white"
                       >
                         {[
                           now.getFullYear() - 1,
@@ -1489,6 +2303,7 @@ export default function DutyManagementSystem() {
                       month={Number(calMonth)}
                       items={portalData.records}
                       loading={portalLoading}
+                      compact
                       todayDate={now.toISOString().slice(0, 10)}
                     />
                   ) : (
@@ -1506,26 +2321,47 @@ export default function DutyManagementSystem() {
                         <tbody className="divide-y divide-slate-200/40 dark:divide-white/10">
                           {portalData.records.map((r) => (
                             <tr key={r.id}>
-                              <td className="py-2.5 pr-3 font-mono font-bold">
+                              <td className="py-2 pr-3 font-mono font-bold">
                                 {r.displayDate} ({r.dayOfWeek})
                               </td>
-                              <td className="py-2.5 pr-3 font-bold">
+                              <td className="py-2 pr-3 font-bold">
                                 {r.shiftCode}
                               </td>
-                              <td className="py-2.5 pr-3 font-mono">
+                              <td className="py-2 pr-3 font-mono">
                                 {r.dutyInTime}
                               </td>
-                              <td className="py-2.5 pr-3 font-mono">
-                                {r.dutyOutTime}
+                              <td className="py-2 pr-3 font-mono">
+                                {r.shiftCode === "OFF" ||
+                                r.shiftCode === "LEAVE" ? (
+                                  <span>{r.dutyOutTime || "--"}</span>
+                                ) : r.isDutyOutPending ||
+                                  !r.dutyOutTime ||
+                                  r.dutyOutTime.trim().toUpperCase() ===
+                                    "PENDING" ? (
+                                  <span className="font-extrabold text-red-600 dark:text-red-400">
+                                    PENDING
+                                  </span>
+                                ) : r.isAutoPunchOut ? (
+                                  <span>
+                                    {r.dutyOutTime}{" "}
+                                    <span className="ml-0.5 px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-800 dark:text-cyan-200 text-[9px] font-extrabold">
+                                      AUTO
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span>{r.dutyOutTime}</span>
+                                )}
                               </td>
-                              <td className="py-2.5">
+                              <td className="py-2">
                                 <span
-                                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
                                     r.shiftCode === "OFF"
                                       ? "bg-red-600 text-white"
                                       : r.shiftCode === "LEAVE"
                                         ? "bg-amber-500 text-slate-950"
-                                        : "bg-teal-500/20 text-teal-800 dark:text-teal-200 border border-teal-400/35"
+                                        : r.approvalStatus === "PENDING"
+                                          ? "bg-amber-400/25 text-amber-800 dark:text-amber-200 border border-amber-400/45"
+                                          : "bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border border-emerald-400/40"
                                   }`}
                                 >
                                   {r.attendanceStatus}
@@ -1553,6 +2389,16 @@ export default function DutyManagementSystem() {
               </LiquidGlassCard>
             )}
           </div>
+        )}
+
+        {/* ----------------------------------------------------------------- */}
+        {/* 6B. EMPLOYEE SALARY SLIP SCREEN                                   */}
+        {/* ----------------------------------------------------------------- */}
+        {screen === "SALARY_SLIP" && session && (
+          <SalarySlipScreen
+            onBack={() => setScreen("EMPLOYEE_PORTAL")}
+            onNotice={showNotice}
+          />
         )}
 
         {/* ----------------------------------------------------------------- */}
@@ -1594,6 +2440,67 @@ export default function DutyManagementSystem() {
         onLogout={handleLogout}
       />
 
+      {/* Duty IN Employee Confirmation Liquid Glass Popup */}
+      {punchInConfirm && (
+        <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-4">
+          <LiquidGlassCard className="lg-modal-enter w-full max-w-sm rounded-[2rem] p-6 space-y-4 text-center">
+            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-blue-500 to-cyan-400 text-white flex items-center justify-center mx-auto shadow-lg border border-white/30">
+              <CheckCircle2 className="w-7 h-7 lg-icon-glow" />
+            </div>
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-cyan-300">
+                Verified Employee · Confirm Duty IN
+              </p>
+              <h3 className="text-lg font-black mt-0.5">
+                {punchInConfirm.fullName}
+              </h3>
+              <p className="text-xs font-mono text-blue-600 dark:text-cyan-300">
+                {punchInConfirm.spNumber} · {punchInConfirm.department}
+              </p>
+              <div className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-500/15 border border-blue-400/40 text-xs font-extrabold text-blue-800 dark:text-cyan-200">
+                <Clock className="w-3.5 h-3.5" />
+                <span>
+                  Shift {punchInConfirm.shiftCode} ·{" "}
+                  {punchInConfirm.scheduledTiming}
+                </span>
+              </div>
+              {punchInConfirm.skillMatrix && (
+                <p className="text-[11px] font-bold text-slate-500 dark:text-slate-300 mt-1.5">
+                  Skill Matrix: {punchInConfirm.skillMatrix}
+                </p>
+              )}
+            </div>
+            {punchInConfirmError && (
+              <div className="p-3 rounded-2xl bg-rose-500/15 border border-rose-400/45 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-start gap-2 text-left">
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                <span className="flex-1">{punchInConfirmError}</span>
+              </div>
+            )}
+            <div className="flex gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={punchBusy}
+                onClick={() => {
+                  setPunchInConfirmError(null);
+                  setPunchInConfirm(null);
+                }}
+                className="flex-1 py-2.5 rounded-2xl lg-btn-glass text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={punchBusy}
+                onClick={handleConfirmDutyIn}
+                className="flex-1 py-2.5 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer"
+              >
+                Confirm Duty IN
+              </button>
+            </div>
+          </LiquidGlassCard>
+        </div>
+      )}
+
       {/* Duty OUT Employee Confirmation Liquid Glass Popup */}
       {punchOutConfirm && (
         <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-4">
@@ -1603,20 +2510,29 @@ export default function DutyManagementSystem() {
             </div>
             <div>
               <p className="text-[11px] font-bold uppercase tracking-wider text-cyan-600 dark:text-cyan-300">
-                Confirm Duty OUT
+                Verified Employee · Confirm Duty OUT
               </p>
               <h3 className="text-lg font-black mt-0.5">
                 {punchOutConfirm.fullName}
               </h3>
               <p className="text-xs font-mono text-blue-600 dark:text-cyan-300">
-                {punchOutConfirm.spNumber} · {punchOutConfirm.designation}
+                {punchOutConfirm.spNumber} · {punchOutConfirm.department}
               </p>
-              {punchOutConfirm.openInTime && (
-                <p className="text-xs text-slate-600 dark:text-slate-300 mt-2">
-                  Active Shift {punchOutConfirm.openShift} · Punched IN at{" "}
-                  <strong>{punchOutConfirm.openInTime}</strong>
+              <div className="mt-2.5 p-2.5 rounded-2xl bg-teal-500/15 border border-teal-400/40 space-y-1">
+                <div className="inline-flex items-center gap-1.5 text-xs font-extrabold text-teal-800 dark:text-teal-200">
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>
+                    Shift {punchOutConfirm.openShift} (
+                    {punchOutConfirm.openScheduledTiming})
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Attendance Start:{" "}
+                  <strong className="font-mono">
+                    {punchOutConfirm.openInTime}
+                  </strong>
                 </p>
-              )}
+              </div>
             </div>
             <div className="flex gap-2.5 pt-2">
               <button
@@ -1642,10 +2558,19 @@ export default function DutyManagementSystem() {
       {/* Face Capture / Verification Modal */}
       <FaceCaptureModal
         isOpen={Boolean(faceModalMode)}
-        onClose={() => setFaceModalMode(null)}
+        onClose={() => {
+          setFaceVerifyError(null);
+          setFaceModalMode(null);
+        }}
         mode={faceModalMode || "DUTY_IN"}
+        submitting={punchBusy}
+        verificationError={faceVerifyError}
         spNumber={
-          faceModalMode === "REGISTER" ? regForm.spNumber : punchInSp
+          faceModalMode === "REGISTER"
+            ? regForm.spNumber
+            : faceModalMode === "DUTY_OUT"
+              ? punchOutSp
+              : punchInSp
         }
         employeeName={
           faceModalMode === "REGISTER"
@@ -1661,8 +2586,10 @@ export default function DutyManagementSystem() {
             }));
             setFaceModalMode(null);
             showNotice("success", "Face reference captured successfully.");
+          } else if (faceModalMode === "DUTY_OUT") {
+            void handleDutyOutFaceVerified(res);
           } else {
-            handleDutyInFaceVerified(res);
+            void handleDutyInFaceVerified(res);
           }
         }}
       />

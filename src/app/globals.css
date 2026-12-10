@@ -411,6 +411,12 @@ body {
     inset 0 1px 3px rgba(2, 6, 23, 0.08);
 }
 
+/* Hide browser-native Edge/IE reveal icon so only our single custom eye toggle renders */
+.lg-password-input::-ms-reveal,
+.lg-password-input::-ms-clear {
+  display: none;
+}
+
 /* ----------------------------------------------------------------------------
  * visionOS Floating Spatial Pill Dock & Glass Modal
  * ---------------------------------------------------------------------------- */

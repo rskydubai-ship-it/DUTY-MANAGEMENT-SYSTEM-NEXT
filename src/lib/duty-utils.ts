@@ -81,6 +81,134 @@ export const SHIFT_DEFINITIONS: Record<string, ShiftDefinition> = {
 };
 
 export const WORK_SHIFT_CODES = ["A", "B", "C", "G"] as const;
+export type WorkShiftCode = (typeof WORK_SHIFT_CODES)[number];
+
+export interface WorkShiftScheduleSpec {
+  code: WorkShiftCode;
+  label: string;
+  startHour24: string;
+  endHour24: string;
+  startTime: string;
+  endTime: string;
+  endNextDay: boolean;
+  timing: string;
+}
+
+export const WORK_SHIFT_SCHEDULES: Record<WorkShiftCode, WorkShiftScheduleSpec> = {
+  A: {
+    code: "A",
+    label: "Shift A (06:00 AM – 02:00 PM)",
+    startHour24: "06:00:00",
+    endHour24: "14:00:00",
+    startTime: "06:00 AM",
+    endTime: "02:00 PM",
+    endNextDay: false,
+    timing: "06:00 AM – 02:00 PM",
+  },
+  B: {
+    code: "B",
+    label: "Shift B (02:00 PM – 10:00 PM)",
+    startHour24: "14:00:00",
+    endHour24: "22:00:00",
+    startTime: "02:00 PM",
+    endTime: "10:00 PM",
+    endNextDay: false,
+    timing: "02:00 PM – 10:00 PM",
+  },
+  C: {
+    code: "C",
+    label: "Shift C (10:00 PM – 06:00 AM Next Day)",
+    startHour24: "22:00:00",
+    endHour24: "06:00:00",
+    startTime: "10:00 PM",
+    endTime: "06:00 AM",
+    endNextDay: true,
+    timing: "10:00 PM – 06:00 AM (Next Day)",
+  },
+  G: {
+    code: "G",
+    label: "Shift G (09:00 AM – 05:00 PM)",
+    startHour24: "09:00:00",
+    endHour24: "17:00:00",
+    startTime: "09:00 AM",
+    endTime: "05:00 PM",
+    endNextDay: false,
+    timing: "09:00 AM – 05:00 PM",
+  },
+};
+
+export function isWorkShiftCode(value: string): value is WorkShiftCode {
+  return value === "A" || value === "B" || value === "C" || value === "G";
+}
+
+/**
+ * Deterministically formats a Date into `hh:mm AM/PM` in Asia/Kolkata (IST, UTC+05:30).
+ */
+export function formatIstTime12h(date: Date): string {
+  const istMs = date.getTime() + 330 * 60_000;
+  const d = new Date(istMs);
+  const h24 = d.getUTCHours();
+  const min = d.getUTCMinutes();
+  const period = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, "0")}:${String(min).padStart(2, "0")} ${period}`;
+}
+
+export interface EffectiveDutyInResult {
+  shiftCode: WorkShiftCode;
+  scheduledStartTime: string;
+  scheduledEndTime: string;
+  scheduledTiming: string;
+  actualPunchInAt: Date;
+  actualPunchInDisplay: string;
+  attendanceStartAt: Date;
+  effectiveDutyInTime: string;
+  wasAdjustedToShiftStart: boolean;
+}
+
+/**
+ * Rule: Attendance Start Time = Later of (Actual Punch IN Time, Scheduled Shift Start Time).
+ * Preserves BOTH `actualPunchInAt` (audit) and `attendanceStartAt` (effective attendance/display).
+ */
+export function computeEffectiveAttendanceStart(params: {
+  shiftCode: WorkShiftCode;
+  dutyDate: string; // YYYY-MM-DD in IST
+  actualPunchInDate: Date;
+}): EffectiveDutyInResult {
+  const spec = WORK_SHIFT_SCHEDULES[params.shiftCode];
+  const scheduledStartAt = new Date(
+    `${params.dutyDate}T${spec.startHour24}+05:30`
+  );
+  const actualMin = Math.floor(params.actualPunchInDate.getTime() / 60_000);
+  const scheduledMin = Math.floor(scheduledStartAt.getTime() / 60_000);
+  const actualPunchInDisplay = formatIstTime12h(params.actualPunchInDate);
+
+  if (actualMin < scheduledMin) {
+    return {
+      shiftCode: spec.code,
+      scheduledStartTime: spec.startTime,
+      scheduledEndTime: spec.endTime,
+      scheduledTiming: spec.timing,
+      actualPunchInAt: params.actualPunchInDate,
+      actualPunchInDisplay,
+      attendanceStartAt: scheduledStartAt,
+      effectiveDutyInTime: spec.startTime,
+      wasAdjustedToShiftStart: true,
+    };
+  }
+
+  return {
+    shiftCode: spec.code,
+    scheduledStartTime: spec.startTime,
+    scheduledEndTime: spec.endTime,
+    scheduledTiming: spec.timing,
+    actualPunchInAt: params.actualPunchInDate,
+    actualPunchInDisplay,
+    attendanceStartAt: params.actualPunchInDate,
+    effectiveDutyInTime: actualPunchInDisplay,
+    wasAdjustedToShiftStart: false,
+  };
+}
 
 // -----------------------------------------------------------------------------
 // Password Hashing (scrypt with 16-byte cryptographic random salt)
@@ -172,6 +300,7 @@ export function verifySessionToken(
 // Asia/Kolkata (IST) Date & Time Utilities
 // -----------------------------------------------------------------------------
 export function getNowIST(): {
+  nowDate: Date;
   dateStr: string;
   displayDate: string;
   timeStr: string;
@@ -181,31 +310,18 @@ export function getNowIST(): {
   dayName: string;
 } {
   const now = new Date();
-  const formatter = new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: true,
-    weekday: "short",
-  });
-  const parts = formatter.formatToParts(now);
-  const map: Record<string, string> = {};
-  for (const part of parts) {
-    map[part.type] = part.value;
-  }
-  const year = parseInt(map.year || String(now.getUTCFullYear()), 10);
-  const month = parseInt(map.month || String(now.getUTCMonth() + 1), 10);
-  const day = map.day || String(now.getUTCDate()).padStart(2, "0");
+  const istMs = now.getTime() + 330 * 60_000;
+  const istDate = new Date(istMs);
+  const year = istDate.getUTCFullYear();
+  const month = istDate.getUTCMonth() + 1;
+  const day = String(istDate.getUTCDate()).padStart(2, "0");
   const dateStr = `${year}-${String(month).padStart(2, "0")}-${day}`;
   const displayDate = `${day}-${String(month).padStart(2, "0")}-${year}`;
-  const period = (map.dayPeriod || "AM").toUpperCase();
-  const timeStr = `${map.hour}:${map.minute} ${period}`;
-  const dayName = map.weekday || "Mon";
+  const timeStr = formatIstTime12h(now);
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const dayName = dayNames[istDate.getUTCDay()] || "Mon";
   return {
+    nowDate: now,
     dateStr,
     displayDate,
     timeStr,

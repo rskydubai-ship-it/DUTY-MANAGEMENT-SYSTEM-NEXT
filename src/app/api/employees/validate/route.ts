@@ -16,6 +16,7 @@ interface ValidateQueryRow {
   full_name: string;
   department: string;
   designation: string;
+  skill_matrix: string | null;
   phone_number: string | null;
   default_shift: string;
   is_master_active: boolean;
@@ -37,14 +38,20 @@ function mapDutyEntryRow(row: Record<string, unknown> | null) {
     dutyDate: row.duty_date,
     shiftCode: row.shift_code,
     scheduledTiming: row.scheduled_timing,
+    scheduledStartTime: row.scheduled_start_time ?? null,
+    scheduledEndTime: row.scheduled_end_time ?? null,
     dutyInTime: row.duty_in_time,
     dutyInTimestamp: row.duty_in_timestamp,
+    actualPunchInAt: row.actual_punch_in_at ?? null,
+    attendanceStartAt: row.attendance_start_at ?? null,
     dutyInMethod: row.duty_in_method,
     dutyInFaceScore: row.duty_in_face_score,
     dutyOutTime: row.duty_out_time,
     dutyOutTimestamp: row.duty_out_timestamp,
+    actualPunchOutAt: row.actual_punch_out_at ?? null,
     dutyOutMethod: row.duty_out_method,
     dutyOutFaceScore: row.duty_out_face_score,
+    isAutoPunchOut: Boolean(row.is_auto_punch_out),
     approvalStatus: row.approval_status,
     approvedBy: row.approved_by,
     approvedAt: row.approved_at,
@@ -82,6 +89,7 @@ export async function GET(req: NextRequest) {
         e.full_name,
         e.department,
         e.designation,
+        e.skill_matrix,
         e.phone_number,
         e.default_shift,
         e.is_master_active,
@@ -93,9 +101,11 @@ export async function GET(req: NextRequest) {
           SELECT row_to_json(de_open)
           FROM (
             SELECT id, sp_number, employee_id, employee_name, duty_date, shift_code,
-                   scheduled_timing, duty_in_time, duty_in_timestamp, duty_in_method,
-                   duty_in_face_score, duty_out_time, duty_out_timestamp, duty_out_method,
-                   duty_out_face_score, approval_status, approved_by, approved_at,
+                   scheduled_timing, scheduled_start_time, scheduled_end_time,
+                   duty_in_time, duty_in_timestamp, actual_punch_in_at, attendance_start_at,
+                   duty_in_method, duty_in_face_score, duty_out_time, duty_out_timestamp,
+                   actual_punch_out_at, duty_out_method, duty_out_face_score,
+                   is_auto_punch_out, approval_status, approved_by, approved_at,
                    rejection_reason, remarks
             FROM duty_entries
             WHERE sp_number = e.sp_number
@@ -111,9 +121,11 @@ export async function GET(req: NextRequest) {
           SELECT row_to_json(de_today)
           FROM (
             SELECT id, sp_number, employee_id, employee_name, duty_date, shift_code,
-                   scheduled_timing, duty_in_time, duty_in_timestamp, duty_in_method,
-                   duty_in_face_score, duty_out_time, duty_out_timestamp, duty_out_method,
-                   duty_out_face_score, approval_status, approved_by, approved_at,
+                   scheduled_timing, scheduled_start_time, scheduled_end_time,
+                   duty_in_time, duty_in_timestamp, actual_punch_in_at, attendance_start_at,
+                   duty_in_method, duty_in_face_score, duty_out_time, duty_out_timestamp,
+                   actual_punch_out_at, duty_out_method, duty_out_face_score,
+                   is_auto_punch_out, approval_status, approved_by, approved_at,
                    rejection_reason, remarks
             FROM duty_entries
             WHERE sp_number = e.sp_number
@@ -169,8 +181,9 @@ export async function GET(req: NextRequest) {
           id: row.id,
           spNumber: row.sp_number,
           fullName: row.full_name,
-          department: row.department,
+          department: row.department || "DISPATCH",
           designation: row.designation,
+          skillMatrix: row.skill_matrix || "UNVERIFIED",
           ...(isAdmin ? { phoneNumber: row.phone_number } : {}),
           defaultShift: row.default_shift,
           scheduledTiming:
