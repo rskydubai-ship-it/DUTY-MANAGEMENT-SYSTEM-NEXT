@@ -26,6 +26,8 @@ import {
   Loader2,
   Mail,
   Lock,
+  AlertTriangle,
+  X,
 } from "lucide-react";
 import FloatingNav, { ScreenType } from "./FloatingNav";
 import FloatingGlassFab from "./FloatingGlassFab";
@@ -159,6 +161,7 @@ export default function DutyManagementSystem() {
   const [notice, setNotice] = useState<{
     type: "success" | "error";
     text: string;
+    prominent?: boolean;
   } | null>(null);
 
   // Session state
@@ -267,17 +270,33 @@ export default function DutyManagementSystem() {
   const punchOutPreviewAbortRef = useRef<AbortController | null>(null);
   const portalAbortRef = useRef<AbortController | null>(null);
   const postCloseNoticeTimerRef = useRef<number | null>(null);
+  const noticeAutoDismissTimerRef = useRef<number | null>(null);
 
-  const showNotice = useCallback((type: "success" | "error", text: string) => {
-    setNotice({ type, text });
-    setTimeout(() => {
-      setNotice((prev) => (prev?.text === text ? null : prev));
-    }, 6000);
-  }, []);
+  const showNotice = useCallback(
+    (
+      type: "success" | "error",
+      text: string,
+      options?: { prominent?: boolean; durationMs?: number }
+    ) => {
+      if (noticeAutoDismissTimerRef.current !== null) {
+        window.clearTimeout(noticeAutoDismissTimerRef.current);
+        noticeAutoDismissTimerRef.current = null;
+      }
+      const prominent = Boolean(options?.prominent);
+      const durationMs = options?.durationMs ?? (prominent ? 6500 : 6000);
+      setNotice({ type, text, prominent });
+      noticeAutoDismissTimerRef.current = window.setTimeout(() => {
+        noticeAutoDismissTimerRef.current = null;
+        setNotice((prev) => (prev?.text === text ? null : prev));
+      }, durationMs);
+    },
+    []
+  );
 
   const scheduleNoticeAfterModalClose = (
     type: "success" | "error",
-    text: string
+    text: string,
+    options?: { prominent?: boolean; durationMs?: number }
   ) => {
     if (postCloseNoticeTimerRef.current !== null) {
       window.clearTimeout(postCloseNoticeTimerRef.current);
@@ -285,7 +304,7 @@ export default function DutyManagementSystem() {
     }
     const fire = () => {
       postCloseNoticeTimerRef.current = null;
-      showNotice(type, text);
+      showNotice(type, text, options);
     };
     if (
       typeof window !== "undefined" &&
@@ -306,13 +325,19 @@ export default function DutyManagementSystem() {
     setFaceVerifyError(null);
     setPunchInSp("");
     setPunchInShift("");
-    scheduleNoticeAfterModalClose("success", ALREADY_PUNCHED_IN_NOTICE);
+    scheduleNoticeAfterModalClose("error", ALREADY_PUNCHED_IN_NOTICE, {
+      prominent: true,
+      durationMs: 6500,
+    });
   };
 
   useEffect(() => {
     return () => {
       if (postCloseNoticeTimerRef.current !== null) {
         window.clearTimeout(postCloseNoticeTimerRef.current);
+      }
+      if (noticeAutoDismissTimerRef.current !== null) {
+        window.clearTimeout(noticeAutoDismissTimerRef.current);
       }
     };
   }, []);
@@ -1118,26 +1143,64 @@ export default function DutyManagementSystem() {
       </header>
 
       {/* Global Liquid Glass Toast Notice */}
-      {notice && (
-        <div className="sticky top-[68px] z-50 px-3 sm:px-6 pt-1">
+      {notice &&
+        (notice.prominent ? (
           <div
-            role="status"
-            aria-live="polite"
-            className={`lg-page-enter max-w-3xl mx-auto glass-card rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2.5 border ${
-              notice.type === "success"
-                ? "border-teal-400/50 text-teal-900 dark:text-teal-200 bg-teal-500/15"
-                : "border-rose-400/50 text-rose-900 dark:text-rose-200 bg-rose-500/15"
-            }`}
+            className="fixed inset-x-0 top-0 z-[200] pointer-events-none flex justify-center px-3 sm:px-6"
+            style={{
+              paddingTop: "calc(env(safe-area-inset-top, 0px) + 14px)",
+            }}
           >
-            {notice.type === "success" ? (
-              <CheckCircle2 className="w-4 h-4 text-teal-500 shrink-0" />
-            ) : (
-              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
-            )}
-            <span className="flex-1">{notice.text}</span>
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="lg-modal-enter pointer-events-auto w-full max-w-lg sm:max-w-xl rounded-3xl px-4 py-4 sm:px-6 sm:py-5 bg-gradient-to-r from-red-600/95 via-rose-600/95 to-red-700/95 backdrop-blur-xl border border-red-200/55 shadow-[0_22px_50px_-10px_rgba(220,38,38,0.68),inset_0_1.5px_0_rgba(255,255,255,0.38)] text-white flex items-center gap-3.5 sm:gap-4"
+            >
+              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-white/20 border border-white/35 flex items-center justify-center shrink-0 shadow-inner">
+                <AlertTriangle
+                  className="w-5 h-5 sm:w-6 sm:h-6 text-white drop-shadow"
+                  aria-hidden="true"
+                />
+              </div>
+              <p className="flex-1 text-sm sm:text-base font-extrabold leading-snug tracking-tight text-white">
+                {notice.text}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  if (noticeAutoDismissTimerRef.current !== null) {
+                    window.clearTimeout(noticeAutoDismissTimerRef.current);
+                    noticeAutoDismissTimerRef.current = null;
+                  }
+                  setNotice(null);
+                }}
+                aria-label="Dismiss notification"
+                className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        ) : (
+          <div className="sticky top-[68px] z-50 px-3 sm:px-6 pt-1">
+            <div
+              role="status"
+              aria-live="polite"
+              className={`lg-page-enter max-w-3xl mx-auto glass-card rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2.5 border ${
+                notice.type === "success"
+                  ? "border-teal-400/50 text-teal-900 dark:text-teal-200 bg-teal-500/15"
+                  : "border-rose-400/50 text-rose-900 dark:text-rose-200 bg-rose-500/15"
+              }`}
+            >
+              {notice.type === "success" ? (
+                <CheckCircle2 className="w-4 h-4 text-teal-500 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+              )}
+              <span className="flex-1">{notice.text}</span>
+            </div>
+          </div>
+        ))}
 
       {/* Main Spatial Content Stage */}
       <main
