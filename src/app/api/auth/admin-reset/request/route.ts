@@ -4,10 +4,11 @@ import { adminPasswordResetTokens, adminUsers, auditLogs } from "@/db/schema";
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import {
   ADMIN_RESET_TOKEN_TTL_MS,
+  buildAdminResetUrl,
   DEFAULT_ADMIN_RESET_EMAIL,
   generateAdminResetToken,
   getClientIp,
-  resolvePublicOrigin,
+  resolveAppPublicUrl,
 } from "@/lib/admin-reset";
 import { getNowIST } from "@/lib/duty-utils";
 import {
@@ -63,7 +64,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Check email delivery config BEFORE querying admin records (no account enumeration)
+    // Check email delivery config and explicit APP_PUBLIC_URL BEFORE querying admin records (no account enumeration)
     if (!isEmailTransportConfigured()) {
       console.error(
         "[Admin Reset Request] Email provider not configured. Set RESEND_API_KEY or SMTP_USER + SMTP_PASS in Vercel Environment Variables."
@@ -72,6 +73,20 @@ export async function POST(req: NextRequest) {
         {
           error:
             "Password reset email delivery is not configured on the server yet. Please configure the email provider environment variables.",
+        },
+        { status: 503 }
+      );
+    }
+
+    const appPublicUrl = resolveAppPublicUrl();
+    if (!appPublicUrl) {
+      console.error(
+        "[Admin Reset Request] APP_PUBLIC_URL is missing or invalid. Set APP_PUBLIC_URL (e.g. https://your-deployment-url.vercel.app) in Vercel Environment Variables."
+      );
+      return NextResponse.json(
+        {
+          error:
+            "Password reset base URL (APP_PUBLIC_URL) is not configured on the server. Please configure APP_PUBLIC_URL and redeploy.",
         },
         { status: 503 }
       );
@@ -148,10 +163,7 @@ export async function POST(req: NextRequest) {
       });
     });
 
-    const origin = resolvePublicOrigin(req);
-    const resetUrl = `${origin}/admin/reset-password?token=${encodeURIComponent(
-      rawToken
-    )}`;
+    const resetUrl = buildAdminResetUrl(appPublicUrl, rawToken);
 
     await sendAdminPasswordResetEmail({
       to: targetEmail,

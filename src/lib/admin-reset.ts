@@ -20,18 +20,27 @@ export function hashAdminResetToken(rawToken: string): string {
     .digest("hex");
 }
 
-export function resolvePublicOrigin(req: NextRequest): string {
-  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim();
-  if (configured && /^https?:\/\//i.test(configured)) {
-    return configured.replace(/\/+$/, "");
+export function resolveAppPublicUrl(): string | null {
+  const configured = process.env.APP_PUBLIC_URL?.trim();
+  if (!configured) {
+    return null;
   }
-  const forwardedHost = req.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
-  const forwardedProto =
-    req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || "https";
-  if (forwardedHost) {
-    return `${forwardedProto}://${forwardedHost}`;
+  try {
+    const parsed = new URL(configured);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
   }
-  return req.nextUrl.origin;
+}
+
+export function buildAdminResetUrl(baseUrl: string, rawToken: string): string {
+  const parsed = new URL(baseUrl);
+  return `${parsed.origin}/admin/reset-password?token=${encodeURIComponent(
+    rawToken
+  )}`;
 }
 
 export function getClientIp(req: NextRequest): string {
