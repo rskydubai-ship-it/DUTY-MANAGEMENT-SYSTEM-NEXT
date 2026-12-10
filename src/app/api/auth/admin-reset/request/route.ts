@@ -3,14 +3,20 @@ import { db } from "@/db";
 import { adminPasswordResetTokens, adminUsers, auditLogs } from "@/db/schema";
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import {
+  ADMIN_RESET_MESSAGES,
   ADMIN_RESET_TOKEN_TTL_MS,
   buildAdminResetUrl,
   DEFAULT_ADMIN_RESET_EMAIL,
   generateAdminResetToken,
   getClientIp,
   resolveAppPublicUrl,
+  validateAdminResetEmail,
 } from "@/lib/admin-reset";
-import { getNowIST } from "@/lib/duty-utils";
+import {
+  getNowIST,
+  SESSION_COOKIE,
+  verifySessionToken,
+} from "@/lib/duty-utils";
 import {
   isEmailTransportConfigured,
   sendAdminPasswordResetEmail,
@@ -38,9 +44,6 @@ function isResetRateLimited(ip: string): boolean {
   return false;
 }
 
-const GENERIC_SUCCESS_MESSAGE =
-  "If that email address matches a registered administrator account, a secure password reset link has been sent. Please check your inbox.";
-
 export async function POST(req: NextRequest) {
   try {
     const ip = getClientIp(req);
@@ -55,14 +58,18 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const rawEmail = String(body.email || "").trim().toLowerCase();
-
-    if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
-      return NextResponse.json(
-        { error: "Please enter a valid email address." },
-        { status: 400 }
-      );
+    const validation = validateAdminResetEmail(body.email);
+    if (!validation.ok) {
+      return NextResponse.json({ error: validation.error }, { status: 400 });
     }
+    const rawEmail = validation.email;
+
+    // Specific registered/unregistered email feedback is ONLY permitted for an
+    // already-authenticated Admin session; public callers always receive a
+    // neutral response to prevent admin email enumeration.
+    const sessionToken = req.cookies.get(SESSION_COOKIE)?.value;
+    const session = verifySessionToken(sessionToken);
+    const isAuthenticatedAdmin = session?.role === "ADMIN";
 
     // Check email delivery config and explicit APP_PUBLIC_URL BEFORE querying admin records (no account enumeration)
     if (!isEmailTransportConfigured()) {
@@ -117,11 +124,18 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Never reveal whether the email matched an account
+    // Never reveal whether the email matched an account to unauthenticated/public callers.
+    // Only an authenticated Admin session receives specific unregistered-email feedback.
     if (!admin) {
+      if (isAuthenticatedAdmin) {
+        return NextResponse.json(
+          { error: ADMIN_RESET_MESSAGES.AUTHENTICATED_INVALID_EMAIL },
+          { status: 400 }
+        );
+      }
       return NextResponse.json({
         success: true,
-        message: GENERIC_SUCCESS_MESSAGE,
+        message: ADMIN_RESET_MESSAGES.PUBLIC_GENERIC_SUCCESS,
       });
     }
 
@@ -174,7 +188,9 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      message: GENERIC_SUCCESS_MESSAGE,
+      message: isAuthenticatedAdmin
+        ? ADMIN_RESET_MESSAGES.AUTHENTICATED_SUCCESS
+        : ADMIN_RESET_MESSAGES.PUBLIC_GENERIC_SUCCESS,
     });
   } catch (error) {
     console.error("[Admin Reset Request] Error:", error);

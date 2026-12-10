@@ -168,6 +168,7 @@ export default function DutyManagementSystem() {
   const [adminResetSentMsg, setAdminResetSentMsg] = useState<string | null>(
     null
   );
+  const [adminResetError, setAdminResetError] = useState<string | null>(null);
   const [forgotMode, setForgotMode] = useState(false);
   const [forgotForm, setForgotForm] = useState({
     spNumber: "",
@@ -590,10 +591,26 @@ export default function DutyManagementSystem() {
 
   const handleAdminForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const email = adminResetEmail.trim();
-    if (!email || adminResetBusy) return;
-    setAdminResetBusy(true);
+    if (adminResetBusy) return;
+    const email = adminResetEmail.trim().toLowerCase();
     setAdminResetSentMsg(null);
+    setAdminResetError(null);
+
+    if (!email) {
+      const msg = "Please enter your email address.";
+      setAdminResetError(msg);
+      showNotice("error", msg);
+      return;
+    }
+
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      const msg = "Please enter a valid email address.";
+      setAdminResetError(msg);
+      showNotice("error", msg);
+      return;
+    }
+
+    setAdminResetBusy(true);
     try {
       const res = await fetch("/api/auth/admin-reset/request", {
         method: "POST",
@@ -602,16 +619,21 @@ export default function DutyManagementSystem() {
       });
       const json = await res.json();
       if (!res.ok) {
-        showNotice("error", json.error || "Unable to process password reset request.");
+        const errMsg =
+          json.error || "Unable to process password reset request.";
+        setAdminResetError(errMsg);
+        showNotice("error", errMsg);
         return;
       }
       const msg =
         json.message ||
-        "If that email address matches a registered Administrator account, a secure password reset link has been sent.";
+        "If that email address matches a registered administrator account, a secure password reset link has been sent. Please check your inbox.";
       setAdminResetSentMsg(msg);
       showNotice("success", msg);
     } catch {
-      showNotice("error", "Unable to reach the password reset service right now.");
+      const errMsg = "Unable to reach the password reset service right now.";
+      setAdminResetError(errMsg);
+      showNotice("error", errMsg);
     } finally {
       setAdminResetBusy(false);
     }
@@ -1701,6 +1723,7 @@ export default function DutyManagementSystem() {
               onClick={() => {
                 setAdminForgotMode(false);
                 setAdminResetSentMsg(null);
+                setAdminResetError(null);
                 setScreen("LANDING");
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
@@ -1770,6 +1793,7 @@ export default function DutyManagementSystem() {
                     type="button"
                     onClick={() => {
                       setAdminResetSentMsg(null);
+                      setAdminResetError(null);
                       setAdminForgotMode(true);
                     }}
                     className="w-full text-xs font-bold text-blue-600 dark:text-cyan-300 hover:underline cursor-pointer"
@@ -1779,25 +1803,37 @@ export default function DutyManagementSystem() {
                 </div>
               ) : (
                 <div className="space-y-3.5">
+                  {adminResetError && (
+                    <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/45 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                      <span>{adminResetError}</span>
+                    </div>
+                  )}
                   {adminResetSentMsg && (
                     <div className="p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-400/45 text-emerald-900 dark:text-emerald-200 text-xs font-bold flex items-start gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
                       <span>{adminResetSentMsg}</span>
                     </div>
                   )}
-                  <form onSubmit={handleAdminForgotSubmit} className="space-y-3.5">
+                  <form
+                    onSubmit={handleAdminForgotSubmit}
+                    noValidate
+                    className="space-y-3.5"
+                  >
                     <input
                       type="email"
-                      required
                       autoComplete="email"
                       value={adminResetEmail}
-                      onChange={(e) => setAdminResetEmail(e.target.value)}
+                      onChange={(e) => {
+                        setAdminResetEmail(e.target.value);
+                        if (adminResetError) setAdminResetError(null);
+                      }}
                       placeholder="Registered Admin Email Address"
                       className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                     />
                     <button
                       type="submit"
-                      disabled={adminResetBusy || !adminResetEmail.trim()}
+                      disabled={adminResetBusy}
                       className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                     >
                       {adminResetBusy ? (
@@ -1815,6 +1851,7 @@ export default function DutyManagementSystem() {
                     onClick={() => {
                       setAdminForgotMode(false);
                       setAdminResetSentMsg(null);
+                      setAdminResetError(null);
                     }}
                     className="w-full text-xs font-bold text-slate-500 dark:text-slate-400 hover:underline cursor-pointer"
                   >
