@@ -108,8 +108,9 @@ function getShiftTimingLabel(code: string): string {
 const ALREADY_PUNCHED_IN_NOTICE =
   "Already Registered! You have already punched in for this duty.";
 
-// Verified Account 1 Production public domain (never shares Preview or localhost URLs)
+// Verified Account 1 Production public latest-APK download URL (never shares Preview or localhost URLs)
 const PUBLIC_APP_URL = "https://duty-management-system-next.vercel.app";
+const LATEST_APK_SHARE_URL = `${PUBLIC_APP_URL}/api/app/latest-apk`;
 
 const CUSTOMER_SUPPORT_EMAIL = "tskydubai@gmail.com";
 const CUSTOMER_SUPPORT_SUBJECT = "Duty Management System – Customer Support";
@@ -695,17 +696,18 @@ export default function DutyManagementSystem() {
   };
 
   const handleShareApp = async () => {
-    const shareTitle = "Duty Management System";
-    const shareText = "Access the Duty Management System portal:";
+    const shareTitle = "Duty Management System — Latest Android APK";
+    const shareText =
+      "Download and install the latest Duty Management System Android App (APK):";
 
     if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
       try {
         await navigator.share({
           title: shareTitle,
           text: shareText,
-          url: PUBLIC_APP_URL,
+          url: LATEST_APK_SHARE_URL,
         });
-        showNotice("success", "App link shared successfully.");
+        showNotice("success", "Latest APK link shared successfully.");
         return;
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") {
@@ -715,16 +717,16 @@ export default function DutyManagementSystem() {
       }
     }
 
-    const copied = await copyTextToClipboard(PUBLIC_APP_URL);
+    const copied = await copyTextToClipboard(LATEST_APK_SHARE_URL);
     if (copied) {
       showNotice(
         "success",
-        `App link copied to clipboard: ${PUBLIC_APP_URL}`
+        `Latest APK download link copied: ${LATEST_APK_SHARE_URL}`
       );
     } else {
       showNotice(
         "success",
-        `Share this app link: ${PUBLIC_APP_URL}`
+        `Share latest APK link: ${LATEST_APK_SHARE_URL}`
       );
     }
   };
@@ -1180,9 +1182,12 @@ export default function DutyManagementSystem() {
             onClick={() => setScreen("LANDING")}
             className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer group"
           >
-            <div className="w-9 h-9 rounded-full lg-btn lg-btn-electric flex items-center justify-center shrink-0">
-              <Shield className="w-4.5 h-4.5 lg-icon-glow" />
-            </div>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/app-logo.png"
+              alt="Duty Management System Logo"
+              className="w-9 h-9 rounded-xl object-cover shrink-0 shadow-md border border-white/25"
+            />
             <div className="min-w-0">
               <div className="text-xs sm:text-sm font-black tracking-tight truncate text-slate-900 dark:text-white">
                 DUTY MANAGEMENT SYSTEM

@@ -17,9 +17,10 @@ on:
       - "package.json"
       - "package-lock.json"
       - "public/**"
+      - "assets/android-icons/**"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-android-apk:
@@ -84,6 +85,24 @@ jobs:
         run: |
           if [ ! -d android ]; then
             npx cap add android
+          fi
+
+      - name: Apply custom Duty Management System Android launcher icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          for density in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+            if [ -d "assets/android-icons/$density" ]; then
+              mkdir -p "android/app/src/main/res/$density"
+              rm -f "android/app/src/main/res/$density/ic_launcher"*.webp
+              cp -f "assets/android-icons/$density/"*.png "android/app/src/main/res/$density/"
+            fi
+          done
+          mkdir -p android/app/src/main/res/values
+          if grep -q 'name="ic_launcher_background"' android/app/src/main/res/values/*.xml 2>/dev/null; then
+            sed -i -E 's|(<color name="ic_launcher_background">)[^<]*(</color>)|\1#1D2D44\2|g' android/app/src/main/res/values/*.xml
+          else
+            printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#1D2D44</color>\n</resources>\n' > android/app/src/main/res/values/ic_launcher_background.xml
           fi
 
       - name: Ensure Android camera & internet permissions
@@ -158,3 +177,24 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish latest APK to GitHub Releases (for Share This App)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_RELEASE_FILE="DutyManagementSystem-latest.apk"
+          cp -f android/app/build/outputs/apk/debug/app-debug.apk "$APK_RELEASE_FILE"
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release edit latest-apk \
+              --title "Duty Management System v${APP_VERSION} (Latest APK)" \
+              --notes "Latest verified Account 1 Android APK (v${APP_VERSION}) pointing to ${CAPACITOR_SERVER_URL}."
+            gh release upload latest-apk "$APK_RELEASE_FILE" --clobber
+          else
+            gh release create latest-apk "$APK_RELEASE_FILE" \
+              --title "Duty Management System v${APP_VERSION} (Latest APK)" \
+              --notes "Latest verified Account 1 Android APK (v${APP_VERSION}) pointing to ${CAPACITOR_SERVER_URL}." \
+              --latest
+          fi
