@@ -37,6 +37,7 @@ import AttendanceCalendar, {
 import SafetyPassModal, { SafetyPassData } from "./SafetyPassModal";
 import SalarySlipScreen from "./SalarySlipScreen";
 import AdminConsole, { AdminDashboardPayload } from "./AdminConsole";
+import PasswordInput from "./PasswordInput";
 
 interface AuthSession {
   role: "ADMIN" | "EMPLOYEE";
@@ -1471,31 +1472,32 @@ export default function DutyManagementSystem() {
                   />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3">
                   <div>
                     <label className="text-xs font-bold mb-1 block">
                       Password *
                     </label>
-                    <input
-                      type="password"
+                    <PasswordInput
                       required
                       minLength={6}
+                      inputSize="medium"
+                      autoComplete="new-password"
                       value={regForm.password}
                       onChange={(e) =>
                         setRegForm({ ...regForm, password: e.target.value })
                       }
                       placeholder="Min 6 characters"
-                      className="w-full rounded-2xl px-4 py-2.5 text-sm lg-input text-slate-900 dark:text-white"
                     />
                   </div>
                   <div>
                     <label className="text-xs font-bold mb-1 block">
                       Confirm Password *
                     </label>
-                    <input
-                      type="password"
+                    <PasswordInput
                       required
                       minLength={6}
+                      inputSize="medium"
+                      autoComplete="new-password"
                       value={regForm.confirmPassword}
                       onChange={(e) =>
                         setRegForm({
@@ -1504,7 +1506,6 @@ export default function DutyManagementSystem() {
                         })
                       }
                       placeholder="Repeat password"
-                      className="w-full rounded-2xl px-4 py-2.5 text-sm lg-input text-slate-900 dark:text-white"
                     />
                   </div>
                 </div>
@@ -1606,15 +1607,14 @@ export default function DutyManagementSystem() {
                       placeholder="SP Number"
                       className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
                     />
-                    <input
-                      type="password"
+                    <PasswordInput
                       required
+                      autoComplete="current-password"
                       value={empLogin.password}
                       onChange={(e) =>
                         setEmpLogin({ ...empLogin, password: e.target.value })
                       }
                       placeholder="Password"
-                      className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                     />
                     <button
                       type="submit"
@@ -1659,10 +1659,10 @@ export default function DutyManagementSystem() {
                     placeholder="Registered Phone Number"
                     className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                   />
-                  <input
-                    type="password"
+                  <PasswordInput
                     required
                     minLength={6}
+                    autoComplete="new-password"
                     value={forgotForm.newPassword}
                     onChange={(e) =>
                       setForgotForm({
@@ -1671,7 +1671,6 @@ export default function DutyManagementSystem() {
                       })
                     }
                     placeholder="New Password (min 6 chars)"
-                    className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                   />
                   <button
                     type="submit"
@@ -1748,9 +1747,9 @@ export default function DutyManagementSystem() {
                       placeholder="Admin Username"
                       className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
                     />
-                    <input
-                      type="password"
+                    <PasswordInput
                       required
+                      autoComplete="current-password"
                       value={adminLogin.password}
                       onChange={(e) =>
                         setAdminLogin({
@@ -1759,7 +1758,6 @@ export default function DutyManagementSystem() {
                         })
                       }
                       placeholder="Admin Password"
-                      className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
                     />
                     <button
                       type="submit"

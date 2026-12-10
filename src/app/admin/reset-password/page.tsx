@@ -12,6 +12,7 @@ import {
   ArrowLeft,
 } from "lucide-react";
 import LiquidGlassCard from "@/components/LiquidGlassCard";
+import PasswordInput from "@/components/PasswordInput";
 
 function ResetPasswordFormInner() {
   const searchParams = useSearchParams();
@@ -176,36 +177,30 @@ function ResetPasswordFormInner() {
                 <label className="text-xs font-bold mb-1 block">
                   New Password *
                 </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Minimum 8 characters"
-                    className="w-full rounded-2xl pl-10 pr-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
-                  />
-                </div>
+                <PasswordInput
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  leftIcon={<KeyRound className="w-4 h-4" />}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 8 characters"
+                />
               </div>
 
               <div>
                 <label className="text-xs font-bold mb-1 block">
                   Confirm New Password *
                 </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Re-enter new password"
-                    className="w-full rounded-2xl pl-10 pr-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
-                  />
-                </div>
+                <PasswordInput
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  leftIcon={<KeyRound className="w-4 h-4" />}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                />
               </div>
 
               <button

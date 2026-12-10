@@ -25,6 +25,7 @@ import {
 import SafetyPassModal, { SafetyPassData } from "./SafetyPassModal";
 import AdminSalarySection from "./AdminSalarySection";
 import LiquidGlassCard from "./LiquidGlassCard";
+import PasswordInput from "./PasswordInput";
 
 export interface AdminEmployee {
   id: number;
@@ -1675,18 +1676,16 @@ export default function AdminConsole({
                   <option value="REJECTED">REJECTED</option>
                 </select>
               </div>
-              <div className="relative">
-                <KeyRound className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="password"
-                  value={editForm.resetPassword}
-                  onChange={(e) =>
-                    setEditForm({ ...editForm, resetPassword: e.target.value })
-                  }
-                  placeholder="Reset Password (optional, min 6 chars)"
-                  className="w-full pl-8 pr-3 py-2 text-xs rounded-xl lg-input text-slate-900 dark:text-white"
-                />
-              </div>
+              <PasswordInput
+                inputSize="compact"
+                autoComplete="new-password"
+                leftIcon={<KeyRound className="w-3.5 h-3.5" />}
+                value={editForm.resetPassword}
+                onChange={(e) =>
+                  setEditForm({ ...editForm, resetPassword: e.target.value })
+                }
+                placeholder="Reset Password (optional, min 6 chars)"
+              />
             </div>
             <button
               type="button"
