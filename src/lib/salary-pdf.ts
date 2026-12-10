@@ -8,10 +8,47 @@ function fmtAmt(value: number): string {
     : num.toFixed(2).replace(/\.00$/, "");
 }
 
+/**
+ * Ensures text rendered with jsPDF built-in Helvetica (WinAnsi) never contains
+ * unencodable Unicode glyphs like Indian Rupee (₹) or curly punctuation.
+ */
+function pdfSafeText(value: unknown, fallback = ""): string {
+  const raw = String(value ?? "").trim();
+  if (!raw) return fallback;
+  return raw
+    .replace(/\u20B9/g, "Rs. ")
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\u00B7/g, "-")
+    .replace(/[^\x20-\x7E]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function buildSalarySlipFileName(slip: SalarySlipData): string {
-  const safeSp = slip.employeeId.replace(/[^A-Z0-9_-]/gi, "");
-  const safeMonth = slip.monthDisplay.replace(/[^A-Z0-9_-]/gi, "");
+  const safeSp = String(slip.employeeId || "EMPLOYEE").replace(
+    /[^A-Z0-9_-]/gi,
+    ""
+  );
+  const safeMonth = String(slip.monthDisplay || "PAYSLIP").replace(
+    /[^A-Z0-9_-]/gi,
+    ""
+  );
   return `KHAN-ENTERPRISE-PaySlip-${safeSp}-${safeMonth}.pdf`;
+}
+
+export function buildSalarySlipSummaryText(slip: SalarySlipData): string {
+  return [
+    `${COMPANY_HEADER.name} - ${COMPANY_HEADER.documentTitle}`,
+    `Month: ${slip.monthDisplay}`,
+    `Employee: ${slip.employeeName} (${slip.employeeId})`,
+    `Skill Matrix: ${slip.skillMatrix}`,
+    `Duty: ${fmtAmt(slip.dutyDays)} days x Rs.${fmtAmt(slip.dutyRate)} = Rs.${fmtAmt(slip.basicPayment)}`,
+    `OT: ${fmtAmt(slip.otHours)} hrs x Rs.${fmtAmt(slip.otRate)} = Rs.${fmtAmt(slip.otPayment)}`,
+    `Attend Bonus: Rs.${fmtAmt(slip.attendBonus)} | Food Allow: Rs.${fmtAmt(slip.foodAllow)} | Other Allow: Rs.${fmtAmt(slip.otherAllow)}`,
+    `Gross Payment: Rs.${fmtAmt(slip.grossPayment)}`,
+    `Deductions (PF Rs.${fmtAmt(slip.pfAmount)} + ESIC Rs.${fmtAmt(slip.esicAmount)} + P-TAX Rs.${fmtAmt(slip.ptaxAmount)} + Advance Rs.${fmtAmt(slip.advanceAmount)}): Rs.${fmtAmt(slip.totalDeduction)}`,
+    `Net Payable Amount: Rs.${fmtAmt(slip.netPayable)}`,
+  ].join("\n");
 }
 
 /**
@@ -100,7 +137,7 @@ export function generateSalarySlipPdf(slip: SalarySlipData): jsPDF {
   doc.setFontSize(10);
   doc.text("EMPLOYEE ID", marginX + eW1 / 2, y + 6.3, { align: "center" });
   doc.setFont("helvetica", "normal");
-  doc.text(slip.employeeId, marginX + eW1 + eW2 / 2, y + 6.3, {
+  doc.text(pdfSafeText(slip.employeeId), marginX + eW1 + eW2 / 2, y + 6.3, {
     align: "center",
   });
   doc.setFont("helvetica", "bold");
@@ -108,7 +145,7 @@ export function generateSalarySlipPdf(slip: SalarySlipData): jsPDF {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(9.5);
   doc.text(
-    slip.employeeName.slice(0, 28),
+    pdfSafeText(slip.employeeName).slice(0, 28),
     marginX + eW1 + eW2 + eW3 + eW4 / 2,
     y + 6.3,
     { align: "center" }
@@ -125,15 +162,20 @@ export function generateSalarySlipPdf(slip: SalarySlipData): jsPDF {
   doc.setFontSize(10);
   doc.text("SKILL MATRIX", marginX + 3, y + 6.3);
   doc.setFont("helvetica", "normal");
-  doc.text(slip.skillMatrix, marginX + eW1 + eW2 / 2, y + 6.3, {
+  doc.text(pdfSafeText(slip.skillMatrix), marginX + eW1 + eW2 / 2, y + 6.3, {
     align: "center",
   });
   doc.setFont("helvetica", "bold");
   doc.text("MONTH", marginX + eW1 + eW2 + 3, y + 6.3);
   doc.setFont("helvetica", "normal");
-  doc.text(slip.monthDisplay, marginX + eW1 + eW2 + eW3 + eW4 / 2, y + 6.3, {
-    align: "center",
-  });
+  doc.text(
+    pdfSafeText(slip.monthDisplay),
+    marginX + eW1 + eW2 + eW3 + eW4 / 2,
+    y + 6.3,
+    {
+      align: "center",
+    }
+  );
   y += infoH;
 
   // EARNINGS Section Banner
@@ -197,9 +239,13 @@ export function generateSalarySlipPdf(slip: SalarySlipData): jsPDF {
   // Rows 3–8: Merged DESCRIPTION+RATE column + TOTAL column (exact image structure)
   const mergedW = w2 + w3 + w4;
   const earningRows: Array<[string, string, number]> = [
-    ["3", slip.attendBonusLabel || "ATTEND BONUS", slip.attendBonus],
-    ["4", slip.foodAllowLabel || "FOOD ALLOW", slip.foodAllow],
-    ["5", slip.otherAllowLabel || "OTHER ALLOW", slip.otherAllow],
+    [
+      "3",
+      pdfSafeText(slip.attendBonusLabel, "ATTEND BONUS"),
+      slip.attendBonus,
+    ],
+    ["4", pdfSafeText(slip.foodAllowLabel, "FOOD ALLOW"), slip.foodAllow],
+    ["5", pdfSafeText(slip.otherAllowLabel, "OTHER ALLOW"), slip.otherAllow],
     ["6", "LEAVE", slip.leaveAmount],
     ["7", "HOLIDAY", slip.holidayAmount],
     ["8", "EXTRA", slip.extraAmount],
@@ -258,11 +304,16 @@ export function generateSalarySlipPdf(slip: SalarySlipData): jsPDF {
   y += thH;
 
   const deductionRows: Array<[string, string, string, number]> = [
-    ["9", `P.F.-${fmtAmt(slip.pfPercent)}%`, slip.uanNumber || "—", slip.pfAmount],
+    [
+      "9",
+      `P.F.-${fmtAmt(slip.pfPercent)}%`,
+      pdfSafeText(slip.uanNumber, "-"),
+      slip.pfAmount,
+    ],
     [
       "10",
       `ESIC-${fmtAmt(slip.esicPercent)}%`,
-      slip.esicNumber || "—",
+      pdfSafeText(slip.esicNumber, "-"),
       slip.esicAmount,
     ],
     ["11", "P-TAX", "", slip.ptaxAmount],
@@ -321,7 +372,9 @@ export function generateSalarySlipPdf(slip: SalarySlipData): jsPDF {
   doc.setFontSize(8);
   doc.setTextColor(100, 116, 139);
   doc.text(
-    `Source: ${slip.sourceLabel}${slip.sheetName ? ` (${slip.sheetName})` : ""} · Computer-generated pay slip`,
+    pdfSafeText(
+      `Source: ${slip.sourceLabel}${slip.sheetName ? ` (${slip.sheetName})` : ""} - Computer-generated pay slip`
+    ),
     pageW / 2,
     y + 8,
     { align: "center" }
@@ -330,34 +383,150 @@ export function generateSalarySlipPdf(slip: SalarySlipData): jsPDF {
   return doc;
 }
 
-export function downloadSalarySlipPdf(slip: SalarySlipData): void {
+/**
+ * Generates and validates raw PDF bytes (`%PDF-` signature + non-empty payload).
+ */
+export function generateSalarySlipPdfBuffer(slip: SalarySlipData): Uint8Array {
   const doc = generateSalarySlipPdf(slip);
-  doc.save(buildSalarySlipFileName(slip));
+  const arrayBuffer = doc.output("arraybuffer");
+  const bytes = new Uint8Array(arrayBuffer);
+  const header = String.fromCharCode(
+    bytes[0] || 0,
+    bytes[1] || 0,
+    bytes[2] || 0,
+    bytes[3] || 0,
+    bytes[4] || 0
+  );
+  if (header !== "%PDF-" || bytes.byteLength < 1000) {
+    throw new Error("Generated salary slip PDF failed integrity validation.");
+  }
+  return bytes;
 }
 
-export async function shareSalarySlipPdf(
-  slip: SalarySlipData
-): Promise<"shared" | "downloaded"> {
-  const doc = generateSalarySlipPdf(slip);
+export function isAndroidWebViewClient(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") {
+    return false;
+  }
+  const win = window as unknown as {
+    Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+  };
+  if (win.Capacitor?.isNativePlatform?.()) {
+    return true;
+  }
+  const ua = navigator.userAgent || "";
+  return /Android/i.test(ua) && /;\s*wv\)/i.test(ua);
+}
+
+function triggerBrowserBlobDownload(blob: Blob, fileName: string): void {
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = blobUrl;
+  link.download = fileName;
+  link.rel = "noopener";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  // Generous delay before revoking so mobile Safari / Firefox / Chrome complete saving
+  window.setTimeout(() => {
+    URL.revokeObjectURL(blobUrl);
+  }, 60_000);
+}
+
+export interface SalaryPdfActionOptions {
+  /** Authenticated HTTPS PDF endpoint for Android WebView and fallback downloads */
+  serverPdfUrl?: string;
+}
+
+export function downloadSalarySlipPdf(
+  slip: SalarySlipData,
+  options?: SalaryPdfActionOptions
+): "downloaded" {
   const fileName = buildSalarySlipFileName(slip);
-  const blob = doc.output("blob");
+  const bytes = generateSalarySlipPdfBuffer(slip);
+
+  // Android Capacitor WebView silently ignores blob: <a download> links;
+  // route through our authenticated HTTPS application/pdf endpoint instead.
+  if (isAndroidWebViewClient() && options?.serverPdfUrl) {
+    window.location.assign(options.serverPdfUrl);
+    return "downloaded";
+  }
+
+  try {
+    const blob = new Blob([bytes.buffer as ArrayBuffer], {
+      type: "application/pdf",
+    });
+    triggerBrowserBlobDownload(blob, fileName);
+    return "downloaded";
+  } catch (err) {
+    if (options?.serverPdfUrl) {
+      window.location.assign(options.serverPdfUrl);
+      return "downloaded";
+    }
+    throw err;
+  }
+}
+
+export type SalaryPdfShareOutcome =
+  | "shared_file"
+  | "shared_summary"
+  | "downloaded"
+  | "cancelled";
+
+export async function shareSalarySlipPdf(
+  slip: SalarySlipData,
+  options?: SalaryPdfActionOptions
+): Promise<SalaryPdfShareOutcome> {
+  const fileName = buildSalarySlipFileName(slip);
+  const bytes = generateSalarySlipPdfBuffer(slip);
+  const blob = new Blob([bytes.buffer as ArrayBuffer], {
+    type: "application/pdf",
+  });
+  const title = `${COMPANY_HEADER.name} Pay Slip - ${slip.monthDisplay}`;
+  const shortText = `Monthly Pay Slip for ${slip.employeeName} (${slip.employeeId}) - ${slip.monthDisplay}`;
 
   if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
-    const file = new File([blob], fileName, { type: "application/pdf" });
-    const canShareFiles =
-      typeof navigator.canShare === "function"
-        ? navigator.canShare({ files: [file] })
-        : true;
-    if (canShareFiles) {
+    // Tier 1: Native OS file share with actual PDF attachment
+    if (typeof File !== "undefined") {
+      try {
+        const file = new File([blob], fileName, { type: "application/pdf" });
+        const supportsFileShare =
+          typeof navigator.canShare === "function"
+            ? navigator.canShare({ files: [file] })
+            : false;
+
+        if (supportsFileShare) {
+          await navigator.share({
+            title,
+            text: shortText,
+            files: [file],
+          });
+          return "shared_file";
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return "cancelled";
+        }
+        // Fall through cleanly if the browser/WebView rejects PDF file sharing
+      }
+    }
+
+    // Tier 2: Native OS share sheet with full pay slip summary (when file attach isn't supported)
+    try {
       await navigator.share({
-        title: `${COMPANY_HEADER.name} Pay Slip — ${slip.monthDisplay}`,
-        text: `Monthly Pay Slip for ${slip.employeeName} (${slip.employeeId}) — ${slip.monthDisplay}`,
-        files: [file],
+        title,
+        text: buildSalarySlipSummaryText(slip),
       });
-      return "shared";
+      return "shared_summary";
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return "cancelled";
+      }
+      // Fall through cleanly to reliable PDF download fallback
     }
   }
 
-  doc.save(fileName);
+  // Tier 3: Reliable download fallback on browsers/WebViews without Web Share API
+  downloadSalarySlipPdf(slip, options);
   return "downloaded";
 }

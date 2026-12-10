@@ -559,6 +559,18 @@ export async function POST(req: NextRequest) {
       }
 
       await db.transaction(async (tx) => {
+        if (decision === "ACTIVE" && !emp.isMasterActive) {
+          await tx
+            .update(employees)
+            .set({ isMasterActive: true, updatedAt: new Date() })
+            .where(eq(employees.id, emp.id));
+        } else if (decision === "DEACTIVATED" && emp.isMasterActive) {
+          await tx
+            .update(employees)
+            .set({ isMasterActive: false, updatedAt: new Date() })
+            .where(eq(employees.id, emp.id));
+        }
+
         await tx
           .update(userAccounts)
           .set({
@@ -1021,6 +1033,34 @@ export async function POST(req: NextRequest) {
       )
         .trim()
         .toUpperCase();
+      const requestedAccountStatus = String(body.accountStatus ?? "")
+        .trim()
+        .toUpperCase();
+      const VALID_ACCOUNT_STATUSES = new Set([
+        "ACTIVE",
+        "PENDING_APPROVAL",
+        "DEACTIVATED",
+        "REJECTED",
+      ]);
+
+      // Keep `employees.isMasterActive` synchronized with reactivation/deactivation
+      // so reactivating a previously deactivated employee via Edit Employee works
+      // for both registered and unregistered master employees.
+      let nextIsMasterActive = existing.isMasterActive;
+      if (typeof body.isMasterActive === "boolean") {
+        nextIsMasterActive = body.isMasterActive;
+      } else if (requestedAccountStatus === "DEACTIVATED") {
+        nextIsMasterActive = false;
+      } else if (
+        requestedAccountStatus === "ACTIVE" ||
+        requestedAccountStatus === "PENDING_APPROVAL" ||
+        requestedAccountStatus === "UNREGISTERED"
+      ) {
+        nextIsMasterActive = true;
+      }
+
+      let previousAccountStatus: string | null = null;
+      let nextAccountStatus: string | null = null;
 
       await db.transaction(async (tx) => {
         await tx
@@ -1036,10 +1076,7 @@ export async function POST(req: NextRequest) {
             defaultShift: SHIFT_DEFINITIONS[defaultShift]
               ? defaultShift
               : existing.defaultShift,
-            isMasterActive:
-              typeof body.isMasterActive === "boolean"
-                ? body.isMasterActive
-                : existing.isMasterActive,
+            isMasterActive: nextIsMasterActive,
             updatedAt: new Date(),
           })
           .where(eq(employees.id, employeeId));
@@ -1050,17 +1087,26 @@ export async function POST(req: NextRequest) {
           .where(eq(userAccounts.employeeId, employeeId));
 
         if (acc) {
+          previousAccountStatus = acc.accountStatus;
           const accUpdates: Partial<typeof userAccounts.$inferInsert> = {
             phoneNumber: phoneNumber || acc.phoneNumber,
             updatedAt: new Date(),
           };
-          if (body.accountStatus) {
-            accUpdates.accountStatus = String(body.accountStatus);
-            if (body.accountStatus === "ACTIVE") {
-              accUpdates.approvedBy = adminUsername;
-              accUpdates.approvedAt = nowIst.isoIst;
-            }
+
+          if (VALID_ACCOUNT_STATUSES.has(requestedAccountStatus)) {
+            accUpdates.accountStatus = requestedAccountStatus;
+          } else if (!nextIsMasterActive) {
+            accUpdates.accountStatus = "DEACTIVATED";
+          } else if (nextIsMasterActive && acc.accountStatus === "DEACTIVATED") {
+            accUpdates.accountStatus = "ACTIVE";
           }
+
+          if (accUpdates.accountStatus === "ACTIVE") {
+            accUpdates.approvedBy = adminUsername;
+            accUpdates.approvedAt = nowIst.isoIst;
+          }
+          nextAccountStatus = accUpdates.accountStatus ?? acc.accountStatus;
+
           if (body.resetPassword && String(body.resetPassword).length >= 6) {
             accUpdates.passwordHash = hashPassword(String(body.resetPassword));
           }
@@ -1081,22 +1127,30 @@ export async function POST(req: NextRequest) {
             department: existing.department,
             skillMatrix: existing.skillMatrix,
             defaultShift: existing.defaultShift,
+            isMasterActive: existing.isMasterActive,
+            accountStatus: previousAccountStatus,
           }),
           afterSnapshot: JSON.stringify({
             fullName,
             department,
             skillMatrix,
             defaultShift,
-            accountStatus: body.accountStatus,
+            isMasterActive: nextIsMasterActive,
+            accountStatus: nextAccountStatus ?? requestedAccountStatus,
             passwordReset: Boolean(body.resetPassword),
           }),
           timestampIst: nowIst.isoIst,
         });
       });
 
+      const wasReactivated = !existing.isMasterActive && nextIsMasterActive;
       return NextResponse.json({
         success: true,
-        message: `Updated ${fullName} (${existing.spNumber}).`,
+        isMasterActive: nextIsMasterActive,
+        accountStatus: nextAccountStatus,
+        message: wasReactivated
+          ? `Reactivated and updated ${fullName} (${existing.spNumber}).`
+          : `Updated ${fullName} (${existing.spNumber}).`,
       });
     }
 
@@ -1239,6 +1293,102 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         message: `Soft-deactivated ${emp.fullName} (${spNumber}). All attendance & audit history preserved.`,
+      });
+    }
+
+    // 7B. ENABLE EMPLOYEE RE-REGISTRATION (CLEARS ONLY LOGIN & FACE ENROLLMENT; PRESERVES MASTER, SAFETY PASS, ATTENDANCE & SALARY)
+    if (action === "ALLOW_REREGISTER") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      if (!spNumber) {
+        return NextResponse.json(
+          { error: "SP Number is required." },
+          { status: 400 }
+        );
+      }
+
+      const [[emp], [existingAcc], [existingFace]] = await Promise.all([
+        db.select().from(employees).where(eq(employees.spNumber, spNumber)),
+        db
+          .select()
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, spNumber)),
+        db
+          .select({ id: faceProfiles.id })
+          .from(faceProfiles)
+          .where(eq(faceProfiles.spNumber, spNumber)),
+      ]);
+
+      if (!emp) {
+        return NextResponse.json(
+          { error: `Employee ${spNumber} not found in Employee Master.` },
+          { status: 404 }
+        );
+      }
+
+      const hadRegistration = Boolean(existingAcc || existingFace);
+
+      await db.transaction(async (tx) => {
+        // Ensure master employee record is active so SP Number validates on Register screen
+        if (!emp.isMasterActive) {
+          await tx
+            .update(employees)
+            .set({ isMasterActive: true, updatedAt: new Date() })
+            .where(eq(employees.id, emp.id));
+        }
+
+        // Remove ONLY login credentials and face reference so employee can re-register
+        // cleanly without creating any duplicate employee record. Safety Pass, DP,
+        // attendance history, and salary records remain 100% preserved.
+        if (existingAcc) {
+          await tx
+            .delete(userAccounts)
+            .where(eq(userAccounts.spNumber, spNumber));
+        }
+        if (existingFace) {
+          await tx
+            .delete(faceProfiles)
+            .where(eq(faceProfiles.spNumber, spNumber));
+        }
+
+        await tx.insert(approvalHistory).values({
+          spNumber,
+          employeeName: emp.fullName,
+          dutyDate: nowIst.dateStr,
+          action: "REREGISTRATION_ENABLED",
+          adminUsername,
+          actionTimestamp: nowIst.isoIst,
+          details: hadRegistration
+            ? `Admin cleared previous registration (${existingAcc?.accountStatus ?? "FACE_ONLY"}) to allow fresh employee re-registration. Master record, Safety Pass, attendance, and salary preserved.`
+            : `Admin confirmed ${spNumber} active and ready for employee registration.`,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "ALLOW_EMPLOYEE_REREGISTER",
+          targetEntity: "employees",
+          targetIdentifier: spNumber,
+          beforeSnapshot: JSON.stringify({
+            isMasterActive: emp.isMasterActive,
+            accountStatus: existingAcc?.accountStatus ?? "UNREGISTERED",
+            hadFaceProfile: Boolean(existingFace),
+          }),
+          afterSnapshot: JSON.stringify({
+            isMasterActive: true,
+            accountStatus: "UNREGISTERED",
+            hadFaceProfile: false,
+            safetyPassPreserved: true,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        hadRegistration,
+        message: hadRegistration
+          ? `Re-registration enabled for ${emp.fullName} (${spNumber}). They can now register fresh on the Register screen. Safety Pass, attendance, and salary records are preserved.`
+          : `${emp.fullName} (${spNumber}) is active and ready to register on the Register screen.`,
       });
     }
 

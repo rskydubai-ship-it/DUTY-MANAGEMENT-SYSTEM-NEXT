@@ -12,6 +12,7 @@ import {
   LayoutDashboard,
   UserPlus,
   LogOut,
+  Share2,
 } from "lucide-react";
 import type { ScreenType } from "./FloatingNav";
 
@@ -22,6 +23,7 @@ interface FloatingGlassFabProps {
   hasBottomNav: boolean;
   onToggleTheme: () => void;
   onNavigate: (screen: ScreenType) => void;
+  onShareApp: () => void;
   onLogout: () => void;
 }
 
@@ -36,6 +38,7 @@ export default function FloatingGlassFab({
   hasBottomNav,
   onToggleTheme,
   onNavigate,
+  onShareApp,
   onLogout,
 }: FloatingGlassFabProps) {
   const [open, setOpen] = useState(false);
@@ -102,6 +105,13 @@ export default function FloatingGlassFab({
           },
         ]
       : []),
+    {
+      id: "share-app",
+      label: "Share This App",
+      icon: Share2,
+      glow: "text-cyan-400",
+      onClick: onShareApp,
+    },
     {
       id: "theme",
       label: darkMode ? "Crystal Light Mode" : "Midnight Dark Mode",
