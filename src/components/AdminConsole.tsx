@@ -165,6 +165,9 @@ export default function AdminConsole({
   });
 
   const [editingEmp, setEditingEmp] = useState<AdminEmployee | null>(null);
+  const [reregisterEmp, setReregisterEmp] = useState<AdminEmployee | null>(
+    null
+  );
   const [editForm, setEditForm] = useState({
     fullName: "",
     department: "DISPATCH",
@@ -1479,13 +1482,11 @@ export default function AdminConsole({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            setSelectedMediaSp(emp.spNumber);
-                            setMediaSpQuery(emp.spNumber);
-                          }}
-                          className="px-2 py-1 rounded-lg bg-violet-500/15 border border-violet-400/30 text-violet-700 dark:text-violet-300 font-bold hover:bg-violet-500/25 cursor-pointer inline-flex items-center gap-1"
+                          disabled={busy}
+                          onClick={() => setReregisterEmp(emp)}
+                          className="px-2 py-1 rounded-lg bg-violet-500/15 border border-violet-400/30 text-violet-700 dark:text-violet-300 font-bold hover:bg-violet-500/25 cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
                         >
-                          <Camera className="w-3 h-3" /> DP
+                          <RotateCcw className="w-3 h-3" /> Re-register
                         </button>
                         <button
                           type="button"
@@ -1498,7 +1499,11 @@ export default function AdminConsole({
                               phoneNumber: emp.registeredPhone || "",
                               uanNumber: emp.uanNumber || "",
                               esicNumber: emp.esicNumber || "",
-                              accountStatus: emp.accountStatus,
+                              accountStatus: !emp.isMasterActive
+                                ? "DEACTIVATED"
+                                : emp.isRegistered
+                                  ? emp.accountStatus
+                                  : "ACTIVE",
                               resetPassword: "",
                             });
                           }}
@@ -1663,6 +1668,9 @@ export default function AdminConsole({
                 />
               </div>
               <div>
+                <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1 block">
+                  Account Status
+                </label>
                 <select
                   value={editForm.accountStatus}
                   onChange={(e) =>
@@ -1695,6 +1703,7 @@ export default function AdminConsole({
                   action: "UPDATE_EMPLOYEE",
                   employeeId: editingEmp.id,
                   ...editForm,
+                  isMasterActive: editForm.accountStatus !== "DEACTIVATED",
                 });
                 if (ok) setEditingEmp(null);
               }}
@@ -1702,6 +1711,70 @@ export default function AdminConsole({
             >
               Save Changes
             </button>
+          </LiquidGlassCard>
+        </div>
+      )}
+
+      {/* RE-REGISTER EMPLOYEE CONFIRMATION MODAL */}
+      {reregisterEmp && (
+        <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-4">
+          <LiquidGlassCard className="lg-modal-enter w-full max-w-md rounded-[2rem] p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-sm font-extrabold flex items-center gap-2">
+                <RotateCcw className="w-4 h-4 text-violet-500" />
+                <span>Re-register Employee</span>
+              </h4>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setReregisterEmp(null)}
+                className="w-8 h-8 lg-circle-btn flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3.5 rounded-2xl lg-subpanel space-y-1.5 text-xs">
+              <div className="font-extrabold text-slate-900 dark:text-white">
+                {reregisterEmp.fullName}
+              </div>
+              <div className="font-mono text-blue-600 dark:text-cyan-300 font-bold">
+                {reregisterEmp.spNumber} ·{" "}
+                {!reregisterEmp.isMasterActive
+                  ? "INACTIVE"
+                  : reregisterEmp.accountStatus}
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 pt-1 leading-relaxed">
+                This resets only the employee&apos;s login account and face
+                recognition enrollment so they can complete fresh registration on
+                the Register page (and reactivates their master record if
+                inactive). Their master employee profile, Safety Pass,
+                attendance history, and salary records will remain untouched.
+              </p>
+            </div>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setReregisterEmp(null)}
+                className="flex-1 py-2.5 rounded-xl lg-btn-glass text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  const ok = await postAdmin({
+                    action: "ALLOW_REREGISTER",
+                    spNumber: reregisterEmp.spNumber,
+                  });
+                  if (ok) setReregisterEmp(null);
+                }}
+                className="flex-1 py-2.5 rounded-xl lg-btn lg-btn-violet text-xs font-extrabold cursor-pointer disabled:opacity-50"
+              >
+                {busy ? "Processing..." : "Allow Re-register"}
+              </button>
+            </div>
           </LiquidGlassCard>
         </div>
       )}

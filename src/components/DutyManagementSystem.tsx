@@ -28,6 +28,8 @@ import {
   Lock,
   AlertTriangle,
   X,
+  Headphones,
+  Share2,
 } from "lucide-react";
 import FloatingNav, { ScreenType } from "./FloatingNav";
 import FloatingGlassFab from "./FloatingGlassFab";
@@ -105,6 +107,17 @@ function getShiftTimingLabel(code: string): string {
 
 const ALREADY_PUNCHED_IN_NOTICE =
   "Already Registered! You have already punched in for this duty.";
+
+// Verified Account 1 Production public domain (never shares Preview or localhost URLs)
+const PUBLIC_APP_URL = "https://duty-management-system-next.vercel.app";
+
+const CUSTOMER_SUPPORT_EMAIL = "tskydubai@gmail.com";
+const CUSTOMER_SUPPORT_SUBJECT = "Duty Management System – Customer Support";
+const CUSTOMER_SUPPORT_BODY =
+  "Hello Support Team,\n\nI need assistance with the Duty Management System.\n\nIssue description:\n\nThank you.";
+const CUSTOMER_SUPPORT_MAILTO = `mailto:${CUSTOMER_SUPPORT_EMAIL}?subject=${encodeURIComponent(
+  CUSTOMER_SUPPORT_SUBJECT
+)}&body=${encodeURIComponent(CUSTOMER_SUPPORT_BODY)}`;
 
 function isDuplicateDutyInResponse(
   status: number,
@@ -646,6 +659,74 @@ export default function DutyManagementSystem() {
     setScreen("LANDING");
     setHistoryStack([]);
     showNotice("success", "Signed out securely.");
+  };
+
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to legacy textarea copy (works in older Android WebViews)
+      }
+    }
+    if (typeof document !== "undefined") {
+      try {
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        textarea.style.pointerEvents = "none";
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand("copy");
+        document.body.removeChild(textarea);
+        return copied;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  const handleShareApp = async () => {
+    const shareTitle = "Duty Management System";
+    const shareText = "Access the Duty Management System portal:";
+
+    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+      try {
+        await navigator.share({
+          title: shareTitle,
+          text: shareText,
+          url: PUBLIC_APP_URL,
+        });
+        showNotice("success", "App link shared successfully.");
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+        // Fall through to Copy Link fallback when native share fails or is blocked
+      }
+    }
+
+    const copied = await copyTextToClipboard(PUBLIC_APP_URL);
+    if (copied) {
+      showNotice(
+        "success",
+        `App link copied to clipboard: ${PUBLIC_APP_URL}`
+      );
+    } else {
+      showNotice(
+        "success",
+        `Share this app link: ${PUBLIC_APP_URL}`
+      );
+    }
   };
 
   const handleEmployeeLogin = async (e: React.FormEvent) => {
@@ -1297,6 +1378,25 @@ export default function DutyManagementSystem() {
                 );
               })}
             </div>
+
+            {/* Subtle 3D Liquid Glass Utility Bar: Customer Support & Share This App */}
+            <div className="mt-5 sm:mt-6 flex flex-wrap items-center justify-center gap-2.5">
+              <a
+                href={CUSTOMER_SUPPORT_MAILTO}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-100 hover:text-blue-600 dark:hover:text-cyan-300 transition cursor-pointer"
+              >
+                <Headphones className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-300" />
+                <span>Customer Support</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleShareApp()}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-100 hover:text-blue-600 dark:hover:text-cyan-300 transition cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-300" />
+                <span>Share This App</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -1830,6 +1930,15 @@ export default function DutyManagementSystem() {
                   >
                     Forgot Password?
                   </button>
+                  <div className="pt-3 border-t border-slate-200/60 dark:border-white/10 text-center">
+                    <a
+                      href={CUSTOMER_SUPPORT_MAILTO}
+                      className="inline-flex items-center justify-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-cyan-300 transition"
+                    >
+                      <Headphones className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-300" />
+                      <span>Need help? Contact Customer Support</span>
+                    </a>
+                  </div>
                 </div>
               ) : (
                 <form onSubmit={handleForgotPassword} className="space-y-3.5">
@@ -1978,6 +2087,15 @@ export default function DutyManagementSystem() {
                   >
                     Forgot Password?
                   </button>
+                  <div className="pt-3 border-t border-slate-200/60 dark:border-white/10 text-center">
+                    <a
+                      href={CUSTOMER_SUPPORT_MAILTO}
+                      className="inline-flex items-center justify-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-cyan-300 transition"
+                    >
+                      <Headphones className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-300" />
+                      <span>Need help? Contact Customer Support</span>
+                    </a>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-3.5">
@@ -2437,6 +2555,7 @@ export default function DutyManagementSystem() {
         hasBottomNav={showFloatingBottomNav}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onNavigate={navigateTo}
+        onShareApp={() => void handleShareApp()}
         onLogout={handleLogout}
       />
 

@@ -71,6 +71,7 @@ export default function SalarySlipScreen({
   const [selMonth, setSelMonth] = useState(defaultPrevDate.getMonth() + 1);
 
   const [loading, setLoading] = useState(true);
+  const [downloading, setDownloading] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [data, setData] = useState<SalaryApiResponse | null>(null);
 
@@ -121,13 +122,28 @@ export default function SalarySlipScreen({
     void fetchSalary("current");
   };
 
+  const buildServerPdfUrl = (targetSlip: SalarySlipData): string => {
+    const qs = new URLSearchParams({ mode });
+    if (mode === "history") {
+      qs.set("year", String(targetSlip.salaryYear));
+      qs.set("month", String(targetSlip.salaryMonth));
+    }
+    return `/api/salary/pdf?${qs.toString()}`;
+  };
+
   const handleDownloadPdf = () => {
-    if (!data?.slip) return;
+    if (!data?.slip || downloading) return;
+    setDownloading(true);
     try {
-      downloadSalarySlipPdf(data.slip);
+      downloadSalarySlipPdf(data.slip, {
+        serverPdfUrl: buildServerPdfUrl(data.slip),
+      });
       onNotice("success", `Downloaded ${data.slip.monthDisplay} Pay Slip PDF.`);
-    } catch {
-      onNotice("error", "Could not generate PDF file.");
+    } catch (err) {
+      console.error("[Salary PDF Download] Error:", err);
+      onNotice("error", "Could not generate PDF file. Please try again.");
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -135,19 +151,31 @@ export default function SalarySlipScreen({
     if (!data?.slip || sharing) return;
     setSharing(true);
     try {
-      const outcome = await shareSalarySlipPdf(data.slip);
-      onNotice(
-        "success",
-        outcome === "shared"
-          ? "Pay Slip PDF shared successfully."
-          : "Sharing not supported on this device — Pay Slip PDF downloaded instead."
-      );
+      const outcome = await shareSalarySlipPdf(data.slip, {
+        serverPdfUrl: buildServerPdfUrl(data.slip),
+      });
+      if (outcome === "cancelled") {
+        return;
+      }
+      if (outcome === "shared_file") {
+        onNotice("success", "Pay Slip PDF shared successfully.");
+      } else if (outcome === "shared_summary") {
+        onNotice(
+          "success",
+          "Pay Slip summary shared. Use Download PDF anytime to save the PDF file."
+        );
+      } else {
+        onNotice(
+          "success",
+          "Direct sharing is not supported on this device — Pay Slip PDF has been downloaded so you can share it from your Downloads."
+        );
+      }
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") {
-        // User cancelled share sheet
-      } else {
-        onNotice("error", "Could not share Pay Slip PDF.");
+        return;
       }
+      console.error("[Salary PDF Share] Error:", err);
+      onNotice("error", "Could not share Pay Slip PDF. Please use Download PDF.");
     } finally {
       setSharing(false);
     }
@@ -613,11 +641,12 @@ export default function SalarySlipScreen({
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={downloading}
                 onClick={handleDownloadPdf}
-                className="px-4 py-2 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                className="px-4 py-2 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Download PDF</span>
+                <span>{downloading ? "Generating..." : "Download PDF"}</span>
               </button>
               <button
                 type="button"
