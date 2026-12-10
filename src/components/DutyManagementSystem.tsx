@@ -30,6 +30,9 @@ import {
   X,
   Headphones,
   Share2,
+  Copy,
+  MessageCircle,
+  Send,
 } from "lucide-react";
 import FloatingNav, { ScreenType } from "./FloatingNav";
 import FloatingGlassFab from "./FloatingGlassFab";
@@ -191,6 +194,7 @@ export default function DutyManagementSystem() {
   const [portalNotLinked, setPortalNotLinked] = useState(false);
   const [portalLoading, setPortalLoading] = useState(false);
   const [passModalOpen, setPassModalOpen] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
   const [editingPhone, setEditingPhone] = useState(false);
   const [phoneDraft, setPhoneDraft] = useState("");
 
@@ -695,29 +699,26 @@ export default function DutyManagementSystem() {
     return false;
   };
 
-  const handleShareApp = async () => {
-    const shareTitle = "Duty Management System — Latest Android APK";
-    const shareText =
-      "Download and install the latest Duty Management System Android App (APK):";
+  const SHARE_APP_TITLE = "Duty Management System — Latest Android APK";
+  const SHARE_APP_TEXT =
+    "Download and install the latest Duty Management System Android App (APK):";
+  const SHARE_APP_FULL_MESSAGE = `${SHARE_APP_TEXT}\n${LATEST_APK_SHARE_URL}`;
+  const WHATSAPP_SHARE_URL = `https://wa.me/?text=${encodeURIComponent(
+    SHARE_APP_FULL_MESSAGE
+  )}`;
+  const TELEGRAM_SHARE_URL = `https://t.me/share/url?url=${encodeURIComponent(
+    LATEST_APK_SHARE_URL
+  )}&text=${encodeURIComponent(SHARE_APP_TEXT)}`;
+  const EMAIL_SHARE_URL = `mailto:?subject=${encodeURIComponent(
+    SHARE_APP_TITLE
+  )}&body=${encodeURIComponent(`${SHARE_APP_TEXT}\n\n${LATEST_APK_SHARE_URL}`)}`;
+  const SMS_SHARE_URL = `sms:?body=${encodeURIComponent(
+    `${SHARE_APP_TEXT} ${LATEST_APK_SHARE_URL}`
+  )}`;
 
-    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
-      try {
-        await navigator.share({
-          title: shareTitle,
-          text: shareText,
-          url: LATEST_APK_SHARE_URL,
-        });
-        showNotice("success", "Latest APK link shared successfully.");
-        return;
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") {
-          return;
-        }
-        // Fall through to Copy Link fallback when native share fails or is blocked
-      }
-    }
-
+  const handleCopyAppShareLink = async () => {
     const copied = await copyTextToClipboard(LATEST_APK_SHARE_URL);
+    setShareModalOpen(false);
     if (copied) {
       showNotice(
         "success",
@@ -729,6 +730,62 @@ export default function DutyManagementSystem() {
         `Share latest APK link: ${LATEST_APK_SHARE_URL}`
       );
     }
+  };
+
+  const handleShareApp = async () => {
+    // 1. Native Android/iOS Share Sheet via Capacitor Share plugin (shows WhatsApp & all installed apps)
+    try {
+      const [{ Capacitor }, { Share }] = await Promise.all([
+        import("@capacitor/core"),
+        import("@capacitor/share"),
+      ]);
+      if (
+        Capacitor.isNativePlatform() &&
+        Capacitor.isPluginAvailable("Share")
+      ) {
+        await Share.share({
+          title: SHARE_APP_TITLE,
+          text: SHARE_APP_TEXT,
+          url: LATEST_APK_SHARE_URL,
+          dialogTitle: "Share Duty Management System App",
+        });
+        showNotice("success", "Latest APK link shared successfully.");
+        return;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (
+        /cancel/i.test(msg) ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
+      // Fall through to Web Share API / Share Options modal
+    }
+
+    // 2. Native OS / Mobile Browser Web Share API (WhatsApp & installed apps)
+    if (
+      typeof navigator !== "undefined" &&
+      typeof navigator.share === "function"
+    ) {
+      try {
+        await navigator.share({
+          title: SHARE_APP_TITLE,
+          text: SHARE_APP_TEXT,
+          url: LATEST_APK_SHARE_URL,
+        });
+        showNotice("success", "Latest APK link shared successfully.");
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+        // Fall through to compact WhatsApp / Other Apps Share modal
+      }
+    }
+
+    // 3. Fallback for desktop browsers or older WebViews: open compact WhatsApp & Apps Share Sheet
+    setShareModalOpen(true);
   };
 
   const handleEmployeeLogin = async (e: React.FormEvent) => {
@@ -2675,6 +2732,95 @@ export default function DutyManagementSystem() {
                 Confirm Duty OUT
               </button>
             </div>
+          </LiquidGlassCard>
+        </div>
+      )}
+
+      {/* Share Latest APK via WhatsApp & Other Apps Fallback Modal */}
+      {shareModalOpen && (
+        <div
+          className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-4"
+          onClick={() => setShareModalOpen(false)}
+        >
+          <LiquidGlassCard
+            className="lg-modal-enter w-full max-w-sm rounded-[2rem] p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-blue-500 via-cyan-500 to-teal-400 text-white flex items-center justify-center shadow-lg border border-white/30 shrink-0">
+                  <Share2 className="w-5 h-5 lg-icon-glow" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-base font-black tracking-tight text-slate-900 dark:text-white">
+                    Share This App
+                  </h3>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300/85">
+                    Share the latest Android APK download link
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShareModalOpen(false)}
+                aria-label="Close share dialog"
+                className="w-8 h-8 rounded-full lg-btn-glass flex items-center justify-center text-slate-600 dark:text-slate-200 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-2.5 rounded-2xl lg-subpanel text-[11px] font-mono text-blue-700 dark:text-cyan-300 break-all select-all">
+              {LATEST_APK_SHARE_URL}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <a
+                href={WHATSAPP_SHARE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setShareModalOpen(false)}
+                className="py-2.5 px-3 rounded-2xl lg-btn bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-800 dark:text-emerald-200 text-xs font-extrabold flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <MessageCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-300 shrink-0" />
+                <span>WhatsApp</span>
+              </a>
+              <a
+                href={TELEGRAM_SHARE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setShareModalOpen(false)}
+                className="py-2.5 px-3 rounded-2xl lg-btn bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/45 text-sky-800 dark:text-sky-200 text-xs font-extrabold flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <Send className="w-4 h-4 text-sky-600 dark:text-sky-300 shrink-0" />
+                <span>Telegram</span>
+              </a>
+              <a
+                href={EMAIL_SHARE_URL}
+                onClick={() => setShareModalOpen(false)}
+                className="py-2.5 px-3 rounded-2xl lg-btn-glass text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <Mail className="w-4 h-4 text-blue-600 dark:text-cyan-300 shrink-0" />
+                <span>Email</span>
+              </a>
+              <a
+                href={SMS_SHARE_URL}
+                onClick={() => setShareModalOpen(false)}
+                className="py-2.5 px-3 rounded-2xl lg-btn-glass text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <Phone className="w-4 h-4 text-teal-600 dark:text-teal-300 shrink-0" />
+                <span>Messages</span>
+              </a>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleCopyAppShareLink()}
+              className="w-full py-2.5 rounded-2xl lg-btn lg-btn-electric text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Copy className="w-4 h-4" />
+              <span>Copy APK Download Link</span>
+            </button>
           </LiquidGlassCard>
         </div>
       )}
