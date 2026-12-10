@@ -13,16 +13,18 @@ import {
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import {
+  computeEffectiveAttendanceStart,
   computeFaceSimilarity,
+  formatIstTime12h,
   formatToDDMMYYYY,
   getDayOfWeekFromDateStr,
   getNowIST,
+  isWorkShiftCode,
   parseFaceDescriptor,
   SESSION_COOKIE,
-  SHIFT_DEFINITIONS,
   verifySessionToken,
 } from "@/lib/duty-utils";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull, or } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
 
@@ -236,7 +238,11 @@ export async function GET(req: NextRequest) {
         shiftCode: p.shiftCode,
         scheduledTiming: p.scheduledTiming,
         dutyInTime: p.dutyInTime || "----",
-        dutyOutTime: p.dutyOutTime || "Pending OUT",
+        actualPunchInTime: p.actualPunchInAt
+          ? formatIstTime12h(p.actualPunchInAt)
+          : null,
+        dutyOutTime: p.dutyOutTime || "",
+        isDutyOutPending: !p.dutyOutTime || p.dutyOutTime.trim() === "",
         dutyInMethod: p.dutyInMethod,
         dutyOutMethod: p.dutyOutMethod,
         isAutoPunchOut: Boolean(p.isAutoPunchOut),
@@ -254,7 +260,12 @@ export async function GET(req: NextRequest) {
         shiftCode: a.shiftCode,
         scheduledTiming: a.scheduledTiming,
         dutyInTime: a.dutyInTime,
+        actualPunchInTime: a.actualPunchInAt
+          ? formatIstTime12h(a.actualPunchInAt)
+          : null,
         dutyOutTime: a.dutyOutTime,
+        isDutyOutPending:
+          !a.dutyOutTime || a.dutyOutTime.trim().toUpperCase() === "PENDING",
         isAutoPunchOut: Boolean(a.isAutoPunchOut),
         attendanceStatus: a.attendanceStatus,
         isOvernightShift: a.isOvernightShift,
@@ -390,23 +401,16 @@ export async function POST(req: NextRequest) {
     }
 
     if (punchType === "DUTY_IN") {
-      const [assignedRoster] = await db
-        .select()
-        .from(shiftAssignments)
-        .where(
-          and(
-            eq(shiftAssignments.spNumber, verifiedSpNumber),
-            eq(shiftAssignments.dutyDate, nowIst.dateStr)
-          )
+      // Shift selection is MANDATORY during Duty IN (Shift A, B, C, or G)
+      if (!isWorkShiftCode(requestedShift)) {
+        return NextResponse.json(
+          {
+            error:
+              "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before confirming Duty IN.",
+          },
+          { status: 400 }
         );
-
-      const shiftCode =
-        (SHIFT_DEFINITIONS[requestedShift] ? requestedShift : "") ||
-        assignedRoster?.shiftCode ||
-        emp.defaultShift ||
-        "A";
-      const scheduledTiming =
-        SHIFT_DEFINITIONS[shiftCode]?.timing || "06:00 AM – 02:00 PM";
+      }
 
       const existingToday = await db
         .select()
@@ -431,6 +435,22 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Attendance Start Time = Later of (Actual Punch IN Time, Scheduled Shift Start Time)
+      // Preserves BOTH `actual_punch_in_at` (audit) and `attendance_start_at` (effective display/calc).
+      const timing = computeEffectiveAttendanceStart({
+        shiftCode: requestedShift,
+        dutyDate: nowIst.dateStr,
+        actualPunchInDate: nowIst.nowDate,
+      });
+
+      const methodLabel =
+        resolvedMethod === "FACE_RECOGNITION"
+          ? "Face Verification"
+          : "SP Number Verification";
+      const remarks = timing.wasAdjustedToShiftStart
+        ? `Duty IN via ${methodLabel} (Shift ${timing.shiftCode} · Actual IN ${timing.actualPunchInDisplay} → Effective Start ${timing.effectiveDutyInTime})`
+        : `Duty IN via ${methodLabel} (Shift ${timing.shiftCode} · IN ${timing.effectiveDutyInTime})`;
+
       const [created] = await db.transaction(async (tx) => {
         const inserted = await tx
           .insert(dutyEntries)
@@ -439,20 +459,22 @@ export async function POST(req: NextRequest) {
             employeeId: emp.id,
             employeeName: emp.fullName,
             dutyDate: nowIst.dateStr,
-            shiftCode,
-            scheduledTiming,
-            dutyInTime: nowIst.timeStr,
+            shiftCode: timing.shiftCode,
+            scheduledTiming: timing.scheduledTiming,
+            scheduledStartTime: timing.scheduledStartTime,
+            scheduledEndTime: timing.scheduledEndTime,
+            dutyInTime: timing.effectiveDutyInTime,
             dutyInTimestamp: nowIst.isoIst,
+            actualPunchInAt: timing.actualPunchInAt,
+            attendanceStartAt: timing.attendanceStartAt,
             dutyInMethod: resolvedMethod,
             dutyInFaceScore: faceConfidenceScore,
             dutyOutTime: null,
             dutyOutTimestamp: null,
+            actualPunchOutAt: null,
             isAutoPunchOut: false,
             approvalStatus: "PENDING",
-            remarks:
-              resolvedMethod === "FACE_RECOGNITION"
-                ? `Duty IN via Face Verification (${shiftCode} Shift)`
-                : `Duty IN via SP Number Verification (${shiftCode} Shift)`,
+            remarks,
           })
           .returning();
 
@@ -464,9 +486,15 @@ export async function POST(req: NextRequest) {
           targetIdentifier: String(inserted[0].id),
           afterSnapshot: JSON.stringify({
             dutyDate: nowIst.dateStr,
-            dutyInTime: nowIst.timeStr,
+            shiftCode: timing.shiftCode,
+            scheduledStartTime: timing.scheduledStartTime,
+            scheduledEndTime: timing.scheduledEndTime,
+            actualPunchInAt: timing.actualPunchInAt.toISOString(),
+            actualPunchInTime: timing.actualPunchInDisplay,
+            attendanceStartAt: timing.attendanceStartAt.toISOString(),
+            effectiveDutyInTime: timing.effectiveDutyInTime,
+            wasAdjustedToShiftStart: timing.wasAdjustedToShiftStart,
             dutyInMethod: resolvedMethod,
-            shiftCode,
             faceScore: faceConfidenceScore,
           }),
           timestampIst: nowIst.isoIst,
@@ -480,7 +508,9 @@ export async function POST(req: NextRequest) {
         entry: created,
         employee: emp,
         faceConfidenceScore,
-        message: `Duty IN recorded for ${emp.fullName} (${verifiedSpNumber}) at ${nowIst.timeStr} IST (${shiftCode} Shift, ${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"}). Pending Admin Approval.`,
+        message: timing.wasAdjustedToShiftStart
+          ? `Duty IN recorded for ${emp.fullName} (${verifiedSpNumber}) — Shift ${timing.shiftCode}. Effective Attendance Start: ${timing.effectiveDutyInTime} (Actual Punch IN: ${timing.actualPunchInDisplay}). Pending Admin Approval.`
+          : `Duty IN recorded for ${emp.fullName} (${verifiedSpNumber}) at ${timing.effectiveDutyInTime} IST (Shift ${timing.shiftCode}, ${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"}). Pending Admin Approval.`,
       });
     }
 
@@ -534,17 +564,47 @@ export async function POST(req: NextRequest) {
         .set({
           dutyOutTime: nowIst.timeStr,
           dutyOutTimestamp: nowIst.isoIst,
+          actualPunchOutAt: nowIst.nowDate,
           dutyOutMethod: resolvedMethod,
           dutyOutFaceScore: faceConfidenceScore,
           isAutoPunchOut: false,
           approvalStatus: "PENDING",
           remarks: isOvernightC
             ? `Overnight Shift C (${openInEntry.dutyDate}): IN ${openInEntry.dutyInTime} → OUT ${nowIst.timeStr} (Next Day, ${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"})`
-            : `Duty IN (${openInEntry.dutyInTime}) → OUT (${nowIst.timeStr}) completed (${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"})`,
+            : `Shift ${openInEntry.shiftCode}: IN (${openInEntry.dutyInTime}) → OUT (${nowIst.timeStr}) completed (${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"})`,
           updatedAt: new Date(),
         })
-        .where(eq(dutyEntries.id, openInEntry.id))
+        .where(
+          and(
+            eq(dutyEntries.id, openInEntry.id),
+            or(isNull(dutyEntries.dutyOutTime), eq(dutyEntries.dutyOutTime, ""))
+          )
+        )
         .returning();
+
+      if (rows.length === 0) {
+        return [];
+      }
+
+      // If Admin had already approved the Duty IN while Duty OUT was PENDING,
+      // update that approved_attendance row with the actual Duty OUT time too.
+      await tx
+        .update(approvedAttendance)
+        .set({
+          dutyOutTime: nowIst.timeStr,
+          actualPunchOutAt: nowIst.nowDate,
+          isAutoPunchOut: false,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(approvedAttendance.dutyEntryId, rows[0].id),
+            or(
+              eq(approvedAttendance.dutyOutTime, "PENDING"),
+              eq(approvedAttendance.dutyOutTime, "")
+            )
+          )
+        );
 
       await tx.insert(auditLogs).values({
         actorRole: "EMPLOYEE",
@@ -554,8 +614,10 @@ export async function POST(req: NextRequest) {
         targetIdentifier: String(rows[0].id),
         afterSnapshot: JSON.stringify({
           dutyDate: rows[0].dutyDate,
+          shiftCode: rows[0].shiftCode,
           dutyInTime: rows[0].dutyInTime,
           dutyOutTime: nowIst.timeStr,
+          actualPunchOutAt: nowIst.nowDate.toISOString(),
           dutyOutMethod: resolvedMethod,
           faceScore: faceConfidenceScore,
           isOvernightC,
@@ -566,12 +628,21 @@ export async function POST(req: NextRequest) {
       return rows;
     });
 
+    if (!updated) {
+      return NextResponse.json(
+        {
+          error: `Duty OUT was already recorded for ${emp.fullName} (${verifiedSpNumber}). Duplicate Duty OUT blocked.`,
+        },
+        { status: 409 }
+      );
+    }
+
     return NextResponse.json({
       success: true,
       entry: updated,
       employee: emp,
       faceConfidenceScore,
-      message: `Duty OUT recorded for ${emp.fullName} (${verifiedSpNumber}) at ${nowIst.timeStr} IST (${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"})${isOvernightC ? ` — credited to overnight Shift C on ${formatToDDMMYYYY(openInEntry.dutyDate)}` : ""}.`,
+      message: `Duty OUT recorded for ${emp.fullName} (${verifiedSpNumber}) — Shift ${openInEntry.shiftCode} at ${nowIst.timeStr} IST (${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"})${isOvernightC ? ` — credited to overnight Shift C on ${formatToDDMMYYYY(openInEntry.dutyDate)}` : ""}.`,
     });
   } catch (error) {
     console.error("[Duty POST] Error:", error);

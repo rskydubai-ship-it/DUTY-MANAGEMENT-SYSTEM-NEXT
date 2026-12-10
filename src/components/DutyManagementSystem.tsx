@@ -24,6 +24,8 @@ import {
   Calendar,
   ChevronRight,
   Loader2,
+  Mail,
+  Lock,
 } from "lucide-react";
 import FloatingNav, { ScreenType } from "./FloatingNav";
 import FloatingGlassFab from "./FloatingGlassFab";
@@ -61,6 +63,41 @@ function getInitials(name: string): string {
   if (parts.length === 0) return "EM";
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+type DutyInShiftCode = "A" | "B" | "C" | "G";
+
+const DUTY_IN_SHIFT_OPTIONS: Array<{
+  code: DutyInShiftCode;
+  label: string;
+  timing: string;
+}> = [
+  {
+    code: "A",
+    label: "Shift A — 06:00 AM to 02:00 PM",
+    timing: "06:00 AM – 02:00 PM",
+  },
+  {
+    code: "B",
+    label: "Shift B — 02:00 PM to 10:00 PM",
+    timing: "02:00 PM – 10:00 PM",
+  },
+  {
+    code: "C",
+    label: "Shift C — 10:00 PM to 06:00 AM (Next Day)",
+    timing: "10:00 PM – 06:00 AM (Next Day)",
+  },
+  {
+    code: "G",
+    label: "Shift G — 09:00 AM to 05:00 PM",
+    timing: "09:00 AM – 05:00 PM",
+  },
+];
+
+function getShiftTimingLabel(code: string): string {
+  const upper = (code || "").trim().toUpperCase();
+  const found = DUTY_IN_SHIFT_OPTIONS.find((s) => s.code === upper);
+  return found ? found.timing : "";
 }
 
 interface DutyPortalData {
@@ -124,6 +161,12 @@ export default function DutyManagementSystem() {
     username: "ADMIN01",
     password: "",
   });
+  const [adminForgotMode, setAdminForgotMode] = useState(false);
+  const [adminResetEmail, setAdminResetEmail] = useState("");
+  const [adminResetBusy, setAdminResetBusy] = useState(false);
+  const [adminResetSentMsg, setAdminResetSentMsg] = useState<string | null>(
+    null
+  );
   const [forgotMode, setForgotMode] = useState(false);
   const [forgotForm, setForgotForm] = useState({
     spNumber: "",
@@ -156,20 +199,35 @@ export default function DutyManagementSystem() {
 
   // Duty Punch state
   const [punchTab, setPunchTab] = useState<"IN" | "OUT">("IN");
+  const [punchInShift, setPunchInShift] = useState<"" | DutyInShiftCode>("");
   const [punchInSp, setPunchInSp] = useState("");
   const [punchOutSp, setPunchOutSp] = useState("");
+  const [punchOutOpenInfo, setPunchOutOpenInfo] = useState<{
+    state: "idle" | "checking" | "open" | "none";
+    spNumber?: string;
+    fullName?: string;
+    shiftCode?: string;
+    scheduledTiming?: string;
+    dutyInTime?: string;
+    dutyDate?: string;
+    message?: string;
+  }>({ state: "idle" });
   const [punchInConfirm, setPunchInConfirm] = useState<{
     spNumber: string;
     fullName: string;
     department: string;
     skillMatrix?: string;
+    shiftCode: DutyInShiftCode;
+    scheduledTiming: string;
   } | null>(null);
   const [punchOutConfirm, setPunchOutConfirm] = useState<{
     spNumber: string;
     fullName: string;
     department: string;
-    openShift?: string;
-    openInTime?: string;
+    openShift: string;
+    openScheduledTiming: string;
+    openInTime: string;
+    openDutyDate?: string;
   } | null>(null);
   const [punchBusy, setPunchBusy] = useState(false);
 
@@ -179,6 +237,7 @@ export default function DutyManagementSystem() {
   const lastValidatedSpRef = useRef<string>("");
   const punchInAbortRef = useRef<AbortController | null>(null);
   const punchOutAbortRef = useRef<AbortController | null>(null);
+  const punchOutPreviewAbortRef = useRef<AbortController | null>(null);
   const portalAbortRef = useRef<AbortController | null>(null);
 
   const showNotice = useCallback((type: "success" | "error", text: string) => {
@@ -297,10 +356,92 @@ export default function DutyManagementSystem() {
 
   useEffect(() => {
     const id = setTimeout(() => {
+      if (typeof window !== "undefined") {
+        const params = new URLSearchParams(window.location.search);
+        const requestedScreen = params.get("screen");
+        if (requestedScreen === "ADMIN_LOGIN") {
+          setScreen("ADMIN_LOGIN");
+        }
+      }
       void restoreSession();
     }, 0);
     return () => clearTimeout(id);
   }, [restoreSession]);
+
+  // Automatically identify ONLY the previously selected shift from the employee's
+  // active open Duty IN record when viewing the Duty OUT tab.
+  useEffect(() => {
+    punchOutPreviewAbortRef.current?.abort();
+    if (screen !== "PUNCH" || punchTab !== "OUT") {
+      return;
+    }
+
+    const typedSp = punchOutSp.trim().toUpperCase();
+    const fallbackSp =
+      session?.role === "EMPLOYEE"
+        ? session.identifier
+        : session?.linkedSpNumber || "";
+    const targetSp = typedSp || fallbackSp;
+
+    if (targetSp.length < 3) {
+      const resetTimer = setTimeout(() => {
+        setPunchOutOpenInfo({ state: "idle" });
+      }, 0);
+      return () => clearTimeout(resetTimer);
+    }
+
+    const timer = setTimeout(async () => {
+      const controller = new AbortController();
+      punchOutPreviewAbortRef.current = controller;
+      setPunchOutOpenInfo({ state: "checking", spNumber: targetSp });
+      try {
+        const res = await fetch(
+          `/api/employees/validate?spNumber=${encodeURIComponent(targetSp)}`,
+          { signal: controller.signal, cache: "no-store" }
+        );
+        const json = await res.json();
+        if (controller.signal.aborted) return;
+
+        if (!json.valid) {
+          setPunchOutOpenInfo({ state: "idle" });
+          return;
+        }
+        if (json.openDutyEntry) {
+          const code = String(json.openDutyEntry.shiftCode || "").toUpperCase();
+          setPunchOutOpenInfo({
+            state: "open",
+            spNumber: json.employee.spNumber,
+            fullName: json.employee.fullName,
+            shiftCode: code,
+            scheduledTiming:
+              json.openDutyEntry.scheduledTiming || getShiftTimingLabel(code),
+            dutyInTime: json.openDutyEntry.dutyInTime,
+            dutyDate: json.openDutyEntry.dutyDate,
+          });
+        } else {
+          const alreadyOut = json.todayDutyEntry?.dutyOutTime;
+          setPunchOutOpenInfo({
+            state: "none",
+            spNumber: json.employee.spNumber,
+            fullName: json.employee.fullName,
+            message: alreadyOut
+              ? json.todayDutyEntry.isAutoPunchOut
+                ? `Duty OUT was already auto-recorded at ${alreadyOut} (AUTO PUNCH OUT).`
+                : `Duty OUT was already completed at ${alreadyOut}.`
+              : "No active open Duty IN record found. Please punch Duty IN first.",
+          });
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setPunchOutOpenInfo({ state: "idle" });
+      }
+    }, 240);
+
+    return () => {
+      clearTimeout(timer);
+      punchOutPreviewAbortRef.current?.abort();
+    };
+  }, [screen, punchTab, punchOutSp, session]);
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -446,6 +587,35 @@ export default function DutyManagementSystem() {
     showNotice("success", `Administrator signed in (${json.username}).`);
   };
 
+  const handleAdminForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const email = adminResetEmail.trim();
+    if (!email || adminResetBusy) return;
+    setAdminResetBusy(true);
+    setAdminResetSentMsg(null);
+    try {
+      const res = await fetch("/api/auth/admin-reset/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showNotice("error", json.error || "Unable to process password reset request.");
+        return;
+      }
+      const msg =
+        json.message ||
+        "If that email address matches a registered Administrator account, a secure password reset link has been sent.";
+      setAdminResetSentMsg(msg);
+      showNotice("success", msg);
+    } catch {
+      showNotice("error", "Unable to reach the password reset service right now.");
+    } finally {
+      setAdminResetBusy(false);
+    }
+  };
+
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     const res = await fetch("/api/auth", {
@@ -492,6 +662,13 @@ export default function DutyManagementSystem() {
 
   const handleLookupDutyIn = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!punchInShift) {
+      showNotice(
+        "error",
+        "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before Duty IN."
+      );
+      return;
+    }
     const sp = punchInSp.trim().toUpperCase();
     if (!sp || punchBusy) return;
     punchInAbortRef.current?.abort();
@@ -514,6 +691,8 @@ export default function DutyManagementSystem() {
         fullName: json.employee.fullName,
         department: json.employee.department || "DISPATCH",
         skillMatrix: json.employee.skillMatrix,
+        shiftCode: punchInShift,
+        scheduledTiming: getShiftTimingLabel(punchInShift),
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -536,6 +715,7 @@ export default function DutyManagementSystem() {
           punchType: "DUTY_IN",
           method: "SP_NUMBER_PUNCH",
           spNumber: punchInConfirm.spNumber,
+          shiftCode: punchInConfirm.shiftCode,
         }),
       });
       const json = await res.json();
@@ -543,6 +723,7 @@ export default function DutyManagementSystem() {
       showNotice("success", json.message);
       setPunchInConfirm(null);
       setPunchInSp("");
+      setPunchInShift("");
     } catch (err) {
       showNotice("error", err instanceof Error ? err.message : "Duty IN error");
     } finally {
@@ -555,6 +736,13 @@ export default function DutyManagementSystem() {
     faceDescriptor: string;
   }) => {
     setFaceModalMode(null);
+    if (!punchInShift) {
+      showNotice(
+        "error",
+        "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before Duty IN."
+      );
+      return;
+    }
     setPunchBusy(true);
     try {
       const res = await fetch("/api/duty", {
@@ -564,6 +752,7 @@ export default function DutyManagementSystem() {
           punchType: "DUTY_IN",
           method: "FACE_RECOGNITION",
           spNumber: punchInSp.trim().toUpperCase(),
+          shiftCode: punchInShift,
           faceDescriptor: result.faceDescriptor,
         }),
       });
@@ -571,6 +760,7 @@ export default function DutyManagementSystem() {
       if (!res.ok) throw new Error(json.error || "Duty IN failed");
       showNotice("success", json.message);
       setPunchInSp("");
+      setPunchInShift("");
     } catch (err) {
       showNotice("error", err instanceof Error ? err.message : "Duty IN error");
     } finally {
@@ -599,6 +789,7 @@ export default function DutyManagementSystem() {
       if (!res.ok) throw new Error(json.error || "Duty OUT failed");
       showNotice("success", json.message);
       setPunchOutSp("");
+      setPunchOutOpenInfo({ state: "idle" });
     } catch (err) {
       showNotice("error", err instanceof Error ? err.message : "Duty OUT error");
     } finally {
@@ -625,12 +816,36 @@ export default function DutyManagementSystem() {
         showNotice("error", json.error || "Invalid SP Number.");
         return;
       }
+      if (!json.openDutyEntry) {
+        const alreadyOut = json.todayDutyEntry?.dutyOutTime;
+        if (alreadyOut) {
+          showNotice(
+            "error",
+            json.todayDutyEntry.isAutoPunchOut
+              ? `Duty OUT for ${json.employee.fullName} (${json.employee.spNumber}) was already auto-generated at ${alreadyOut} (AUTO PUNCH OUT).`
+              : `Duplicate Duty OUT blocked: ${json.employee.fullName} (${json.employee.spNumber}) already punched OUT at ${alreadyOut}.`
+          );
+        } else {
+          showNotice(
+            "error",
+            `No active open Duty IN record found for ${json.employee.fullName} (${json.employee.spNumber}). Please punch Duty IN first.`
+          );
+        }
+        return;
+      }
+      const openShiftCode = String(
+        json.openDutyEntry.shiftCode || ""
+      ).toUpperCase();
       setPunchOutConfirm({
         spNumber: json.employee.spNumber,
         fullName: json.employee.fullName,
         department: json.employee.department || "DISPATCH",
-        openShift: json.openDutyEntry?.shiftCode,
-        openInTime: json.openDutyEntry?.dutyInTime,
+        openShift: openShiftCode,
+        openScheduledTiming:
+          json.openDutyEntry.scheduledTiming ||
+          getShiftTimingLabel(openShiftCode),
+        openInTime: json.openDutyEntry.dutyInTime,
+        openDutyDate: json.openDutyEntry.dutyDate,
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -660,6 +875,7 @@ export default function DutyManagementSystem() {
       showNotice("success", json.message);
       setPunchOutConfirm(null);
       setPunchOutSp("");
+      setPunchOutOpenInfo({ state: "idle" });
     } catch (err) {
       showNotice("error", err instanceof Error ? err.message : "Duty OUT error");
     } finally {
@@ -946,6 +1162,37 @@ export default function DutyManagementSystem() {
 
               {punchTab === "IN" ? (
                 <div className="space-y-4">
+                  {/* Mandatory Shift Selection for Duty IN ONLY */}
+                  <div className="p-4 rounded-2xl lg-subpanel space-y-2 border border-blue-400/25">
+                    <label
+                      htmlFor="duty-in-shift-select"
+                      className="text-[11px] font-black uppercase tracking-wider text-blue-700 dark:text-cyan-300 flex items-center gap-1.5"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>Select Shift (Required for Duty IN) *</span>
+                    </label>
+                    <select
+                      id="duty-in-shift-select"
+                      required
+                      value={punchInShift}
+                      onChange={(e) =>
+                        setPunchInShift(e.target.value as "" | DutyInShiftCode)
+                      }
+                      className="w-full rounded-2xl px-4 py-3 text-sm font-bold lg-input text-slate-900 dark:text-white"
+                    >
+                      <option value="">-- Choose Your Shift --</option>
+                      {DUTY_IN_SHIFT_OPTIONS.map((shift) => (
+                        <option key={shift.code} value={shift.code}>
+                          {shift.label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Select Shift A, B, C, or G before confirming Duty IN via
+                      SP Number or Camera.
+                    </p>
+                  </div>
+
                   {/* Option 1: Enter SP Number */}
                   <form
                     onSubmit={handleLookupDutyIn}
@@ -964,7 +1211,7 @@ export default function DutyManagementSystem() {
                     />
                     <button
                       type="submit"
-                      disabled={punchBusy || !punchInSp.trim()}
+                      disabled={punchBusy || !punchInSp.trim() || !punchInShift}
                       className="w-full py-3 rounded-2xl lg-btn lg-btn-electric font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                     >
                       {punchBusy ? (
@@ -991,8 +1238,17 @@ export default function DutyManagementSystem() {
                     </div>
                     <button
                       type="button"
-                      disabled={punchBusy}
-                      onClick={() => setFaceModalMode("DUTY_IN")}
+                      disabled={punchBusy || !punchInShift}
+                      onClick={() => {
+                        if (!punchInShift) {
+                          showNotice(
+                            "error",
+                            "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before opening the camera."
+                          );
+                          return;
+                        }
+                        setFaceModalMode("DUTY_IN");
+                      }}
                       className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                     >
                       <ScanFace className="w-5 h-5 lg-icon-glow" />
@@ -1002,6 +1258,40 @@ export default function DutyManagementSystem() {
                 </div>
               ) : (
                 <div className="space-y-4">
+                  {/* Locked Shift Display for Duty OUT (No 4-shift selector) */}
+                  <div className="p-3.5 rounded-2xl lg-subpanel border border-teal-400/25 space-y-1.5">
+                    <div className="text-[11px] font-black uppercase tracking-wider text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Active Duty Shift (Locked from Duty IN)</span>
+                    </div>
+                    {punchOutOpenInfo.state === "checking" ? (
+                      <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-500" />
+                        <span>Checking active Duty IN shift...</span>
+                      </div>
+                    ) : punchOutOpenInfo.state === "open" ? (
+                      <div className="rounded-xl px-3 py-2 bg-teal-500/15 border border-teal-400/40 text-xs text-teal-900 dark:text-teal-100 flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-extrabold">
+                          Shift {punchOutOpenInfo.shiftCode} (
+                          {punchOutOpenInfo.scheduledTiming})
+                        </span>
+                        <span className="font-mono text-[11px] font-bold opacity-90">
+                          IN: {punchOutOpenInfo.dutyInTime}
+                        </span>
+                      </div>
+                    ) : punchOutOpenInfo.state === "none" ? (
+                      <div className="rounded-xl px-3 py-2 bg-amber-500/15 border border-amber-400/40 text-xs font-bold text-amber-900 dark:text-amber-200">
+                        {punchOutOpenInfo.fullName} ({punchOutOpenInfo.spNumber}
+                        ): {punchOutOpenInfo.message}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Your shift is automatically loaded from your open Duty
+                        IN record and cannot be changed during Duty OUT.
+                      </p>
+                    )}
+                  </div>
+
                   {/* Option 1: Enter SP Number */}
                   <form
                     onSubmit={handleLookupDutyOut}
@@ -1403,13 +1693,17 @@ export default function DutyManagementSystem() {
         )}
 
         {/* ----------------------------------------------------------------- */}
-        {/* 5. ADMIN LOGIN                                                    */}
+        {/* 5. ADMIN LOGIN & SECURE PASSWORD RESET                            */}
         {/* ----------------------------------------------------------------- */}
         {screen === "ADMIN_LOGIN" && (
           <div className="lg-page-enter max-w-md mx-auto space-y-4">
             <button
               type="button"
-              onClick={() => setScreen("LANDING")}
+              onClick={() => {
+                setAdminForgotMode(false);
+                setAdminResetSentMsg(null);
+                setScreen("LANDING");
+              }}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full lg-btn-glass text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
@@ -1418,49 +1712,118 @@ export default function DutyManagementSystem() {
             <LiquidGlassCard className="rounded-[2rem] p-6 sm:p-7 space-y-5">
               <div className="flex items-center gap-3.5">
                 <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#0b1630] via-blue-700 to-violet-600 text-white flex items-center justify-center shadow-lg border border-cyan-300/35">
-                  <Shield className="w-5 h-5 lg-icon-glow" />
+                  {adminForgotMode ? (
+                    <Mail className="w-5 h-5 lg-icon-glow" />
+                  ) : (
+                    <Shield className="w-5 h-5 lg-icon-glow" />
+                  )}
                 </div>
                 <div>
                   <h2 className="text-lg font-black tracking-tight">
-                    Administrator Login
+                    {adminForgotMode
+                      ? "Admin Password Reset"
+                      : "Administrator Login"}
                   </h2>
                   <p className="text-xs text-slate-600 dark:text-slate-300/80">
-                    Authorized duty controllers only
+                    {adminForgotMode
+                      ? "Enter your registered Admin email to receive a reset link"
+                      : "Authorized duty controllers only"}
                   </p>
                 </div>
               </div>
 
-              <form onSubmit={handleAdminLogin} className="space-y-3.5">
-                <input
-                  type="text"
-                  required
-                  value={adminLogin.username}
-                  onChange={(e) =>
-                    setAdminLogin({
-                      ...adminLogin,
-                      username: e.target.value.toUpperCase(),
-                    })
-                  }
-                  placeholder="Admin Username"
-                  className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
-                />
-                <input
-                  type="password"
-                  required
-                  value={adminLogin.password}
-                  onChange={(e) =>
-                    setAdminLogin({ ...adminLogin, password: e.target.value })
-                  }
-                  placeholder="Admin Password"
-                  className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
-                />
-                <button
-                  type="submit"
-                  className="w-full py-3.5 rounded-2xl lg-btn lg-btn-navy font-extrabold text-sm cursor-pointer"
-                >
-                  Sign In as Administrator
-                </button>
-              </form>
+              {!adminForgotMode ? (
+                <div className="space-y-3.5">
+                  <form onSubmit={handleAdminLogin} className="space-y-3.5">
+                    <input
+                      type="text"
+                      required
+                      value={adminLogin.username}
+                      onChange={(e) =>
+                        setAdminLogin({
+                          ...adminLogin,
+                          username: e.target.value.toUpperCase(),
+                        })
+                      }
+                      placeholder="Admin Username"
+                      className="w-full rounded-2xl px-4 py-3 text-sm font-mono uppercase lg-input text-slate-900 dark:text-white"
+                    />
+                    <input
+                      type="password"
+                      required
+                      value={adminLogin.password}
+                      onChange={(e) =>
+                        setAdminLogin({
+                          ...adminLogin,
+                          password: e.target.value,
+                        })
+                      }
+                      placeholder="Admin Password"
+                      className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      className="w-full py-3.5 rounded-2xl lg-btn lg-btn-navy font-extrabold text-sm cursor-pointer"
+                    >
+                      Sign In as Administrator
+                    </button>
+                  </form>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminResetSentMsg(null);
+                      setAdminForgotMode(true);
+                    }}
+                    className="w-full text-xs font-bold text-blue-600 dark:text-cyan-300 hover:underline cursor-pointer"
+                  >
+                    Forgot Password?
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3.5">
+                  {adminResetSentMsg && (
+                    <div className="p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-400/45 text-emerald-900 dark:text-emerald-200 text-xs font-bold flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                      <span>{adminResetSentMsg}</span>
+                    </div>
+                  )}
+                  <form onSubmit={handleAdminForgotSubmit} className="space-y-3.5">
+                    <input
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={adminResetEmail}
+                      onChange={(e) => setAdminResetEmail(e.target.value)}
+                      placeholder="Registered Admin Email Address"
+                      className="w-full rounded-2xl px-4 py-3 text-sm lg-input text-slate-900 dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={adminResetBusy || !adminResetEmail.trim()}
+                      className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      {adminResetBusy ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Sending Reset Link...</span>
+                        </>
+                      ) : (
+                        <span>Send Reset Link</span>
+                      )}
+                    </button>
+                  </form>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminForgotMode(false);
+                      setAdminResetSentMsg(null);
+                    }}
+                    className="w-full text-xs font-bold text-slate-500 dark:text-slate-400 hover:underline cursor-pointer"
+                  >
+                    Back to Admin Login
+                  </button>
+                </div>
+              )}
             </LiquidGlassCard>
           </div>
         )}
@@ -1755,11 +2118,25 @@ export default function DutyManagementSystem() {
                                 {r.dutyInTime}
                               </td>
                               <td className="py-2 pr-3 font-mono">
-                                {r.dutyOutTime}
-                                {r.isAutoPunchOut && (
-                                  <span className="ml-1 px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-800 dark:text-cyan-200 text-[9px] font-extrabold">
-                                    AUTO PUNCH OUT
+                                {r.shiftCode === "OFF" ||
+                                r.shiftCode === "LEAVE" ? (
+                                  <span>{r.dutyOutTime || "--"}</span>
+                                ) : r.isDutyOutPending ||
+                                  !r.dutyOutTime ||
+                                  r.dutyOutTime.trim().toUpperCase() ===
+                                    "PENDING" ? (
+                                  <span className="font-extrabold text-red-600 dark:text-red-400">
+                                    PENDING
                                   </span>
+                                ) : r.isAutoPunchOut ? (
+                                  <span>
+                                    {r.dutyOutTime}{" "}
+                                    <span className="ml-0.5 px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-800 dark:text-cyan-200 text-[9px] font-extrabold">
+                                      AUTO
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span>{r.dutyOutTime}</span>
                                 )}
                               </td>
                               <td className="py-2">
@@ -1867,8 +2244,15 @@ export default function DutyManagementSystem() {
               <p className="text-xs font-mono text-blue-600 dark:text-cyan-300">
                 {punchInConfirm.spNumber} · {punchInConfirm.department}
               </p>
+              <div className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-500/15 border border-blue-400/40 text-xs font-extrabold text-blue-800 dark:text-cyan-200">
+                <Clock className="w-3.5 h-3.5" />
+                <span>
+                  Shift {punchInConfirm.shiftCode} ·{" "}
+                  {punchInConfirm.scheduledTiming}
+                </span>
+              </div>
               {punchInConfirm.skillMatrix && (
-                <p className="text-[11px] font-bold text-slate-500 dark:text-slate-300 mt-1">
+                <p className="text-[11px] font-bold text-slate-500 dark:text-slate-300 mt-1.5">
                   Skill Matrix: {punchInConfirm.skillMatrix}
                 </p>
               )}
@@ -1911,12 +2295,21 @@ export default function DutyManagementSystem() {
               <p className="text-xs font-mono text-blue-600 dark:text-cyan-300">
                 {punchOutConfirm.spNumber} · {punchOutConfirm.department}
               </p>
-              {punchOutConfirm.openInTime && (
-                <p className="text-xs text-slate-600 dark:text-slate-300 mt-2">
-                  Active Shift {punchOutConfirm.openShift} · Punched IN at{" "}
-                  <strong>{punchOutConfirm.openInTime}</strong>
+              <div className="mt-2.5 p-2.5 rounded-2xl bg-teal-500/15 border border-teal-400/40 space-y-1">
+                <div className="inline-flex items-center gap-1.5 text-xs font-extrabold text-teal-800 dark:text-teal-200">
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>
+                    Shift {punchOutConfirm.openShift} (
+                    {punchOutConfirm.openScheduledTiming})
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Attendance Start:{" "}
+                  <strong className="font-mono">
+                    {punchOutConfirm.openInTime}
+                  </strong>
                 </p>
-              )}
+              </div>
             </div>
             <div className="flex gap-2.5 pt-2">
               <button

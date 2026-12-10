@@ -161,7 +161,6 @@ export default function AdminConsole({
     phoneNumber: "",
     uanNumber: "",
     esicNumber: "",
-    defaultShift: "A",
   });
 
   const [editingEmp, setEditingEmp] = useState<AdminEmployee | null>(null);
@@ -172,7 +171,6 @@ export default function AdminConsole({
     phoneNumber: "",
     uanNumber: "",
     esicNumber: "",
-    defaultShift: "A",
     accountStatus: "",
     resetPassword: "",
   });
@@ -1295,18 +1293,6 @@ export default function AdminConsole({
                   }
                   className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
-                <select
-                  value={newEmp.defaultShift}
-                  onChange={(e) =>
-                    setNewEmp({ ...newEmp, defaultShift: e.target.value })
-                  }
-                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
-                >
-                  <option value="A">Shift A (06:00–14:00)</option>
-                  <option value="B">Shift B (14:00–22:00)</option>
-                  <option value="C">Shift C (22:00–06:00)</option>
-                  <option value="G">Shift G (09:00–17:00)</option>
-                </select>
                 <input
                   type="text"
                   placeholder="UAN Number (optional)"
@@ -1323,7 +1309,7 @@ export default function AdminConsole({
                   onChange={(e) =>
                     setNewEmp({ ...newEmp, esicNumber: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
+                  className="rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white sm:col-span-2"
                 />
               </div>
               <button
@@ -1343,7 +1329,6 @@ export default function AdminConsole({
                       phoneNumber: "",
                       uanNumber: "",
                       esicNumber: "",
-                      defaultShift: "A",
                     });
                   }
                 }}
@@ -1512,7 +1497,6 @@ export default function AdminConsole({
                               phoneNumber: emp.registeredPhone || "",
                               uanNumber: emp.uanNumber || "",
                               esicNumber: emp.esicNumber || "",
-                              defaultShift: emp.defaultShift,
                               accountStatus: emp.accountStatus,
                               resetPassword: "",
                             });
@@ -1677,25 +1661,13 @@ export default function AdminConsole({
                   className="rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <select
-                  value={editForm.defaultShift}
-                  onChange={(e) =>
-                    setEditForm({ ...editForm, defaultShift: e.target.value })
-                  }
-                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
-                >
-                  <option value="A">Shift A</option>
-                  <option value="B">Shift B</option>
-                  <option value="C">Shift C</option>
-                  <option value="G">Shift G</option>
-                </select>
+              <div>
                 <select
                   value={editForm.accountStatus}
                   onChange={(e) =>
                     setEditForm({ ...editForm, accountStatus: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
+                  className="w-full rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 >
                   <option value="ACTIVE">ACTIVE</option>
                   <option value="PENDING_APPROVAL">PENDING_APPROVAL</option>

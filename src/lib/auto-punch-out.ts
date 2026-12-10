@@ -1,5 +1,10 @@
 import { db } from "@/db";
-import { auditLogs, dutyEntries, scheduleExecutions } from "@/db/schema";
+import {
+  approvedAttendance,
+  auditLogs,
+  dutyEntries,
+  scheduleExecutions,
+} from "@/db/schema";
 import { getNowIST } from "@/lib/duty-utils";
 import { and, eq, isNotNull, ne, or, isNull } from "drizzle-orm";
 
@@ -143,7 +148,8 @@ export async function processOverdueAutoPunchOuts(options?: {
         .where(
           and(
             eq(dutyEntries.id, entry.id),
-            or(isNull(dutyEntries.dutyOutTime), eq(dutyEntries.dutyOutTime, ""))
+            or(isNull(dutyEntries.dutyOutTime), eq(dutyEntries.dutyOutTime, "")),
+            isNull(dutyEntries.actualPunchOutAt)
           )
         )
         .returning({ id: dutyEntries.id });
@@ -151,6 +157,25 @@ export async function processOverdueAutoPunchOuts(options?: {
       if (updatedRows.length === 0) {
         return;
       }
+
+      // If Admin already approved this entry while Duty OUT was still PENDING,
+      // sync the approved_attendance row without ever overwriting a genuine manual OUT punch.
+      await tx
+        .update(approvedAttendance)
+        .set({
+          dutyOutTime: scheduled.displayEndTime,
+          isAutoPunchOut: true,
+        })
+        .where(
+          and(
+            eq(approvedAttendance.dutyEntryId, entry.id),
+            isNull(approvedAttendance.actualPunchOutAt),
+            or(
+              eq(approvedAttendance.dutyOutTime, "PENDING"),
+              eq(approvedAttendance.dutyOutTime, "")
+            )
+          )
+        );
 
       closedEntryIds.push(entry.id);
 

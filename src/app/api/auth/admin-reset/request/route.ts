@@ -1,0 +1,174 @@
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { adminPasswordResetTokens, adminUsers, auditLogs } from "@/db/schema";
+import { ensureAdminBootstrapped } from "@/lib/bootstrap";
+import {
+  ADMIN_RESET_TOKEN_TTL_MS,
+  DEFAULT_ADMIN_RESET_EMAIL,
+  generateAdminResetToken,
+  getClientIp,
+  resolvePublicOrigin,
+} from "@/lib/admin-reset";
+import { getNowIST } from "@/lib/duty-utils";
+import {
+  isEmailTransportConfigured,
+  sendAdminPasswordResetEmail,
+} from "@/lib/email";
+import { and, eq, isNull, sql } from "drizzle-orm";
+
+export const dynamic = "force-dynamic";
+export const preferredRegion = "sin1";
+
+const RATE_WINDOW_MS = 15 * 60_000;
+const RATE_MAX = 5;
+const resetRateBuckets = new Map<string, number[]>();
+
+function isResetRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const recent = (resetRateBuckets.get(ip) || []).filter(
+    (ts) => now - ts < RATE_WINDOW_MS
+  );
+  if (recent.length >= RATE_MAX) {
+    resetRateBuckets.set(ip, recent);
+    return true;
+  }
+  recent.push(now);
+  resetRateBuckets.set(ip, recent);
+  return false;
+}
+
+const GENERIC_SUCCESS_MESSAGE =
+  "If that email address matches a registered administrator account, a secure password reset link has been sent. Please check your inbox.";
+
+export async function POST(req: NextRequest) {
+  try {
+    const ip = getClientIp(req);
+    if (isResetRateLimited(ip)) {
+      return NextResponse.json(
+        {
+          error:
+            "Too many password reset requests. Please wait 15 minutes and try again.",
+        },
+        { status: 429 }
+      );
+    }
+
+    const body = await req.json();
+    const rawEmail = String(body.email || "").trim().toLowerCase();
+
+    if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      return NextResponse.json(
+        { error: "Please enter a valid email address." },
+        { status: 400 }
+      );
+    }
+
+    // Check email delivery config BEFORE querying admin records (no account enumeration)
+    if (!isEmailTransportConfigured()) {
+      console.error(
+        "[Admin Reset Request] Email provider not configured. Set RESEND_API_KEY or SMTP_USER + SMTP_PASS in Vercel Environment Variables."
+      );
+      return NextResponse.json(
+        {
+          error:
+            "Password reset email delivery is not configured on the server yet. Please configure the email provider environment variables.",
+        },
+        { status: 503 }
+      );
+    }
+
+    await ensureAdminBootstrapped();
+
+    const configuredFallbackEmail = (
+      process.env.ADMIN_RESET_EMAIL?.trim() || DEFAULT_ADMIN_RESET_EMAIL
+    ).toLowerCase();
+
+    // Match registered admin email case-insensitively
+    let [admin] = await db
+      .select()
+      .from(adminUsers)
+      .where(sql`LOWER(${adminUsers.email}) = ${rawEmail}`)
+      .limit(1);
+
+    // Backward-compatible fallback if primary admin row existed before email column was populated
+    if (!admin && rawEmail === configuredFallbackEmail) {
+      const [primaryAdmin] = await db
+        .select()
+        .from(adminUsers)
+        .orderBy(adminUsers.id)
+        .limit(1);
+      if (primaryAdmin && (!primaryAdmin.email || !primaryAdmin.email.trim())) {
+        admin = primaryAdmin;
+      }
+    }
+
+    // Never reveal whether the email matched an account
+    if (!admin) {
+      return NextResponse.json({
+        success: true,
+        message: GENERIC_SUCCESS_MESSAGE,
+      });
+    }
+
+    const targetEmail = (admin.email || configuredFallbackEmail).trim();
+    const { rawToken, tokenHash } = generateAdminResetToken();
+    const expiresAt = new Date(Date.now() + ADMIN_RESET_TOKEN_TTL_MS);
+    const nowIst = getNowIST();
+
+    await db.transaction(async (tx) => {
+      // Invalidate any previously issued unused tokens for this admin
+      await tx
+        .update(adminPasswordResetTokens)
+        .set({ usedAt: new Date() })
+        .where(
+          and(
+            eq(adminPasswordResetTokens.adminUserId, admin.id),
+            isNull(adminPasswordResetTokens.usedAt)
+          )
+        );
+
+      await tx.insert(adminPasswordResetTokens).values({
+        adminUserId: admin.id,
+        tokenHash,
+        expiresAt,
+        requestedIp: ip.slice(0, 120),
+      });
+
+      await tx.insert(auditLogs).values({
+        actorRole: "ADMIN",
+        actorIdentifier: admin.username,
+        actionType: "ADMIN_PASSWORD_RESET_REQUESTED",
+        targetEntity: "admin_users",
+        targetIdentifier: admin.username,
+        afterSnapshot: JSON.stringify({
+          expiresAt: expiresAt.toISOString(),
+        }),
+        ipOrDevice: ip.slice(0, 120),
+        timestampIst: nowIst.isoIst,
+      });
+    });
+
+    const origin = resolvePublicOrigin(req);
+    const resetUrl = `${origin}/admin/reset-password?token=${encodeURIComponent(
+      rawToken
+    )}`;
+
+    await sendAdminPasswordResetEmail({
+      to: targetEmail,
+      adminName: admin.fullName,
+      resetUrl,
+      expiresMinutes: 30,
+    });
+
+    return NextResponse.json({
+      success: true,
+      message: GENERIC_SUCCESS_MESSAGE,
+    });
+  } catch (error) {
+    console.error("[Admin Reset Request] Error:", error);
+    return NextResponse.json(
+      { error: "Unable to process password reset request right now." },
+      { status: 500 }
+    );
+  }
+}

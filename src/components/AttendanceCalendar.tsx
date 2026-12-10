@@ -5,8 +5,10 @@ import React from "react";
 export interface CalendarAttendanceItem {
   dutyDate: string; // YYYY-MM-DD
   shiftCode: string; // A | B | C | G | OFF | LEAVE
-  dutyInTime: string;
+  dutyInTime: string; // Effective attendance start time (Later of Actual IN, Shift Start)
+  actualPunchInTime?: string | null; // Audit actual punch-in time
   dutyOutTime: string;
+  isDutyOutPending?: boolean;
   attendanceStatus: string; // Present | OFF | Leave | Pending Approval
   approvalStatus?: string;
   isAutoPunchOut?: boolean;
@@ -73,6 +75,12 @@ const SHIFT_THEME: Record<
 
 const WORK_SHIFTS = new Set(["A", "B", "C", "G"]);
 
+function isOutPending(item: CalendarAttendanceItem): boolean {
+  if (item.isDutyOutPending) return true;
+  const raw = (item.dutyOutTime || "").trim().toUpperCase();
+  return !raw || raw === "PENDING" || raw === "PENDING OUT";
+}
+
 export default function AttendanceCalendar({
   year,
   month,
@@ -106,14 +114,6 @@ export default function AttendanceCalendar({
   ];
   while (cells.length % 7 !== 0) cells.push(null);
 
-  const compactTime = (t: string) => {
-    if (!t || t === "----" || t === "------") return "--";
-    if (t.toLowerCase().includes("pending")) return "PEND";
-    return t
-      .replace(/^0/, "")
-      .replace(/\s+(AM|PM)$/i, (_m, p: string) => p[0].toUpperCase());
-  };
-
   return (
     <div className="w-full">
       <div
@@ -144,15 +144,16 @@ export default function AttendanceCalendar({
           const code = item ? item.shiftCode.toUpperCase() : "";
           const style = SHIFT_THEME[code];
           const isWork = WORK_SHIFTS.has(code);
-          const isPending = item?.approvalStatus === "PENDING";
-          const isAutoOut = Boolean(item?.isAutoPunchOut);
+          const isPendingApproval = item?.approvalStatus === "PENDING";
+          const outPending = item ? isOutPending(item) : false;
+          const isAutoOut = Boolean(item?.isAutoPunchOut) && !outPending;
           const isFuture = todayDate ? dateStr > todayDate : false;
           const isSelected = selectable && selectedDate === dateStr;
           const isOff = code === "OFF";
           const isLeave = code === "LEAVE";
 
           const cellBgClass = item
-            ? isPending
+            ? isPendingApproval
               ? "border-l-4 border-l-amber-400 bg-amber-500/10 dark:bg-amber-500/14 border-amber-400/50"
               : style
                 ? `border-l-4 ${style.border} ${style.bg}`
@@ -161,11 +162,11 @@ export default function AttendanceCalendar({
 
           const baseClasses = [
             compact
-              ? "min-h-[38px] sm:min-h-[52px] rounded-xl border p-1 sm:p-1.5"
-              : "min-h-[48px] sm:min-h-[64px] rounded-2xl border p-1 sm:p-2",
+              ? "min-h-[42px] sm:min-h-[56px] rounded-xl border p-1 sm:p-1.5"
+              : "min-h-[52px] sm:min-h-[68px] rounded-2xl border p-1 sm:p-2",
             "flex flex-col justify-between text-left transition-all duration-200 overflow-hidden shadow-[inset_0_1px_0_rgba(255,255,255,0.25)]",
             cellBgClass,
-            isPending ? "ring-1 ring-amber-400/80" : "",
+            isPendingApproval ? "ring-1 ring-amber-400/80" : "",
             isSelected
               ? "ring-2 ring-cyan-400 border-cyan-400 shadow-[0_0_20px_-4px_rgba(6,182,212,0.55)]"
               : "",
@@ -176,8 +177,20 @@ export default function AttendanceCalendar({
             .filter(Boolean)
             .join(" ");
 
+          const outDisplayText = item
+            ? outPending
+              ? "PENDING"
+              : isAutoOut
+                ? `${item.dutyOutTime} AUTO`
+                : item.dutyOutTime
+            : "";
+
           const tooltipText = item
-            ? `${dateStr} · Shift ${code} · IN: ${item.dutyInTime} · OUT: ${item.dutyOutTime} · ${item.attendanceStatus}${isAutoOut ? " (AUTO PUNCH OUT)" : ""}`
+            ? `${dateStr} · Shift ${code} · Attendance Start: ${item.dutyInTime}${
+                item.actualPunchInTime && item.actualPunchInTime !== item.dutyInTime
+                  ? ` (Actual IN: ${item.actualPunchInTime})`
+                  : ""
+              } · OUT: ${outDisplayText}${isAutoOut ? " (AUTO PUNCH OUT)" : ""} · ${item.attendanceStatus}`
             : dateStr;
 
           const inner = (
@@ -193,7 +206,7 @@ export default function AttendanceCalendar({
                       ? "text-red-700 dark:text-red-300"
                       : isLeave
                         ? "text-amber-700 dark:text-amber-300"
-                        : isWork && !isPending
+                        : isWork && !isPendingApproval
                           ? "text-emerald-800 dark:text-emerald-200"
                           : isFuture && !item
                             ? "text-slate-400/60 dark:text-slate-600"
@@ -204,7 +217,7 @@ export default function AttendanceCalendar({
                 </span>
                 {item && style && (
                   <div className="flex items-center gap-0.5 shrink-0">
-                    {isPending && (
+                    {isPendingApproval && (
                       <span
                         title="Pending Admin Approval"
                         className="px-1 py-0.5 rounded bg-amber-400 text-slate-950 text-[7px] font-black leading-none"
@@ -223,28 +236,27 @@ export default function AttendanceCalendar({
 
               {item && style ? (
                 isWork ? (
-                  <div className={compact ? "mt-0.5 leading-none" : "mt-0.5 space-y-0.5"}>
-                    <div className="hidden md:block font-mono text-[9.5px] leading-tight text-slate-800 dark:text-emerald-100 truncate">
-                      IN {item.dutyInTime}
+                  /* Strictly two vertical rows: Row 1 = Effective IN time, Row 2 = Actual OUT / AUTO / red PENDING */
+                  <div className="mt-0.5 flex flex-col gap-0.5 leading-tight">
+                    <div className="font-mono text-[7px] sm:text-[9.5px] font-bold text-slate-800 dark:text-emerald-100 truncate">
+                      {item.dutyInTime}
                     </div>
-                    <div className="hidden md:flex items-center gap-1 font-mono text-[9.5px] leading-tight text-slate-600 dark:text-emerald-200/80 truncate">
-                      <span className="truncate">OUT {item.dutyOutTime}</span>
-                      {isAutoOut && (
-                        <span
-                          title="AUTO PUNCH OUT"
-                          className="px-1 rounded bg-sky-500/20 text-sky-700 dark:text-cyan-200 text-[7.5px] font-extrabold shrink-0"
-                        >
-                          AUTO
-                        </span>
-                      )}
-                    </div>
-                    <div className="md:hidden font-mono text-[7.5px] leading-[1.15] text-slate-800 dark:text-emerald-100 truncate">
-                      {compactTime(item.dutyInTime)}
-                    </div>
-                    <div className="md:hidden font-mono text-[7.5px] leading-[1.15] text-slate-600 dark:text-emerald-200/80 truncate">
-                      {compactTime(item.dutyOutTime)}
-                      {isAutoOut ? "*" : ""}
-                    </div>
+                    {outPending ? (
+                      <div className="font-mono text-[7px] sm:text-[9.5px] font-black text-red-600 dark:text-red-400 tracking-tight truncate">
+                        PENDING
+                      </div>
+                    ) : isAutoOut ? (
+                      <div
+                        title="AUTO PUNCH OUT"
+                        className="font-mono text-[6.5px] sm:text-[9px] font-extrabold text-sky-700 dark:text-cyan-300 truncate"
+                      >
+                        {item.dutyOutTime} AUTO
+                      </div>
+                    ) : (
+                      <div className="font-mono text-[7px] sm:text-[9.5px] text-slate-600 dark:text-emerald-200/85 truncate">
+                        {item.dutyOutTime}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div
@@ -296,8 +308,8 @@ export default function AttendanceCalendar({
           { code: "PRESENT", label: "Present (A/B/C/G)", cls: "bg-emerald-500" },
           { code: "OFF", label: "OFF (Red)", cls: "bg-red-600" },
           { code: "LEAVE", label: "Leave", cls: "bg-amber-500" },
-          { code: "PENDING", label: "Pending (P)", cls: "bg-amber-400 ring-1 ring-amber-600" },
-          { code: "AUTO", label: "AUTO OUT (*)", cls: "bg-cyan-500" },
+          { code: "PENDING", label: "PENDING OUT (Red)", cls: "bg-red-500 ring-1 ring-red-700" },
+          { code: "AUTO", label: "AUTO OUT", cls: "bg-cyan-500" },
         ].map((l) => (
           <span
             key={l.code}

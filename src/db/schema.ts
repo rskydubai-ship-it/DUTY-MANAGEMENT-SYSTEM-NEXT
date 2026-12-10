@@ -115,12 +115,17 @@ export const dutyEntries = pgTable(
     dutyDate: text("duty_date").notNull(), // YYYY-MM-DD in Asia/Kolkata
     shiftCode: text("shift_code").notNull(), // A | B | C | G | OFF | LEAVE
     scheduledTiming: text("scheduled_timing").notNull(),
-    dutyInTime: text("duty_in_time"),
-    dutyInTimestamp: text("duty_in_timestamp"),
+    scheduledStartTime: text("scheduled_start_time"),
+    scheduledEndTime: text("scheduled_end_time"),
+    dutyInTime: text("duty_in_time"), // Effective attendance start display (Later of Actual IN, Shift Start)
+    dutyInTimestamp: text("duty_in_timestamp"), // Actual punch-in IST display string (audit)
+    actualPunchInAt: timestamp("actual_punch_in_at", { withTimezone: true }),
+    attendanceStartAt: timestamp("attendance_start_at", { withTimezone: true }),
     dutyInMethod: text("duty_in_method"), // FACE_RECOGNITION | SP_NUMBER_PUNCH | ADMIN_ENTRY
     dutyInFaceScore: text("duty_in_face_score"),
     dutyOutTime: text("duty_out_time"),
     dutyOutTimestamp: text("duty_out_timestamp"),
+    actualPunchOutAt: timestamp("actual_punch_out_at", { withTimezone: true }),
     dutyOutMethod: text("duty_out_method"), // FACE_RECOGNITION | SP_NUMBER_PUNCH | AUTO_PUNCH_OUT | ADMIN_ENTRY
     dutyOutFaceScore: text("duty_out_face_score"),
     isAutoPunchOut: boolean("is_auto_punch_out").notNull().default(false),
@@ -156,8 +161,11 @@ export const approvedAttendance = pgTable(
     dayOfWeek: text("day_of_week").notNull(),
     shiftCode: text("shift_code").notNull(), // A | B | C | G | OFF | LEAVE
     scheduledTiming: text("scheduled_timing").notNull(),
-    dutyInTime: text("duty_in_time").notNull(),
+    dutyInTime: text("duty_in_time").notNull(), // Effective attendance start time
     dutyOutTime: text("duty_out_time").notNull(),
+    actualPunchInAt: timestamp("actual_punch_in_at", { withTimezone: true }),
+    attendanceStartAt: timestamp("attendance_start_at", { withTimezone: true }),
+    actualPunchOutAt: timestamp("actual_punch_out_at", { withTimezone: true }),
     isOvernightShift: boolean("is_overnight_shift").notNull().default(false),
     isAutoPunchOut: boolean("is_auto_punch_out").notNull().default(false),
     attendanceStatus: text("attendance_status").notNull(), // Present | OFF | Leave
@@ -249,6 +257,7 @@ export const adminUsers = pgTable(
     id: serial("id").primaryKey(),
     username: text("username").notNull().unique(),
     fullName: text("full_name").notNull(),
+    email: text("email"),
     role: text("role").notNull().default("CHIEF_DUTY_CONTROLLER"),
     passwordHash: text("password_hash").notNull(),
     employeeId: integer("employee_id").references(() => employees.id, {
@@ -586,5 +595,30 @@ export const scheduleExecutions = pgTable(
   },
   (table) => [
     uniqueIndex("schedule_executions_exec_id_idx").on(table.executionId),
+  ]
+);
+
+// 18. AdminPasswordResetTokens (Hashed, single-use, time-limited Admin reset tokens)
+export const adminPasswordResetTokens = pgTable(
+  "admin_password_reset_tokens",
+  {
+    id: serial("id").primaryKey(),
+    adminUserId: integer("admin_user_id")
+      .notNull()
+      .references(() => adminUsers.id, { onDelete: "cascade" }),
+    tokenHash: text("token_hash").notNull().unique(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    requestedIp: text("requested_ip"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("admin_reset_tokens_hash_uniq").on(table.tokenHash),
+    index("admin_reset_tokens_admin_idx").on(
+      table.adminUserId,
+      table.expiresAt
+    ),
   ]
 );

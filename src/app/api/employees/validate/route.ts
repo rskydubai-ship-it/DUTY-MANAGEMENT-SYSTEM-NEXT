@@ -38,12 +38,17 @@ function mapDutyEntryRow(row: Record<string, unknown> | null) {
     dutyDate: row.duty_date,
     shiftCode: row.shift_code,
     scheduledTiming: row.scheduled_timing,
+    scheduledStartTime: row.scheduled_start_time ?? null,
+    scheduledEndTime: row.scheduled_end_time ?? null,
     dutyInTime: row.duty_in_time,
     dutyInTimestamp: row.duty_in_timestamp,
+    actualPunchInAt: row.actual_punch_in_at ?? null,
+    attendanceStartAt: row.attendance_start_at ?? null,
     dutyInMethod: row.duty_in_method,
     dutyInFaceScore: row.duty_in_face_score,
     dutyOutTime: row.duty_out_time,
     dutyOutTimestamp: row.duty_out_timestamp,
+    actualPunchOutAt: row.actual_punch_out_at ?? null,
     dutyOutMethod: row.duty_out_method,
     dutyOutFaceScore: row.duty_out_face_score,
     isAutoPunchOut: Boolean(row.is_auto_punch_out),
@@ -96,9 +101,11 @@ export async function GET(req: NextRequest) {
           SELECT row_to_json(de_open)
           FROM (
             SELECT id, sp_number, employee_id, employee_name, duty_date, shift_code,
-                   scheduled_timing, duty_in_time, duty_in_timestamp, duty_in_method,
-                   duty_in_face_score, duty_out_time, duty_out_timestamp, duty_out_method,
-                   duty_out_face_score, is_auto_punch_out, approval_status, approved_by, approved_at,
+                   scheduled_timing, scheduled_start_time, scheduled_end_time,
+                   duty_in_time, duty_in_timestamp, actual_punch_in_at, attendance_start_at,
+                   duty_in_method, duty_in_face_score, duty_out_time, duty_out_timestamp,
+                   actual_punch_out_at, duty_out_method, duty_out_face_score,
+                   is_auto_punch_out, approval_status, approved_by, approved_at,
                    rejection_reason, remarks
             FROM duty_entries
             WHERE sp_number = e.sp_number
@@ -114,9 +121,11 @@ export async function GET(req: NextRequest) {
           SELECT row_to_json(de_today)
           FROM (
             SELECT id, sp_number, employee_id, employee_name, duty_date, shift_code,
-                   scheduled_timing, duty_in_time, duty_in_timestamp, duty_in_method,
-                   duty_in_face_score, duty_out_time, duty_out_timestamp, duty_out_method,
-                   duty_out_face_score, is_auto_punch_out, approval_status, approved_by, approved_at,
+                   scheduled_timing, scheduled_start_time, scheduled_end_time,
+                   duty_in_time, duty_in_timestamp, actual_punch_in_at, attendance_start_at,
+                   duty_in_method, duty_in_face_score, duty_out_time, duty_out_timestamp,
+                   actual_punch_out_at, duty_out_method, duty_out_face_score,
+                   is_auto_punch_out, approval_status, approved_by, approved_at,
                    rejection_reason, remarks
             FROM duty_entries
             WHERE sp_number = e.sp_number

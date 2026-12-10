@@ -349,9 +349,7 @@ export async function POST(req: NextRequest) {
           ? "----"
           : shiftCode === "LEAVE"
             ? "------"
-            : shiftCode === "C"
-              ? "06:00 AM"
-              : "02:00 PM");
+            : "PENDING");
 
       const attendanceStatus =
         shiftCode === "OFF"
@@ -376,7 +374,10 @@ export async function POST(req: NextRequest) {
             shiftCode,
             scheduledTiming,
             dutyInTime,
-            dutyOutTime,
+            // Preserve NULL on duty_entries while Duty OUT is still pending so
+            // open-entry lookup, manual Duty OUT, and server-side Auto Duty OUT
+            // all recognize the shift as still open.
+            dutyOutTime: dutyOutTime === "PENDING" ? null : dutyOutTime,
             isAutoPunchOut: preserveAutoPunchOut,
             approvalStatus: "APPROVED",
             approvedBy: adminUsername,
@@ -400,6 +401,9 @@ export async function POST(req: NextRequest) {
             scheduledTiming,
             dutyInTime,
             dutyOutTime,
+            actualPunchInAt: entry.actualPunchInAt ?? null,
+            attendanceStartAt: entry.attendanceStartAt ?? null,
+            actualPunchOutAt: entry.actualPunchOutAt ?? null,
             isOvernightShift: shiftCode === "C",
             isAutoPunchOut: preserveAutoPunchOut,
             attendanceStatus,
@@ -414,6 +418,9 @@ export async function POST(req: NextRequest) {
               scheduledTiming,
               dutyInTime,
               dutyOutTime,
+              actualPunchInAt: entry.actualPunchInAt ?? null,
+              attendanceStartAt: entry.attendanceStartAt ?? null,
+              actualPunchOutAt: entry.actualPunchOutAt ?? null,
               isOvernightShift: shiftCode === "C",
               isAutoPunchOut: preserveAutoPunchOut,
               attendanceStatus,
