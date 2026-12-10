@@ -16,6 +16,8 @@ interface FaceCaptureModalProps {
   mode: "REGISTER" | "DUTY_IN" | "DUTY_OUT";
   spNumber?: string;
   employeeName?: string;
+  submitting?: boolean;
+  verificationError?: string | null;
   onCaptureSuccess: (result: {
     photoDataUrl: string;
     faceDescriptor: string;
@@ -28,6 +30,8 @@ export default function FaceCaptureModal({
   mode,
   spNumber = "",
   employeeName = "",
+  submitting = false,
+  verificationError = null,
   onCaptureSuccess,
 }: FaceCaptureModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -241,6 +245,13 @@ export default function FaceCaptureModal({
             </div>
           )}
 
+          {verificationError && (
+            <div className="flex items-start gap-2.5 p-3 rounded-2xl bg-rose-500/15 border border-rose-400/45 text-rose-800 dark:text-rose-200 text-xs font-bold">
+              <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+              <p className="flex-1">{verificationError}</p>
+            </div>
+          )}
+
           <p className="text-[11px] text-center text-slate-600 dark:text-slate-300/80">
             {mode === "REGISTER"
               ? "Registration face capture is stored strictly for face verification and is never used as your Profile Photo (DP)."
@@ -251,20 +262,21 @@ export default function FaceCaptureModal({
             <button
               type="button"
               onClick={onClose}
-              className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl lg-btn-glass text-xs font-bold cursor-pointer"
+              disabled={submitting}
+              className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl lg-btn-glass text-xs font-bold cursor-pointer disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="button"
               onClick={handleCapture}
-              disabled={capturing || !cameraActive}
+              disabled={capturing || submitting || !cameraActive}
               className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
-              {capturing ? (
+              {capturing || submitting ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>Processing...</span>
+                  <span>{submitting ? "Verifying..." : "Processing..."}</span>
                 </>
               ) : (
                 <>

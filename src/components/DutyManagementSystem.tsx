@@ -101,6 +101,27 @@ function getShiftTimingLabel(code: string): string {
   return found ? found.timing : "";
 }
 
+const ALREADY_PUNCHED_IN_NOTICE =
+  "Already Registered! You have already punched in for this duty.";
+
+function isDuplicateDutyInResponse(
+  status: number,
+  payload: { alreadyPunchedIn?: boolean; code?: string; error?: string } | null | undefined
+): boolean {
+  if (!payload) return false;
+  if (payload.alreadyPunchedIn === true || payload.code === "ALREADY_PUNCHED_IN") {
+    return true;
+  }
+  if (
+    status === 409 &&
+    typeof payload.error === "string" &&
+    /already punched in|duplicate duty in/i.test(payload.error)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 interface DutyPortalData {
   employee: EmployeeProfile | null;
   safetyPass: SafetyPassData | null;
@@ -232,6 +253,10 @@ export default function DutyManagementSystem() {
     openDutyDate?: string;
   } | null>(null);
   const [punchBusy, setPunchBusy] = useState(false);
+  const [punchInConfirmError, setPunchInConfirmError] = useState<string | null>(
+    null
+  );
+  const [faceVerifyError, setFaceVerifyError] = useState<string | null>(null);
 
   // Refs for search cancellation, duplicate-call prevention, and stale-response protection
   const regAbortRef = useRef<AbortController | null>(null);
@@ -241,12 +266,55 @@ export default function DutyManagementSystem() {
   const punchOutAbortRef = useRef<AbortController | null>(null);
   const punchOutPreviewAbortRef = useRef<AbortController | null>(null);
   const portalAbortRef = useRef<AbortController | null>(null);
+  const postCloseNoticeTimerRef = useRef<number | null>(null);
 
   const showNotice = useCallback((type: "success" | "error", text: string) => {
     setNotice({ type, text });
     setTimeout(() => {
       setNotice((prev) => (prev?.text === text ? null : prev));
     }, 6000);
+  }, []);
+
+  const scheduleNoticeAfterModalClose = (
+    type: "success" | "error",
+    text: string
+  ) => {
+    if (postCloseNoticeTimerRef.current !== null) {
+      window.clearTimeout(postCloseNoticeTimerRef.current);
+      postCloseNoticeTimerRef.current = null;
+    }
+    const fire = () => {
+      postCloseNoticeTimerRef.current = null;
+      showNotice(type, text);
+    };
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      window.requestAnimationFrame(() => {
+        postCloseNoticeTimerRef.current = window.setTimeout(fire, 80);
+      });
+    } else {
+      setTimeout(fire, 80);
+    }
+  };
+
+  const closeDutyInAndShowAlreadyPunchedNotice = () => {
+    setPunchInConfirm(null);
+    setPunchInConfirmError(null);
+    setFaceModalMode(null);
+    setFaceVerifyError(null);
+    setPunchInSp("");
+    setPunchInShift("");
+    scheduleNoticeAfterModalClose("success", ALREADY_PUNCHED_IN_NOTICE);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (postCloseNoticeTimerRef.current !== null) {
+        window.clearTimeout(postCloseNoticeTimerRef.current);
+      }
+    };
   }, []);
 
   const navigateTo = useCallback(
@@ -709,6 +777,15 @@ export default function DutyManagementSystem() {
         showNotice("error", json.error || "Invalid SP Number.");
         return;
       }
+      if (
+        json.todayDutyEntry &&
+        json.todayDutyEntry.dutyInTime &&
+        json.todayDutyEntry.approvalStatus !== "REJECTED"
+      ) {
+        closeDutyInAndShowAlreadyPunchedNotice();
+        return;
+      }
+      setPunchInConfirmError(null);
       setPunchInConfirm({
         spNumber: json.employee.spNumber,
         fullName: json.employee.fullName,
@@ -728,8 +805,9 @@ export default function DutyManagementSystem() {
   };
 
   const handleConfirmDutyIn = async () => {
-    if (!punchInConfirm) return;
+    if (!punchInConfirm || punchBusy) return;
     setPunchBusy(true);
+    setPunchInConfirmError(null);
     try {
       const res = await fetch("/api/duty", {
         method: "POST",
@@ -742,13 +820,23 @@ export default function DutyManagementSystem() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Duty IN failed");
-      showNotice("success", json.message);
+      if (isDuplicateDutyInResponse(res.status, json)) {
+        closeDutyInAndShowAlreadyPunchedNotice();
+        return;
+      }
+      if (!res.ok) {
+        setPunchInConfirmError(json.error || "Duty IN failed.");
+        return;
+      }
       setPunchInConfirm(null);
+      setPunchInConfirmError(null);
       setPunchInSp("");
       setPunchInShift("");
+      scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
-      showNotice("error", err instanceof Error ? err.message : "Duty IN error");
+      setPunchInConfirmError(
+        err instanceof Error ? err.message : "Duty IN error."
+      );
     } finally {
       setPunchBusy(false);
     }
@@ -758,15 +846,14 @@ export default function DutyManagementSystem() {
     photoDataUrl: string;
     faceDescriptor: string;
   }) => {
-    setFaceModalMode(null);
     if (!punchInShift) {
-      showNotice(
-        "error",
+      setFaceVerifyError(
         "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before Duty IN."
       );
       return;
     }
     setPunchBusy(true);
+    setFaceVerifyError(null);
     try {
       const res = await fetch("/api/duty", {
         method: "POST",
@@ -780,12 +867,24 @@ export default function DutyManagementSystem() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Duty IN failed");
-      showNotice("success", json.message);
+      if (isDuplicateDutyInResponse(res.status, json)) {
+        closeDutyInAndShowAlreadyPunchedNotice();
+        return;
+      }
+      if (!res.ok) {
+        // Keep the Face Verification modal open on unrelated errors (e.g. face mismatch)
+        setFaceVerifyError(json.error || "Face verification failed.");
+        return;
+      }
+      setFaceModalMode(null);
+      setFaceVerifyError(null);
       setPunchInSp("");
       setPunchInShift("");
+      scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
-      showNotice("error", err instanceof Error ? err.message : "Duty IN error");
+      setFaceVerifyError(
+        err instanceof Error ? err.message : "Duty IN error."
+      );
     } finally {
       setPunchBusy(false);
     }
@@ -795,8 +894,8 @@ export default function DutyManagementSystem() {
     photoDataUrl: string;
     faceDescriptor: string;
   }) => {
-    setFaceModalMode(null);
     setPunchBusy(true);
+    setFaceVerifyError(null);
     try {
       const res = await fetch("/api/duty", {
         method: "POST",
@@ -809,12 +908,19 @@ export default function DutyManagementSystem() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Duty OUT failed");
-      showNotice("success", json.message);
+      if (!res.ok) {
+        setFaceVerifyError(json.error || "Duty OUT failed.");
+        return;
+      }
+      setFaceModalMode(null);
+      setFaceVerifyError(null);
       setPunchOutSp("");
       setPunchOutOpenInfo({ state: "idle" });
+      scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
-      showNotice("error", err instanceof Error ? err.message : "Duty OUT error");
+      setFaceVerifyError(
+        err instanceof Error ? err.message : "Duty OUT error."
+      );
     } finally {
       setPunchBusy(false);
     }
@@ -1013,8 +1119,10 @@ export default function DutyManagementSystem() {
 
       {/* Global Liquid Glass Toast Notice */}
       {notice && (
-        <div className="px-3 sm:px-6 pt-1">
+        <div className="sticky top-[68px] z-50 px-3 sm:px-6 pt-1">
           <div
+            role="status"
+            aria-live="polite"
             className={`lg-page-enter max-w-3xl mx-auto glass-card rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2.5 border ${
               notice.type === "success"
                 ? "border-teal-400/50 text-teal-900 dark:text-teal-200 bg-teal-500/15"
@@ -1270,6 +1378,7 @@ export default function DutyManagementSystem() {
                           );
                           return;
                         }
+                        setFaceVerifyError(null);
                         setFaceModalMode("DUTY_IN");
                       }}
                       className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
@@ -1361,7 +1470,10 @@ export default function DutyManagementSystem() {
                     <button
                       type="button"
                       disabled={punchBusy}
-                      onClick={() => setFaceModalMode("DUTY_OUT")}
+                      onClick={() => {
+                        setFaceVerifyError(null);
+                        setFaceModalMode("DUTY_OUT");
+                      }}
                       className="w-full py-3.5 rounded-2xl lg-btn lg-btn-teal font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                     >
                       <ScanFace className="w-5 h-5 lg-icon-glow" />
@@ -1560,7 +1672,10 @@ export default function DutyManagementSystem() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setFaceModalMode("REGISTER")}
+                    onClick={() => {
+                      setFaceVerifyError(null);
+                      setFaceModalMode("REGISTER");
+                    }}
                     className="px-4 py-2 rounded-xl lg-btn lg-btn-electric text-xs font-bold shrink-0 cursor-pointer"
                   >
                     {regForm.facePhotoData ? "Retake" : "Capture"}
@@ -2292,11 +2407,21 @@ export default function DutyManagementSystem() {
                 </p>
               )}
             </div>
+            {punchInConfirmError && (
+              <div className="p-3 rounded-2xl bg-rose-500/15 border border-rose-400/45 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-start gap-2 text-left">
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                <span className="flex-1">{punchInConfirmError}</span>
+              </div>
+            )}
             <div className="flex gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setPunchInConfirm(null)}
-                className="flex-1 py-2.5 rounded-2xl lg-btn-glass text-xs font-bold cursor-pointer"
+                disabled={punchBusy}
+                onClick={() => {
+                  setPunchInConfirmError(null);
+                  setPunchInConfirm(null);
+                }}
+                className="flex-1 py-2.5 rounded-2xl lg-btn-glass text-xs font-bold cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -2370,8 +2495,13 @@ export default function DutyManagementSystem() {
       {/* Face Capture / Verification Modal */}
       <FaceCaptureModal
         isOpen={Boolean(faceModalMode)}
-        onClose={() => setFaceModalMode(null)}
+        onClose={() => {
+          setFaceVerifyError(null);
+          setFaceModalMode(null);
+        }}
         mode={faceModalMode || "DUTY_IN"}
+        submitting={punchBusy}
+        verificationError={faceVerifyError}
         spNumber={
           faceModalMode === "REGISTER"
             ? regForm.spNumber

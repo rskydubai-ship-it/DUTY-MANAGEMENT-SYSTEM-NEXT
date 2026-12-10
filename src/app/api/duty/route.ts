@@ -429,6 +429,10 @@ export async function POST(req: NextRequest) {
       if (activeEntry && activeEntry.dutyInTime) {
         return NextResponse.json(
           {
+            code: "ALREADY_PUNCHED_IN",
+            alreadyPunchedIn: true,
+            message:
+              "Already Registered! You have already punched in for this duty.",
             error: `Duplicate Duty IN blocked: ${emp.fullName} (${verifiedSpNumber}) already punched IN at ${activeEntry.dutyInTime} on ${formatToDDMMYYYY(nowIst.dateStr)}.`,
           },
           { status: 409 }
