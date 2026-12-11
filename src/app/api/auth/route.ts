@@ -42,19 +42,34 @@ export const preferredRegion = "sin1";
 
 export async function GET(req: NextRequest) {
   try {
-    await ensureAdminBootstrapped();
+    // Verify signed session cookie FIRST — unauthenticated visitors require ZERO DB queries.
     const token = req.cookies.get(SESSION_COOKIE)?.value;
     const session = verifySessionToken(token);
 
     if (!session) {
-      return NextResponse.json({ authenticated: false, session: null });
+      return NextResponse.json(
+        { authenticated: false, session: null },
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
 
+    const { searchParams } = new URL(req.url);
+    const lite = searchParams.get("lite") === "1";
+
     if (session.role === "ADMIN") {
-      const [admin] = await db
-        .select()
-        .from(adminUsers)
-        .where(eq(adminUsers.username, session.identifier));
+      // Parallelize admin lookup and linked employee lookup (1 DB round-trip instead of 2)
+      const [[admin], { linkedEmployee, linkedSpNumber }] = await Promise.all([
+        db
+          .select({
+            username: adminUsers.username,
+            fullName: adminUsers.fullName,
+            role: adminUsers.role,
+            lastLoginAt: adminUsers.lastLoginAt,
+          })
+          .from(adminUsers)
+          .where(eq(adminUsers.username, session.identifier)),
+        resolveAdminEmployee(session.identifier),
+      ]);
 
       if (!admin) {
         const res = NextResponse.json({ authenticated: false, session: null });
@@ -62,33 +77,94 @@ export async function GET(req: NextRequest) {
         return res;
       }
 
-      const { linkedEmployee, linkedSpNumber } = await resolveAdminEmployee(
-        admin.username
-      );
-
-      return NextResponse.json({
-        authenticated: true,
-        session: {
-          role: "ADMIN",
-          identifier: admin.username,
-          name: admin.fullName,
-          adminRole: admin.role,
-          lastLoginAt: admin.lastLoginAt,
-          linkedSpNumber,
+      return NextResponse.json(
+        {
+          authenticated: true,
+          session: {
+            role: "ADMIN",
+            identifier: admin.username,
+            name: admin.fullName,
+            adminRole: admin.role,
+            lastLoginAt: admin.lastLoginAt,
+            linkedSpNumber,
+          },
+          ...(lite ? {} : { linkedEmployee }),
         },
-        linkedEmployee,
-      });
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
 
-    const [emp] = await db
-      .select()
-      .from(employees)
-      .where(eq(employees.spNumber, session.identifier));
+    // Fast path for initial page mount (?lite=1): validates ACTIVE status using lean columns
+    // ONLY (omits multi-megabyte profile_photo_url, pass_image_data, reference_photo_data blobs).
+    if (lite) {
+      const [[emp], [account]] = await Promise.all([
+        db
+          .select({
+            spNumber: employees.spNumber,
+            fullName: employees.fullName,
+            isMasterActive: employees.isMasterActive,
+          })
+          .from(employees)
+          .where(eq(employees.spNumber, session.identifier)),
+        db
+          .select({ accountStatus: userAccounts.accountStatus })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, session.identifier)),
+      ]);
 
-    const [account] = await db
-      .select()
-      .from(userAccounts)
-      .where(eq(userAccounts.spNumber, session.identifier));
+      const accessCheck = evaluateEmployeeAccountAccess({
+        isMasterActive: emp?.isMasterActive,
+        accountStatus: account?.accountStatus,
+      });
+
+      if (!emp || !account || !accessCheck.allowed) {
+        const blocked = NextResponse.json({
+          authenticated: false,
+          session: null,
+        });
+        blocked.cookies.delete(SESSION_COOKIE);
+        return blocked;
+      }
+
+      return NextResponse.json(
+        {
+          authenticated: true,
+          session: {
+            role: "EMPLOYEE",
+            identifier: emp.spNumber,
+            name: emp.fullName,
+          },
+        },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    // Full path (backward-compatible): fetch all 4 tables in ONE parallel round-trip
+    const [[emp], [account], [pass], [face]] = await Promise.all([
+      db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, session.identifier)),
+      db
+        .select({
+          phoneNumber: userAccounts.phoneNumber,
+          accountStatus: userAccounts.accountStatus,
+          lastLoginAt: userAccounts.lastLoginAt,
+        })
+        .from(userAccounts)
+        .where(eq(userAccounts.spNumber, session.identifier)),
+      db
+        .select()
+        .from(safetyPasses)
+        .where(eq(safetyPasses.spNumber, session.identifier)),
+      db
+        .select({
+          id: faceProfiles.id,
+          referencePhotoData: faceProfiles.referencePhotoData,
+        })
+        .from(faceProfiles)
+        .where(eq(faceProfiles.spNumber, session.identifier)),
+    ]);
 
     const accessCheck = evaluateEmployeeAccountAccess({
       isMasterActive: emp?.isMasterActive,
@@ -104,43 +180,32 @@ export async function GET(req: NextRequest) {
       return blocked;
     }
 
-    const [[pass], [face]] = await Promise.all([
-      db
-        .select()
-        .from(safetyPasses)
-        .where(eq(safetyPasses.spNumber, session.identifier)),
-      db
-        .select({
-          id: faceProfiles.id,
-          referencePhotoData: faceProfiles.referencePhotoData,
-        })
-        .from(faceProfiles)
-        .where(eq(faceProfiles.spNumber, session.identifier)),
-    ]);
-
-    return NextResponse.json({
-      authenticated: true,
-      session: {
-        role: "EMPLOYEE",
-        identifier: emp.spNumber,
-        name: emp.fullName,
+    return NextResponse.json(
+      {
+        authenticated: true,
+        session: {
+          role: "EMPLOYEE",
+          identifier: emp.spNumber,
+          name: emp.fullName,
+        },
+        employee: {
+          ...emp,
+          // STRICT SEPARATION: Never return biometric registration face image as employee DP
+          profilePhotoUrl: resolveIndependentProfilePhotoUrl(
+            emp.profilePhotoUrl,
+            face?.referencePhotoData
+          ),
+          department: emp.department || "DISPATCH",
+          skillMatrix: emp.skillMatrix || "UNVERIFIED",
+          phoneNumber: account.phoneNumber || emp.phoneNumber,
+          accountStatus: account.accountStatus,
+          lastLoginAt: account.lastLoginAt,
+        },
+        safetyPass: pass || null,
+        hasFaceProfile: Boolean(face),
       },
-      employee: {
-        ...emp,
-        // STRICT SEPARATION: Never return biometric registration face image as employee DP
-        profilePhotoUrl: resolveIndependentProfilePhotoUrl(
-          emp.profilePhotoUrl,
-          face?.referencePhotoData
-        ),
-        department: emp.department || "DISPATCH",
-        skillMatrix: emp.skillMatrix || "UNVERIFIED",
-        phoneNumber: account.phoneNumber || emp.phoneNumber,
-        accountStatus: account.accountStatus,
-        lastLoginAt: account.lastLoginAt,
-      },
-      safetyPass: pass || null,
-      hasFaceProfile: Boolean(face),
-    });
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (error) {
     console.error("[Auth GET] Error:", error);
     return NextResponse.json(
@@ -152,10 +217,23 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    await ensureAdminBootstrapped();
     const body = await req.json();
     const action = String(body.action || "");
     const nowIst = getNowIST();
+
+    // Fast path: LOGOUT needs zero DB calls
+    if (action === "LOGOUT") {
+      const res = NextResponse.json({
+        success: true,
+        message: "Signed out successfully.",
+      });
+      res.cookies.delete(SESSION_COOKIE);
+      return res;
+    }
+
+    if (action === "ADMIN_LOGIN") {
+      await ensureAdminBootstrapped();
+    }
 
     if (
       ["EMPLOYEE_LOGIN", "ADMIN_LOGIN", "FORGOT_PASSWORD", "REGISTER"].includes(
@@ -167,15 +245,6 @@ export async function POST(req: NextRequest) {
       if (!rateResult.allowed) {
         return buildRateLimitExceededResponse(rateResult, authLimitRule);
       }
-    }
-
-    if (action === "LOGOUT") {
-      const res = NextResponse.json({
-        success: true,
-        message: "Signed out successfully.",
-      });
-      res.cookies.delete(SESSION_COOKIE);
-      return res;
     }
 
     if (action === "REGISTER") {
@@ -433,10 +502,25 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const [account] = await db
-        .select()
-        .from(userAccounts)
-        .where(eq(userAccounts.spNumber, spNumber));
+      // Parallelize user_accounts and lean employees lookup (omits multi-MB profile_photo_url)
+      const [[account], [emp]] = await Promise.all([
+        db
+          .select({
+            id: userAccounts.id,
+            passwordHash: userAccounts.passwordHash,
+            accountStatus: userAccounts.accountStatus,
+          })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, spNumber)),
+        db
+          .select({
+            id: employees.id,
+            fullName: employees.fullName,
+            isMasterActive: employees.isMasterActive,
+          })
+          .from(employees)
+          .where(eq(employees.spNumber, spNumber)),
+      ]);
 
       if (!account || !verifyPassword(password, account.passwordHash)) {
         return NextResponse.json(
@@ -444,11 +528,6 @@ export async function POST(req: NextRequest) {
           { status: 401 }
         );
       }
-
-      const [emp] = await db
-        .select()
-        .from(employees)
-        .where(eq(employees.spNumber, spNumber));
 
       const loginAccess = evaluateEmployeeAccountAccess({
         isMasterActive: emp?.isMasterActive,
@@ -514,23 +593,22 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      await db
-        .update(adminUsers)
-        .set({ lastLoginAt: nowIst.isoIst })
-        .where(eq(adminUsers.id, admin.id));
-
-      await db.insert(auditLogs).values({
-        actorRole: "ADMIN",
-        actorIdentifier: admin.username,
-        actionType: "ADMIN_LOGIN_SUCCESS",
-        targetEntity: "admin_users",
-        targetIdentifier: admin.username,
-        timestampIst: nowIst.isoIst,
-      });
-
-      const { linkedEmployee, linkedSpNumber } = await resolveAdminEmployee(
-        admin.username
-      );
+      // Parallelize 3 independent post-verification DB operations (saves 2 sequential round-trips)
+      const [, , { linkedEmployee, linkedSpNumber }] = await Promise.all([
+        db
+          .update(adminUsers)
+          .set({ lastLoginAt: nowIst.isoIst })
+          .where(eq(adminUsers.id, admin.id)),
+        db.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: admin.username,
+          actionType: "ADMIN_LOGIN_SUCCESS",
+          targetEntity: "admin_users",
+          targetIdentifier: admin.username,
+          timestampIst: nowIst.isoIst,
+        }),
+        resolveAdminEmployee(admin.username),
+      ]);
 
       const token = signSessionToken({
         role: "ADMIN",
@@ -573,10 +651,20 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const [account] = await db
-        .select()
-        .from(userAccounts)
-        .where(eq(userAccounts.spNumber, spNumber));
+      const [[account], [emp]] = await Promise.all([
+        db
+          .select({
+            id: userAccounts.id,
+            phoneNumber: userAccounts.phoneNumber,
+            accountStatus: userAccounts.accountStatus,
+          })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, spNumber)),
+        db
+          .select({ isMasterActive: employees.isMasterActive })
+          .from(employees)
+          .where(eq(employees.spNumber, spNumber)),
+      ]);
 
       if (!account || account.phoneNumber !== phoneNumber) {
         return NextResponse.json(
@@ -587,11 +675,6 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-
-      const [emp] = await db
-        .select({ isMasterActive: employees.isMasterActive })
-        .from(employees)
-        .where(eq(employees.spNumber, spNumber));
 
       const resetAccess = evaluateEmployeeAccountAccess({
         isMasterActive: emp?.isMasterActive,
@@ -605,19 +688,23 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      await db
-        .update(userAccounts)
-        .set({ passwordHash: hashPassword(newPassword), updatedAt: new Date() })
-        .where(eq(userAccounts.id, account.id));
-
-      await db.insert(auditLogs).values({
-        actorRole: "EMPLOYEE",
-        actorIdentifier: spNumber,
-        actionType: "SELF_PASSWORD_RESET",
-        targetEntity: "user_accounts",
-        targetIdentifier: spNumber,
-        timestampIst: nowIst.isoIst,
-      });
+      await Promise.all([
+        db
+          .update(userAccounts)
+          .set({
+            passwordHash: hashPassword(newPassword),
+            updatedAt: new Date(),
+          })
+          .where(eq(userAccounts.id, account.id)),
+        db.insert(auditLogs).values({
+          actorRole: "EMPLOYEE",
+          actorIdentifier: spNumber,
+          actionType: "SELF_PASSWORD_RESET",
+          targetEntity: "user_accounts",
+          targetIdentifier: spNumber,
+          timestampIst: nowIst.isoIst,
+        }),
+      ]);
 
       return NextResponse.json({
         success: true,

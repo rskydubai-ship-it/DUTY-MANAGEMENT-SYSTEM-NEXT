@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useMemo, useRef, useEffect } from "react";
+import dynamic from "next/dynamic";
 import {
   Users,
   ClipboardCheck,
@@ -23,11 +24,34 @@ import {
   Award,
   CalendarClock,
 } from "lucide-react";
-import SafetyPassModal, { SafetyPassData } from "./SafetyPassModal";
-import AdminSalarySection from "./AdminSalarySection";
-import AdminDutyCalendarSection from "./AdminDutyCalendarSection";
+import type { SafetyPassData } from "./SafetyPassModal";
 import LiquidGlassCard from "./LiquidGlassCard";
 import PasswordInput from "./PasswordInput";
+
+const SafetyPassModal = dynamic(() => import("./SafetyPassModal"), {
+  ssr: false,
+});
+
+const AdminSalarySection = dynamic(() => import("./AdminSalarySection"), {
+  ssr: false,
+  loading: () => (
+    <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+      Loading Salary Modification...
+    </LiquidGlassCard>
+  ),
+});
+
+const AdminDutyCalendarSection = dynamic(
+  () => import("./AdminDutyCalendarSection"),
+  {
+    ssr: false,
+    loading: () => (
+      <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+        Loading Duty Punch Modification...
+      </LiquidGlassCard>
+    ),
+  }
+);
 
 export interface AdminEmployee {
   id: number;
@@ -1798,17 +1822,19 @@ export default function AdminConsole({
         </div>
       )}
 
-      <SafetyPassModal
-        isOpen={Boolean(passViewer)}
-        onClose={() => {
-          passAbortRef.current?.abort();
-          setPassViewer(null);
-        }}
-        employeeName={passViewer?.employeeName || ""}
-        spNumber={passViewer?.spNumber || ""}
-        safetyPass={passViewer?.safetyPass || null}
-        loading={Boolean(passViewer?.loading)}
-      />
+      {Boolean(passViewer) && (
+        <SafetyPassModal
+          isOpen={Boolean(passViewer)}
+          onClose={() => {
+            passAbortRef.current?.abort();
+            setPassViewer(null);
+          }}
+          employeeName={passViewer?.employeeName || ""}
+          spNumber={passViewer?.spNumber || ""}
+          safetyPass={passViewer?.safetyPass || null}
+          loading={Boolean(passViewer?.loading)}
+        />
+      )}
     </div>
   );
 }

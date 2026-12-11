@@ -1,5 +1,5 @@
 import { jsPDF } from "jspdf";
-import { COMPANY_HEADER, SalarySlipData } from "./salary-calc";
+import { COMPANY_HEADER, SalarySlipData } from "./salary-constants";
 
 function fmtAmt(value: number): string {
   const num = Number(value) || 0;

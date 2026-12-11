@@ -7,7 +7,7 @@ import {
   SESSION_COOKIE,
   verifySessionToken,
 } from "@/lib/duty-utils";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
 
@@ -29,6 +29,17 @@ export async function GET(req: NextRequest) {
     const spFilter = (searchParams.get("spNumber") || "").trim().toUpperCase();
     const designationFilter = (searchParams.get("designation") || "").trim();
 
+    const attendanceFilters = [eq(approvedAttendance.year, year)];
+    if (monthParam !== "ALL") {
+      const mNum = parseInt(monthParam, 10);
+      if (Number.isInteger(mNum) && mNum >= 1 && mNum <= 12) {
+        attendanceFilters.push(eq(approvedAttendance.month, mNum));
+      }
+    }
+    if (spFilter) {
+      attendanceFilters.push(eq(approvedAttendance.spNumber, spFilter));
+    }
+
     const [allEmployees, yearRecords] = await Promise.all([
       db
         .select({
@@ -43,7 +54,7 @@ export async function GET(req: NextRequest) {
       db
         .select()
         .from(approvedAttendance)
-        .where(eq(approvedAttendance.year, year))
+        .where(and(...attendanceFilters))
         .orderBy(desc(approvedAttendance.dutyDate)),
     ]);
 

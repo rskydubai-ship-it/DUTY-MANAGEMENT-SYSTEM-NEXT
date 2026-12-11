@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/db";
+import { db, getPool } from "@/db";
 import {
   adminUsers,
   approvalHistory,
@@ -115,148 +115,216 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    await ensureAdminBootstrapped();
-
     const nowIst = getNowIST();
+    const includeLogs = searchParams.get("includeLogs") === "1";
 
-    // Select lightweight columns only: omit multi-megabyte profile_photo_url,
-    // pass_image_data, and sensitive password_hash from the bulk directory load.
+    interface EnrichedEmployeeSqlRow {
+      id: number;
+      sp_number: string;
+      full_name: string;
+      department: string;
+      designation: string;
+      skill_matrix: string | null;
+      uan_number: string | null;
+      esic_number: string | null;
+      phone_number: string | null;
+      default_shift: string;
+      is_master_active: boolean;
+      has_profile_photo: boolean;
+      created_at: Date;
+      updated_at: Date;
+      account_status: string | null;
+      registered_phone: string | null;
+      last_login_at: string | null;
+      has_face_profile: boolean;
+      pass_id: number | null;
+      pass_number: string | null;
+      pass_issue_date: string | null;
+      pass_expiry_date: string | null;
+      pass_hazard_level: string | null;
+      pass_issued_by: string | null;
+      pass_is_active: boolean | null;
+    }
+
+    // 4 lean parallel queries instead of 10 heavy bulk table scans:
+    // 1. Single SQL LEFT JOIN combining employees + user_accounts + safety_passes metadata + EXISTS(face_profiles) (ZERO megabyte blobs!)
+    // 2. ONLY PENDING duty_entries + lightweight total COUNT(*)
+    // 3. Today's KPI aggregate via SQL COUNT(*) FILTER (1 row instead of 500 historical rows!)
+    // 4. Admin's linked employee metadata
     const [
-      allEmployees,
-      allAccounts,
-      allPasses,
-      allFaces,
-      allDutyEntries,
-      allApproved,
-      allShifts,
-      allHistory,
-      allAudits,
+      employeeDirectoryRes,
+      pendingDutyRows,
+      dutyCountRes,
+      todayKpiRes,
       { linkedEmployee, linkedSpNumber },
+      optionalLogs,
     ] = await Promise.all([
-      db
-        .select({
-          id: employees.id,
-          spNumber: employees.spNumber,
-          fullName: employees.fullName,
-          department: employees.department,
-          designation: employees.designation,
-          skillMatrix: employees.skillMatrix,
-          uanNumber: employees.uanNumber,
-          esicNumber: employees.esicNumber,
-          phoneNumber: employees.phoneNumber,
-          defaultShift: employees.defaultShift,
-          isMasterActive: employees.isMasterActive,
-          hasProfilePhoto: sql<boolean>`(${employees.profilePhotoUrl} IS NOT NULL AND ${employees.profilePhotoUrl} <> '')`,
-          createdAt: employees.createdAt,
-          updatedAt: employees.updatedAt,
-        })
-        .from(employees)
-        .orderBy(employees.spNumber),
-      db
-        .select({
-          spNumber: userAccounts.spNumber,
-          phoneNumber: userAccounts.phoneNumber,
-          accountStatus: userAccounts.accountStatus,
-          lastLoginAt: userAccounts.lastLoginAt,
-        })
-        .from(userAccounts),
-      db
-        .select({
-          id: safetyPasses.id,
-          spNumber: safetyPasses.spNumber,
-          employeeId: safetyPasses.employeeId,
-          passNumber: safetyPasses.passNumber,
-          issueDate: safetyPasses.issueDate,
-          expiryDate: safetyPasses.expiryDate,
-          hazardClearanceLevel: safetyPasses.hazardClearanceLevel,
-          issuedByAdmin: safetyPasses.issuedByAdmin,
-          isActive: safetyPasses.isActive,
-        })
-        .from(safetyPasses),
-      db.select({ spNumber: faceProfiles.spNumber }).from(faceProfiles),
-      db.select().from(dutyEntries).orderBy(desc(dutyEntries.id)).limit(300),
+      getPool().query<EnrichedEmployeeSqlRow>(
+        `
+          SELECT
+            e.id,
+            e.sp_number,
+            e.full_name,
+            e.department,
+            e.designation,
+            e.skill_matrix,
+            e.uan_number,
+            e.esic_number,
+            e.phone_number,
+            e.default_shift,
+            e.is_master_active,
+            (e.profile_photo_url IS NOT NULL AND e.profile_photo_url <> '') AS has_profile_photo,
+            e.created_at,
+            e.updated_at,
+            ua.account_status,
+            ua.phone_number AS registered_phone,
+            ua.last_login_at,
+            EXISTS(SELECT 1 FROM face_profiles fp WHERE fp.sp_number = e.sp_number) AS has_face_profile,
+            sp.id AS pass_id,
+            sp.pass_number,
+            sp.issue_date AS pass_issue_date,
+            sp.expiry_date AS pass_expiry_date,
+            sp.hazard_clearance_level AS pass_hazard_level,
+            sp.issued_by_admin AS pass_issued_by,
+            sp.is_active AS pass_is_active
+          FROM employees e
+          LEFT JOIN user_accounts ua ON ua.sp_number = e.sp_number
+          LEFT JOIN safety_passes sp ON sp.sp_number = e.sp_number
+          ORDER BY e.sp_number
+        `
+      ),
       db
         .select()
-        .from(approvedAttendance)
-        .orderBy(desc(approvedAttendance.dutyDate), desc(approvedAttendance.id))
-        .limit(500),
-      db.select().from(shiftAssignments).orderBy(desc(shiftAssignments.id)).limit(100),
-      db.select().from(approvalHistory).orderBy(desc(approvalHistory.id)).limit(100),
-      db.select().from(auditLogs).orderBy(desc(auditLogs.id)).limit(120),
+        .from(dutyEntries)
+        .where(eq(dutyEntries.approvalStatus, "PENDING"))
+        .orderBy(desc(dutyEntries.id))
+        .limit(300),
+      db
+        .select({ total: sql<number>`COUNT(*)::int` })
+        .from(dutyEntries),
+      getPool().query<{
+        present_count: number;
+        off_count: number;
+        leave_count: number;
+      }>(
+        `
+          SELECT
+            COUNT(*) FILTER (WHERE attendance_status = 'Present')::int AS present_count,
+            COUNT(*) FILTER (WHERE attendance_status = 'OFF')::int AS off_count,
+            COUNT(*) FILTER (WHERE attendance_status = 'Leave')::int AS leave_count
+          FROM approved_attendance
+          WHERE duty_date = $1
+        `,
+        [nowIst.dateStr]
+      ),
       resolveAdminEmployee(adminSession.identifier),
+      includeLogs
+        ? Promise.all([
+            db
+              .select()
+              .from(shiftAssignments)
+              .orderBy(desc(shiftAssignments.id))
+              .limit(100),
+            db
+              .select()
+              .from(approvalHistory)
+              .orderBy(desc(approvalHistory.id))
+              .limit(100),
+            db.select().from(auditLogs).orderBy(desc(auditLogs.id)).limit(120),
+          ])
+        : Promise.resolve([[], [], []] as const),
     ]);
 
-    const accountMap = new Map(allAccounts.map((a) => [a.spNumber, a]));
-    const passMap = new Map(allPasses.map((p) => [p.spNumber, p]));
-    const faceSet = new Set(allFaces.map((f) => f.spNumber));
-    const empMap = new Map(allEmployees.map((e) => [e.spNumber, e]));
+    const [allShifts, allHistory, allAudits] = optionalLogs;
+    const empMetaMap = new Map<
+      string,
+      { department: string; designation: string; skillMatrix: string }
+    >();
 
-    const enrichedEmployees = allEmployees.map((emp) => {
-      const acc = accountMap.get(emp.spNumber);
-      const pass = passMap.get(emp.spNumber);
+    let totalMasterEmployees = 0;
+    let activeEmployees = 0;
+    let pendingRegistrations = 0;
+    let rejectedRegistrations = 0;
+
+    const enrichedEmployees = employeeDirectoryRes.rows.map((emp) => {
+      const dept = emp.department || "DISPATCH";
+      const skill = emp.skill_matrix || "UNVERIFIED";
+      const status = emp.account_status || "UNREGISTERED";
+      empMetaMap.set(emp.sp_number, {
+        department: dept,
+        designation: emp.designation,
+        skillMatrix: skill,
+      });
+
+      if (emp.is_master_active) {
+        totalMasterEmployees++;
+        if (status === "ACTIVE") activeEmployees++;
+        else if (status === "PENDING_APPROVAL") pendingRegistrations++;
+      }
+      if (status === "REJECTED") rejectedRegistrations++;
+
       return {
-        ...emp,
-        department: emp.department || "DISPATCH",
-        skillMatrix: emp.skillMatrix || "UNVERIFIED",
-        hasProfilePhoto: Boolean(emp.hasProfilePhoto),
+        id: emp.id,
+        spNumber: emp.sp_number,
+        fullName: emp.full_name,
+        department: dept,
+        designation: emp.designation,
+        skillMatrix: skill,
+        uanNumber: emp.uan_number,
+        esicNumber: emp.esic_number,
+        phoneNumber: emp.phone_number,
+        defaultShift: emp.default_shift,
+        isMasterActive: emp.is_master_active,
+        hasProfilePhoto: Boolean(emp.has_profile_photo),
         profilePhotoUrl: null,
-        accountStatus: acc?.accountStatus || "UNREGISTERED",
-        isRegistered: Boolean(acc),
-        registeredPhone: acc?.phoneNumber || emp.phoneNumber || "",
-        lastLoginAt: acc?.lastLoginAt || null,
-        safetyPass: pass ? { ...pass, passImageData: "" } : null,
-        hasFaceProfile: faceSet.has(emp.spNumber),
+        createdAt: emp.created_at,
+        updatedAt: emp.updated_at,
+        accountStatus: status,
+        isRegistered: Boolean(emp.account_status),
+        registeredPhone: emp.registered_phone || emp.phone_number || "",
+        lastLoginAt: emp.last_login_at || null,
+        safetyPass:
+          emp.pass_id !== null
+            ? {
+                id: emp.pass_id,
+                spNumber: emp.sp_number,
+                employeeId: emp.id,
+                passNumber: emp.pass_number || "",
+                issueDate: emp.pass_issue_date || "",
+                expiryDate: emp.pass_expiry_date || "",
+                hazardClearanceLevel: emp.pass_hazard_level || "",
+                issuedByAdmin: emp.pass_issued_by || "",
+                isActive: Boolean(emp.pass_is_active),
+                passImageData: "",
+              }
+            : null,
+        hasFaceProfile: Boolean(emp.has_face_profile),
       };
     });
 
-    const pendingDutyList = allDutyEntries
-      .filter((d) => d.approvalStatus === "PENDING")
-      .map((d) => {
-        const emp = empMap.get(d.spNumber);
-        return {
-          ...d,
-          isAutoPunchOut: Boolean(d.isAutoPunchOut),
-          profilePhotoUrl: "",
-          department: emp?.department || "DISPATCH",
-          designation: emp?.designation || "",
-          skillMatrix: emp?.skillMatrix || "UNVERIFIED",
-        };
-      });
+    const pendingDutyList = pendingDutyRows.map((d) => {
+      const meta = empMetaMap.get(d.spNumber);
+      return {
+        ...d,
+        isAutoPunchOut: Boolean(d.isAutoPunchOut),
+        profilePhotoUrl: "",
+        department: meta?.department || "DISPATCH",
+        designation: meta?.designation || "",
+        skillMatrix: meta?.skillMatrix || "UNVERIFIED",
+      };
+    });
 
     const linkedEmployeeLite = linkedEmployee
       ? { ...linkedEmployee, profilePhotoUrl: null }
       : null;
 
-    const activeSpSet = new Set(
-      allEmployees.filter((e) => e.isMasterActive).map((e) => e.spNumber)
-    );
-
-    const totalMasterEmployees = activeSpSet.size;
-    const activeEmployees = allAccounts.filter(
-      (a) => a.accountStatus === "ACTIVE" && activeSpSet.has(a.spNumber)
-    ).length;
-    const pendingRegistrations = allAccounts.filter(
-      (a) =>
-        a.accountStatus === "PENDING_APPROVAL" && activeSpSet.has(a.spNumber)
-    ).length;
-    const rejectedRegistrations = allAccounts.filter(
-      (a) => a.accountStatus === "REJECTED"
-    ).length;
     const approvedEmployees = activeEmployees;
     const pendingDutyApprovals = pendingDutyList.length;
-
-    const todayApproved = allApproved.filter(
-      (a) => a.dutyDate === nowIst.dateStr
-    );
-    const todayPresentEmployees = todayApproved.filter(
-      (a) => a.attendanceStatus === "Present"
-    ).length;
-    const todayOffEmployees = todayApproved.filter(
-      (a) => a.attendanceStatus === "OFF"
-    ).length;
-    const employeesOnLeave = todayApproved.filter(
-      (a) => a.attendanceStatus === "Leave"
-    ).length;
+    const totalDutyEntries = Number(dutyCountRes[0]?.total ?? 0);
+    const todayCounts = todayKpiRes.rows[0];
+    const todayPresentEmployees = Number(todayCounts?.present_count ?? 0);
+    const todayOffEmployees = Number(todayCounts?.off_count ?? 0);
+    const employeesOnLeave = Number(todayCounts?.leave_count ?? 0);
 
     return NextResponse.json(
       {
@@ -271,7 +339,7 @@ export async function GET(req: NextRequest) {
           pendingRegistrations,
           approvedEmployees,
           rejectedRegistrations,
-          totalDutyEntries: allDutyEntries.length,
+          totalDutyEntries,
           pendingDutyApprovals,
           todayPresentEmployees,
           todayOffEmployees,
@@ -279,8 +347,6 @@ export async function GET(req: NextRequest) {
         },
         employees: enrichedEmployees,
         pendingDutyApprovalsList: pendingDutyList,
-        allDutyEntries: allDutyEntries.slice(0, 120),
-        approvedAttendanceList: allApproved.slice(0, 200),
         shiftAssignmentsList: allShifts,
         approvalHistoryList: allHistory,
         auditLogsList: allAudits,
