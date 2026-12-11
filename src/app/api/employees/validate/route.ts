@@ -6,6 +6,11 @@ import {
   SHIFT_DEFINITIONS,
   verifySessionToken,
 } from "@/lib/duty-utils";
+import {
+  buildRateLimitExceededResponse,
+  checkDistributedRateLimit,
+  RATE_LIMIT_RULES,
+} from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "sin1";
@@ -62,6 +67,17 @@ function mapDutyEntryRow(row: Record<string, unknown> | null) {
 
 export async function GET(req: NextRequest) {
   try {
+    const rateResult = await checkDistributedRateLimit(
+      req,
+      RATE_LIMIT_RULES.EMPLOYEES_VALIDATE_GET
+    );
+    if (!rateResult.allowed) {
+      return buildRateLimitExceededResponse(
+        rateResult,
+        RATE_LIMIT_RULES.EMPLOYEES_VALIDATE_GET
+      );
+    }
+
     const token = req.cookies.get(SESSION_COOKIE)?.value;
     const session = verifySessionToken(token);
     const isAdmin = session?.role === "ADMIN";
@@ -93,7 +109,19 @@ export async function GET(req: NextRequest) {
         e.phone_number,
         e.default_shift,
         e.is_master_active,
-        ${includePhoto ? "e.profile_photo_url," : ""}
+        ${
+          includePhoto
+            ? `CASE
+          WHEN e.profile_photo_url IS NOT NULL
+            AND e.profile_photo_url <> ''
+            AND e.profile_photo_url IS DISTINCT FROM (
+              SELECT fp.reference_photo_data FROM face_profiles fp WHERE fp.sp_number = e.sp_number LIMIT 1
+            )
+          THEN e.profile_photo_url
+          ELSE NULL
+        END AS profile_photo_url,`
+            : ""
+        }
         ua.account_status,
         EXISTS(SELECT 1 FROM face_profiles fp WHERE fp.sp_number = e.sp_number) AS has_face_profile,
         EXISTS(SELECT 1 FROM safety_passes sp WHERE sp.sp_number = e.sp_number) AS has_safety_pass,

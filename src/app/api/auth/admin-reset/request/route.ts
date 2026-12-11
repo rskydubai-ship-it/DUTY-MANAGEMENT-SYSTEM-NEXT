@@ -21,41 +21,30 @@ import {
   isEmailTransportConfigured,
   sendAdminPasswordResetEmail,
 } from "@/lib/email";
+import {
+  buildRateLimitExceededResponse,
+  checkDistributedRateLimit,
+  RATE_LIMIT_RULES,
+} from "@/lib/rate-limit";
 import { and, eq, isNull, sql } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "sin1";
 
-const RATE_WINDOW_MS = 15 * 60_000;
-const RATE_MAX = 5;
-const resetRateBuckets = new Map<string, number[]>();
-
-function isResetRateLimited(ip: string): boolean {
-  const now = Date.now();
-  const recent = (resetRateBuckets.get(ip) || []).filter(
-    (ts) => now - ts < RATE_WINDOW_MS
-  );
-  if (recent.length >= RATE_MAX) {
-    resetRateBuckets.set(ip, recent);
-    return true;
-  }
-  recent.push(now);
-  resetRateBuckets.set(ip, recent);
-  return false;
-}
-
 export async function POST(req: NextRequest) {
   try {
-    const ip = getClientIp(req);
-    if (isResetRateLimited(ip)) {
-      return NextResponse.json(
-        {
-          error:
-            "Too many password reset requests. Please wait 15 minutes and try again.",
-        },
-        { status: 429 }
+    const rateResult = await checkDistributedRateLimit(
+      req,
+      RATE_LIMIT_RULES.ADMIN_RESET_REQUEST
+    );
+    if (!rateResult.allowed) {
+      return buildRateLimitExceededResponse(
+        rateResult,
+        RATE_LIMIT_RULES.ADMIN_RESET_REQUEST
       );
     }
+
+    const ip = getClientIp(req);
 
     const body = await req.json();
     const validation = validateAdminResetEmail(body.email);

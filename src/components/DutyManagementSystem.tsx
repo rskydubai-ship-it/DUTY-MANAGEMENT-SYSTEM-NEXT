@@ -1202,6 +1202,21 @@ export default function DutyManagementSystem() {
     e.target.value = "";
   };
 
+  const handleDeletePhoto = async () => {
+    const res = await fetch("/api/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "DELETE_PROFILE_PHOTO" }),
+    });
+    const json = await res.json();
+    if (res.ok) {
+      showNotice("success", json.message);
+      loadPersonalPortal();
+    } else {
+      showNotice("error", json.error || "Could not remove profile photo");
+    }
+  };
+
   const handleUpdatePhone = async () => {
     const res = await fetch("/api/auth", {
       method: "POST",
@@ -2255,12 +2270,23 @@ export default function DutyManagementSystem() {
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="relative shrink-0">
                       {portalData.employee.profilePhotoUrl ? (
-                        /* eslint-disable-next-line @next/next/no-img-element */
-                        <img
-                          src={portalData.employee.profilePhotoUrl}
-                          alt={portalData.employee.fullName}
-                          className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover border-2 border-cyan-400/75 shadow-lg"
-                        />
+                        <>
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={portalData.employee.profilePhotoUrl}
+                            alt={portalData.employee.fullName}
+                            className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover border-2 border-cyan-400/75 shadow-lg"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleDeletePhoto()}
+                            title="Remove Profile Photo (DP)"
+                            aria-label="Remove Profile Photo"
+                            className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500/90 hover:bg-rose-600 text-white border border-white/60 flex items-center justify-center shadow cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </>
                       ) : (
                         <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-br from-blue-600 via-cyan-500 to-teal-400 text-white font-black text-lg flex items-center justify-center border-2 border-cyan-300/75 shadow-lg select-none">
                           {getInitials(portalData.employee.fullName)}

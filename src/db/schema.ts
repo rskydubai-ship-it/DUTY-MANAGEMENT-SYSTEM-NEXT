@@ -622,3 +622,27 @@ export const adminPasswordResetTokens = pgTable(
     ),
   ]
 );
+
+// 19. ApiRateLimits (Distributed PostgreSQL Per-IP Rate Limiter — Hashed Keys Only, RLS Locked)
+export const apiRateLimits = pgTable(
+  "api_rate_limits",
+  {
+    bucketKey: text("bucket_key").primaryKey(),
+    routeScope: text("route_scope").notNull(),
+    windowStart: timestamp("window_start", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    requestCount: integer("request_count").notNull().default(1),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index("api_rate_limits_expires_at_idx").on(table.expiresAt),
+    index("api_rate_limits_scope_expires_idx").on(
+      table.routeScope,
+      table.expiresAt
+    ),
+  ]
+);

@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { employees, userAccounts } from "@/db/schema";
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
+import { evaluateEmployeeAccountAccess } from "@/lib/account-guards";
 import { getNowIST, SESSION_COOKIE, verifySessionToken } from "@/lib/duty-utils";
 import { resolveEmployeeSalaryForMonth } from "@/lib/salary-db";
+import { eq } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "sin1";
@@ -26,6 +30,26 @@ export async function GET(req: NextRequest) {
     let spNumber = (searchParams.get("spNumber") || "").trim().toUpperCase();
     if (session.role === "EMPLOYEE") {
       spNumber = session.identifier;
+      const [[empRow], [accRow]] = await Promise.all([
+        db
+          .select({ isMasterActive: employees.isMasterActive })
+          .from(employees)
+          .where(eq(employees.spNumber, spNumber)),
+        db
+          .select({ accountStatus: userAccounts.accountStatus })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, spNumber)),
+      ]);
+      const access = evaluateEmployeeAccountAccess({
+        isMasterActive: empRow?.isMasterActive,
+        accountStatus: accRow?.accountStatus,
+      });
+      if (!access.allowed) {
+        return NextResponse.json(
+          { error: access.error },
+          { status: access.status }
+        );
+      }
     } else if (!spNumber) {
       const { linkedSpNumber } = await resolveAdminEmployee(session.identifier);
       if (!linkedSpNumber) {

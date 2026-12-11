@@ -14,64 +14,80 @@ import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import {
   computeEffectiveAttendanceStart,
-  computeFaceSimilarity,
   formatIstTime12h,
   formatToDDMMYYYY,
   getDayOfWeekFromDateStr,
   getNowIST,
   isWorkShiftCode,
-  parseFaceDescriptor,
   SESSION_COOKIE,
   verifySessionToken,
 } from "@/lib/duty-utils";
+import {
+  BIOMETRIC_MODEL_VERSION,
+  FACE_NOT_DETECTED_MESSAGE,
+  matchBiometric1To1,
+  matchBiometric1ToN,
+  resolveIndependentProfilePhotoUrl,
+  validateBiometricProbe,
+} from "@/lib/biometrics";
+import { evaluateEmployeeAccountAccess } from "@/lib/account-guards";
+import {
+  buildRateLimitExceededResponse,
+  checkDistributedRateLimit,
+  RATE_LIMIT_RULES,
+} from "@/lib/rate-limit";
 import { and, desc, eq, isNull, or } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
 
-const FACE_MATCH_THRESHOLD = 0.72;
-
 async function verifyFaceAgainstRegistration(
   rawSp: string,
-  capturedDescriptor: number[]
+  probeDescriptor: number[]
 ): Promise<
-  | { ok: true; spNumber: string; confidenceScore: string }
-  | { ok: false; error: string; status: number }
+  | {
+      ok: true;
+      spNumber: string;
+      confidenceScore: string;
+      distance: number;
+    }
+  | { ok: false; code: string; error: string; status: number }
 > {
-  const probeJson = JSON.stringify(capturedDescriptor);
-
   if (rawSp) {
     const [targetFace] = await db
-      .select()
+      .select({
+        spNumber: faceProfiles.spNumber,
+        faceDescriptor: faceProfiles.faceDescriptor,
+      })
       .from(faceProfiles)
       .where(eq(faceProfiles.spNumber, rawSp));
 
-    if (!targetFace) {
+    const match = matchBiometric1To1(probeDescriptor, targetFace || null);
+    if (!match.matched) {
       return {
         ok: false,
-        error: `No registered face profile found for SP Number ${rawSp}. Please complete Registration first.`,
-        status: 404,
-      };
-    }
-
-    const sim = computeFaceSimilarity(targetFace.faceDescriptor, probeJson);
-    if (sim < FACE_MATCH_THRESHOLD) {
-      return {
-        ok: false,
-        error: `Face verification did not match registered face data for ${rawSp} (score ${(sim * 100).toFixed(1)}%). Ensure good lighting and face the camera directly.`,
-        status: 401,
+        code: match.code,
+        error: match.error,
+        status: match.status,
       };
     }
 
     return {
       ok: true,
-      spNumber: targetFace.spNumber,
-      confidenceScore: `${(sim * 100).toFixed(1)}%`,
+      spNumber: match.spNumber,
+      confidenceScore: match.confidenceScore,
+      distance: match.distance,
     };
   }
 
-  // 1:N identification across active registered face profiles
+  // 1:N server-side biometric identification across active registered face profiles
+  // Raw embeddings never leave the server.
   const [allProfiles, activeEmps] = await Promise.all([
-    db.select().from(faceProfiles),
+    db
+      .select({
+        spNumber: faceProfiles.spNumber,
+        faceDescriptor: faceProfiles.faceDescriptor,
+      })
+      .from(faceProfiles),
     db
       .select({ spNumber: employees.spNumber })
       .from(employees)
@@ -79,31 +95,23 @@ async function verifyFaceAgainstRegistration(
   ]);
 
   const activeSet = new Set(activeEmps.map((e) => e.spNumber));
-  let bestMatch: (typeof allProfiles)[number] | null = null;
-  let bestSim = 0;
+  const activeProfiles = allProfiles.filter((fp) => activeSet.has(fp.spNumber));
 
-  for (const fp of allProfiles) {
-    if (!activeSet.has(fp.spNumber)) continue;
-    const sim = computeFaceSimilarity(fp.faceDescriptor, probeJson);
-    if (sim > bestSim) {
-      bestSim = sim;
-      bestMatch = fp;
-    }
-  }
-
-  if (!bestMatch || bestSim < FACE_MATCH_THRESHOLD) {
+  const match = matchBiometric1ToN(probeDescriptor, activeProfiles);
+  if (!match.matched) {
     return {
       ok: false,
-      error:
-        "Face could not be matched to any active registered employee. Enter your SP Number or retry in better lighting.",
-      status: 401,
+      code: match.code,
+      error: match.error,
+      status: match.status,
     };
   }
 
   return {
     ok: true,
-    spNumber: bestMatch.spNumber,
-    confidenceScore: `${(bestSim * 100).toFixed(1)}%`,
+    spNumber: match.spNumber,
+    confidenceScore: match.confidenceScore,
+    distance: match.distance,
   };
 }
 
@@ -126,6 +134,26 @@ export async function GET(req: NextRequest) {
 
     if (session.role === "EMPLOYEE") {
       spNumber = session.identifier;
+      const [[empRow], [accRow]] = await Promise.all([
+        db
+          .select({ isMasterActive: employees.isMasterActive })
+          .from(employees)
+          .where(eq(employees.spNumber, spNumber)),
+        db
+          .select({ accountStatus: userAccounts.accountStatus })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, spNumber)),
+      ]);
+      const access = evaluateEmployeeAccountAccess({
+        isMasterActive: empRow?.isMasterActive,
+        accountStatus: accRow?.accountStatus,
+      });
+      if (!access.allowed) {
+        return NextResponse.json(
+          { error: access.error },
+          { status: access.status }
+        );
+      }
     } else if (selfOnly) {
       const { linkedSpNumber } = await resolveAdminEmployee(session.identifier);
       if (!linkedSpNumber) {
@@ -153,13 +181,17 @@ export async function GET(req: NextRequest) {
     );
     const monthParam = searchParams.get("month") || String(nowIst.month);
 
-    const [[emp], [pass], allApprovedForYear, rawEntries, recentShifts] =
+    const [[emp], [pass], [faceRef], allApprovedForYear, rawEntries, recentShifts] =
       await Promise.all([
         db.select().from(employees).where(eq(employees.spNumber, spNumber)),
         db
           .select()
           .from(safetyPasses)
           .where(eq(safetyPasses.spNumber, spNumber)),
+        db
+          .select({ referencePhotoData: faceProfiles.referencePhotoData })
+          .from(faceProfiles)
+          .where(eq(faceProfiles.spNumber, spNumber)),
         db
           .select()
           .from(approvedAttendance)
@@ -277,6 +309,11 @@ export async function GET(req: NextRequest) {
       employee: emp
         ? {
             ...emp,
+            // STRICT SEPARATION: Never expose registration biometric capture as Profile DP
+            profilePhotoUrl: resolveIndependentProfilePhotoUrl(
+              emp.profilePhotoUrl,
+              faceRef?.referencePhotoData
+            ),
             department: emp.department || "DISPATCH",
             skillMatrix: emp.skillMatrix || "UNVERIFIED",
           }
@@ -308,6 +345,17 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const rateResult = await checkDistributedRateLimit(
+      req,
+      RATE_LIMIT_RULES.DUTY_POST
+    );
+    if (!rateResult.allowed) {
+      return buildRateLimitExceededResponse(
+        rateResult,
+        RATE_LIMIT_RULES.DUTY_POST
+      );
+    }
+
     await ensureAdminBootstrapped();
     const body = await req.json();
     const punchType = body.punchType as "DUTY_IN" | "DUTY_OUT";
@@ -316,37 +364,47 @@ export async function POST(req: NextRequest) {
       | "SP_NUMBER_PUNCH"
       | "ADMIN_ENTRY";
     const rawSp = String(body.spNumber || "").trim().toUpperCase();
-    const capturedDescriptor = parseFaceDescriptor(body.faceDescriptor);
     const requestedShift = String(body.shiftCode || "").trim().toUpperCase();
 
     const nowIst = getNowIST();
     let verifiedSpNumber = "";
     let faceConfidenceScore: string | null = null;
+    let faceLivenessMethod: string | null = null;
     let resolvedMethod: "FACE_RECOGNITION" | "SP_NUMBER_PUNCH" =
       method === "FACE_RECOGNITION" ? "FACE_RECOGNITION" : "SP_NUMBER_PUNCH";
 
     if (punchType === "DUTY_IN" || punchType === "DUTY_OUT") {
       if (method === "FACE_RECOGNITION") {
-        if (!capturedDescriptor) {
+        // CASE C & Quality/Liveness Gate: Reject empty/non-human/multi-face/spoofed probes before matching
+        const probeValidation = validateBiometricProbe(
+          body.faceDescriptor,
+          "ATTENDANCE"
+        );
+        if (!probeValidation.ok || !probeValidation.descriptor) {
           return NextResponse.json(
             {
-              error: `Camera face verification is required for ${punchType === "DUTY_IN" ? "Duty IN" : "Duty OUT"} with Face Scan. Please capture your face.`,
+              code: probeValidation.code || "FACE_NOT_DETECTED",
+              error: probeValidation.error || FACE_NOT_DETECTED_MESSAGE,
             },
             { status: 400 }
           );
         }
+
+        // CASE A (matched) vs CASE B (face detected but not matched)
         const match = await verifyFaceAgainstRegistration(
           rawSp,
-          capturedDescriptor
+          probeValidation.descriptor
         );
         if (!match.ok) {
           return NextResponse.json(
-            { error: match.error },
+            { code: match.code, error: match.error },
             { status: match.status }
           );
         }
         verifiedSpNumber = match.spNumber;
         faceConfidenceScore = match.confidenceScore;
+        faceLivenessMethod =
+          probeValidation.payload?.liveness?.method || "BLINK";
         resolvedMethod = "FACE_RECOGNITION";
       } else {
         // Option 1: Enter SP Number (supported for BOTH Duty IN and Duty OUT)
@@ -500,6 +558,11 @@ export async function POST(req: NextRequest) {
             wasAdjustedToShiftStart: timing.wasAdjustedToShiftStart,
             dutyInMethod: resolvedMethod,
             faceScore: faceConfidenceScore,
+            biometricModel:
+              resolvedMethod === "FACE_RECOGNITION"
+                ? BIOMETRIC_MODEL_VERSION
+                : null,
+            livenessMethod: faceLivenessMethod,
           }),
           timestampIst: nowIst.isoIst,
         });
@@ -624,6 +687,11 @@ export async function POST(req: NextRequest) {
           actualPunchOutAt: nowIst.nowDate.toISOString(),
           dutyOutMethod: resolvedMethod,
           faceScore: faceConfidenceScore,
+          biometricModel:
+            resolvedMethod === "FACE_RECOGNITION"
+              ? BIOMETRIC_MODEL_VERSION
+              : null,
+          livenessMethod: faceLivenessMethod,
           isOvernightC,
         }),
         timestampIst: nowIst.isoIst,
