@@ -7,8 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
-import { ChevronLeft, ChevronRight, Megaphone, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import AdvertisementMediaFrame from "@/components/AdvertisementMediaFrame";
 import type {
   AdvertisementPlaybackMode,
@@ -19,24 +18,37 @@ interface LoginAdvertisementCarouselProps {
   ads: PublicAdvertisementItem[];
   playbackMode: AdvertisementPlaybackMode;
   onDismiss: () => void;
+  maxWidthClass?: string;
 }
 
-const SLIDE_TRANSITION_MS = 520;
-const CLOSE_ANIMATION_MS = 320;
+const SLIDE_TRANSITION_MS = 480;
+const CLOSE_ANIMATION_MS = 300;
 const SWIPE_THRESHOLD_PX = 40;
 
+/**
+ * Flipkart-Style Prominent Responsive Advertisement Media Box.
+ *
+ * Renders inline inside the existing application layout (NEVER full-screen `fixed inset-0`),
+ * keeping Duty Management System branding, the Duty Punch button, and Login controls
+ * visible and directly accessible below the advertisement.
+ *
+ * Supports mixed Images (JPG/JPEG/PNG/WebP) and Videos (MP4/WebM):
+ *   - Images advance after their configured `displayDurationSeconds`
+ *   - Videos play completely (`onEnded`) before advancing, never cut off early
+ *   - LOOP: repeats 1 -> 2 -> ... -> N -> 1 continuously until manually closed
+ *   - NO_LOOP: plays 1 -> 2 -> ... -> N once, then cleanly closes after final ad finishes
+ */
 export default function LoginAdvertisementCarousel({
   ads,
   playbackMode,
   onDismiss,
+  maxWidthClass = "max-w-2xl",
 }: LoginAdvertisementCarouselProps) {
   const count = ads.length;
   const isMulti = count > 1;
   const isLoop = playbackMode === "LOOP";
   const useClones = isMulti && isLoop;
 
-  // In LOOP mode (multi-ad): [lastClone, ...ads, firstClone] for seamless infinite forward wrap.
-  // In NO_LOOP mode: [...ads] without wrap-around so it plays once (1..N) then auto-closes.
   const trackSlides = useMemo(() => {
     if (count === 0) return [];
     if (useClones) {
@@ -53,6 +65,11 @@ export default function LoginAdvertisementCarousel({
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isClosing, setIsClosing] = useState<boolean>(false);
   const [isPageHidden, setIsPageHidden] = useState<boolean>(false);
+  const [videoMuted, setVideoMuted] = useState<boolean>(true);
+  const [videoProgressRatio, setVideoProgressRatio] = useState<number>(0);
+  const [videoFallbackAdIds, setVideoFallbackAdIds] = useState<
+    Record<number, boolean>
+  >({});
   const [timerResetNonce, setTimerResetNonce] = useState<number>(0);
 
   const slideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -76,7 +93,6 @@ export default function LoginAdvertisementCarousel({
     active: false,
   });
 
-  // Derive active logical index (0 .. count-1) cleanly
   const activeIndex = useMemo(() => {
     if (count <= 1) return 0;
     if (useClones) {
@@ -88,6 +104,8 @@ export default function LoginAdvertisementCarousel({
   }, [count, trackIndex, useClones]);
 
   const currentAd = ads[activeIndex] || ads[0] || null;
+  const currentIsVideo =
+    currentAd?.mediaType === "VIDEO" && !videoFallbackAdIds[currentAd.id];
 
   const clearTimers = useCallback(() => {
     if (slideTimerRef.current !== null) {
@@ -116,37 +134,12 @@ export default function LoginAdvertisementCarousel({
     });
   }, [clearTimers, onDismiss]);
 
-  // Lock background viewport scroll while full-screen overlay is displayed
-  useEffect(() => {
-    if (count === 0 || typeof document === "undefined") return;
-    const prevHtmlOverflow = document.documentElement.style.overflow;
-    const prevBodyOverflow = document.body.style.overflow;
-    document.documentElement.style.overflow = "hidden";
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.documentElement.style.overflow = prevHtmlOverflow;
-      document.body.style.overflow = prevBodyOverflow;
-    };
-  }, [count]);
-
-  // Escape key closes full-screen overlay cleanly
-  useEffect(() => {
-    if (count === 0) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        triggerClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [count, triggerClose]);
-
-  // Re-normalize track position if count or loop mode changes
   useEffect(() => {
     const id = setTimeout(() => {
       setInstantJump(true);
       setTrackIndex(useClones ? 1 : 0);
       setDragOffsetPx(0);
+      setVideoProgressRatio(0);
       rafRef.current = requestAnimationFrame(() => {
         setInstantJump(false);
       });
@@ -154,7 +147,6 @@ export default function LoginAdvertisementCarousel({
     return () => clearTimeout(id);
   }, [count, useClones]);
 
-  // Pause carousel safely when browser tab / Android WebView is backgrounded
   useEffect(() => {
     const handleVisibility = () => {
       setIsPageHidden(document.hidden);
@@ -165,7 +157,6 @@ export default function LoginAdvertisementCarousel({
     };
   }, []);
 
-  // Cleanup all timers & animation frames on unmount
   useEffect(() => {
     return () => {
       clearTimers();
@@ -176,7 +167,6 @@ export default function LoginAdvertisementCarousel({
     };
   }, [clearTimers]);
 
-  // Seamless 0ms snap from leading/trailing clone back to real slide index (LOOP mode only)
   const completeBoundarySnap = useCallback(
     (idx: number) => {
       if (!useClones) return;
@@ -195,7 +185,6 @@ export default function LoginAdvertisementCarousel({
     [count, useClones]
   );
 
-  // Fallback snap timer if transitionend doesn't fire (reduced motion / background tab)
   useEffect(() => {
     if (!useClones) return;
     if (trackIndex === 0 || trackIndex === count + 1) {
@@ -216,8 +205,8 @@ export default function LoginAdvertisementCarousel({
   const goNext = useCallback(
     (manual = false) => {
       if (!isMulti || isClosing) return;
+      setVideoProgressRatio(0);
       if (!useClones) {
-        // NO_LOOP: never wrap back to first ad
         setInstantJump(false);
         setTrackIndex((prev) => Math.min(count - 1, prev + 1));
         if (manual) setTimerResetNonce((n) => n + 1);
@@ -239,6 +228,7 @@ export default function LoginAdvertisementCarousel({
   const goPrev = useCallback(
     (manual = false) => {
       if (!isMulti || isClosing) return;
+      setVideoProgressRatio(0);
       if (!useClones) {
         setInstantJump(false);
         setTrackIndex((prev) => Math.max(0, prev - 1));
@@ -262,6 +252,7 @@ export default function LoginAdvertisementCarousel({
     (targetLogicalIdx: number) => {
       if (!isMulti || isClosing) return;
       const clamped = Math.max(0, Math.min(count - 1, targetLogicalIdx));
+      setVideoProgressRatio(0);
       setInstantJump(false);
       setTrackIndex(useClones ? clamped + 1 : clamped);
       setTimerResetNonce((n) => n + 1);
@@ -269,12 +260,27 @@ export default function LoginAdvertisementCarousel({
     [count, isMulti, isClosing, useClones]
   );
 
-  // Per-advertisement independent display duration timer:
-  //   - LOOP:    multi-ad repeats 1 -> 2 -> ... -> N -> 1 continuously until user closes;
-  //              single-ad stays open until user closes.
-  //   - NO_LOOP: plays 1 -> 2 -> ... -> N once, then auto-closes after final ad finishes.
+  const advanceAfterSlideComplete = useCallback(() => {
+    if (isClosing) return;
+    if (isLoop) {
+      if (isMulti) {
+        goNext(false);
+      }
+    } else if (activeIndex < count - 1) {
+      goNext(false);
+    } else {
+      // NO_LOOP final slide finished -> smoothly close advertisement section
+      triggerClose();
+    }
+  }, [isClosing, isLoop, isMulti, activeIndex, count, goNext, triggerClose]);
+
+  // Display duration timer for IMAGE ads (and fallback for unplayable videos).
+  // Active playable VIDEO ads NEVER get cut off by image duration; they advance on `onVideoEnded`.
   useEffect(() => {
     if (!currentAd || isDragging || isClosing || isPageHidden) {
+      return;
+    }
+    if (currentIsVideo) {
       return;
     }
     if (isLoop && !isMulti) {
@@ -290,14 +296,7 @@ export default function LoginAdvertisementCarousel({
 
     slideTimerRef.current = setTimeout(() => {
       slideTimerRef.current = null;
-      if (isLoop) {
-        goNext(false);
-      } else if (activeIndex < count - 1) {
-        goNext(false);
-      } else {
-        // NO_LOOP final slide completed -> auto-close full-screen overlay cleanly
-        triggerClose();
-      }
+      advanceAfterSlideComplete();
     }, delayMs);
 
     return () => {
@@ -307,17 +306,16 @@ export default function LoginAdvertisementCarousel({
       }
     };
   }, [
-    isLoop,
-    isMulti,
-    count,
     currentAd,
-    activeIndex,
+    currentIsVideo,
     isDragging,
     isClosing,
     isPageHidden,
+    isLoop,
+    isMulti,
+    activeIndex,
     timerResetNonce,
-    goNext,
-    triggerClose,
+    advanceAfterSlideComplete,
   ]);
 
   const handleTrackTransitionEnd = (
@@ -333,7 +331,7 @@ export default function LoginAdvertisementCarousel({
     }
   };
 
-  // Unified smooth swipe handlers (Android WebView touch, mobile browsers, desktop pointer drag)
+  // Unified pointer + touch swipe handlers
   const beginSwipe = (
     clientX: number,
     clientY: number,
@@ -443,7 +441,6 @@ export default function LoginAdvertisementCarousel({
     endSwipe();
   };
 
-  // TouchEvent fallback for older Android WebViews
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (swipeStateRef.current.active) return;
     if (!e.touches || e.touches.length !== 1) return;
@@ -473,191 +470,177 @@ export default function LoginAdvertisementCarousel({
     endSwipe();
   };
 
-  if (count === 0 || !currentAd || typeof document === "undefined") {
+  if (count === 0 || !currentAd) {
     return null;
   }
 
-  const showProgressBar = !isClosing && (isMulti || !isLoop);
   const canGoPrev = isLoop || activeIndex > 0;
   const canGoNext = isLoop || activeIndex < count - 1;
 
-  return createPortal(
-    <div
-      role="dialog"
-      aria-modal="true"
+  return (
+    <section
       aria-label="Featured Advertisements"
       data-testid="login-ad-carousel"
-      data-fullscreen="true"
+      data-layout="inline-banner"
       data-playback-mode={playbackMode}
       data-active-index={activeIndex}
       data-active-ad-id={currentAd.id}
+      data-active-media-type={currentAd.mediaType}
       data-total-slides={count}
-      className={`fixed inset-0 z-[220] w-screen h-[100dvh] min-h-[100dvh] overflow-hidden flex flex-col dms-ambient-bg ${
+      className={`w-full ${maxWidthClass} mx-auto mb-4 space-y-2.5 ${
         isClosing ? "lg-ad-slide-up" : "lg-ad-slide-down"
       }`}
     >
-      {/* Top Animated Per-Slide Progress Bar */}
-      {showProgressBar && (
-        <div className="w-full h-1.5 bg-slate-900/12 dark:bg-white/12 overflow-hidden shrink-0">
-          <div
-            key={`timer-${currentAd.id}-${activeIndex}-${playbackMode}-${timerResetNonce}`}
-            className="h-full w-full bg-gradient-to-r from-blue-500 via-cyan-400 to-violet-500 lg-ad-timer-bar"
-            style={{
-              animationDuration: `${Math.max(
-                1,
-                currentAd.displayDurationSeconds || 2
-              )}s`,
-              animationPlayState:
-                isDragging || isPageHidden ? "paused" : "running",
-            }}
-          />
-        </div>
-      )}
-
-      {/* Full-Screen Top Header Bar with Clearly Visible Close (X) Button */}
-      <div className="shrink-0 px-4 sm:px-6 pt-3 sm:pt-4 pb-2 safe-top flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider glass-card border border-cyan-400/40 text-blue-800 dark:text-cyan-200 shrink-0">
-            <Megaphone className="w-3.5 h-3.5 text-cyan-500" />
-            <span>Featured</span>
-          </span>
-          {isMulti && (
-            <span
-              data-testid="login-ad-counter"
-              className="px-2.5 py-1 rounded-full glass-card text-[11px] font-mono font-extrabold text-slate-700 dark:text-slate-200"
-            >
-              {activeIndex + 1} / {count}
-            </span>
-          )}
-        </div>
-
+      {/* Flipkart-Style Large Full-Width Liquid Glass Promotional Media Box */}
+      <div className="relative glass-card lg-holographic-rim rounded-[1.5rem] sm:rounded-[1.75rem] overflow-hidden border border-cyan-400/35 shadow-[0_18px_46px_-16px_rgba(11,22,48,0.28)]">
+        {/* Compact Close (X) Button inside Advertisement Box */}
         <button
           type="button"
           onClick={triggerClose}
           aria-label="Close advertisement"
           data-testid="login-ad-close"
-          className="w-10 h-10 rounded-full lg-circle-btn flex items-center justify-center text-slate-800 dark:text-white hover:text-rose-500 dark:hover:text-rose-300 cursor-pointer shrink-0 shadow-lg"
+          className="absolute top-2.5 right-2.5 z-20 w-8 h-8 rounded-full bg-slate-950/60 hover:bg-rose-600/90 border border-white/30 text-white flex items-center justify-center backdrop-blur-md transition cursor-pointer shadow-md"
         >
-          <X className="w-5 h-5" />
+          <X className="w-4 h-4" />
         </button>
-      </div>
 
-      {/* Full-Screen Horizontal Sliding Carousel Viewport */}
-      <div
-        className={`relative flex-1 min-h-0 w-full overflow-hidden touch-pan-y select-none ${
-          isMulti ? "cursor-grab active:cursor-grabbing" : ""
-        }`}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUpOrCancel}
-        onPointerCancel={handlePointerUpOrCancel}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        onTouchCancel={handleTouchEnd}
-      >
+        {/* Horizontal Sliding Viewport */}
         <div
-          data-testid="login-ad-track"
-          onTransitionEnd={handleTrackTransitionEnd}
-          className="flex h-full w-full will-change-transform"
-          style={{
-            transform: `translate3d(calc(-${trackIndex * 100}% + ${dragOffsetPx}px), 0, 0)`,
-            transition:
-              isDragging || instantJump
-                ? "none"
-                : `transform ${SLIDE_TRANSITION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`,
-          }}
+          className={`relative overflow-hidden touch-pan-y select-none ${
+            isMulti ? "cursor-grab active:cursor-grabbing" : ""
+          }`}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUpOrCancel}
+          onPointerCancel={handlePointerUpOrCancel}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
         >
-          {trackSlides.map((ad, slidePos) => {
-            const isClone =
-              useClones &&
-              (slidePos === 0 || slidePos === trackSlides.length - 1);
+          <div
+            data-testid="login-ad-track"
+            onTransitionEnd={handleTrackTransitionEnd}
+            className="flex w-full will-change-transform"
+            style={{
+              transform: `translate3d(calc(-${trackIndex * 100}% + ${dragOffsetPx}px), 0, 0)`,
+              transition:
+                isDragging || instantJump
+                  ? "none"
+                  : `transform ${SLIDE_TRANSITION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+            }}
+          >
+            {trackSlides.map((ad, slidePos) => {
+              const isClone =
+                useClones &&
+                (slidePos === 0 || slidePos === trackSlides.length - 1);
+              const isCurrentSlide = isMulti
+                ? !isClone && slidePos === trackIndex
+                : slidePos === 0;
 
-            const handleOptionalDestination = ad.destinationUrl
-              ? () => {
-                  if (didSwipeDragRef.current) return;
-                  window.open(
-                    ad.destinationUrl!,
-                    "_blank",
-                    "noopener,noreferrer"
-                  );
-                }
-              : undefined;
+              const handleOptionalDestination = ad.destinationUrl
+                ? () => {
+                    if (didSwipeDragRef.current) return;
+                    window.open(
+                      ad.destinationUrl!,
+                      "_blank",
+                      "noopener,noreferrer"
+                    );
+                  }
+                : undefined;
 
-            return (
-              <div
-                key={`${ad.id}-${slidePos}`}
-                aria-hidden={isClone || (isMulti && slidePos !== trackIndex)}
-                className="w-full min-w-full h-full shrink-0 px-3 sm:px-10 py-1 sm:py-3 flex flex-col items-center justify-center gap-3"
-              >
-                {/* Large Centered Responsive Universal Advertisement Frame */}
-                <div className="w-full max-w-5xl flex-1 min-h-0">
+              return (
+                <div
+                  key={`${ad.id}-${slidePos}`}
+                  aria-hidden={!isCurrentSlide}
+                  className="w-full min-w-full shrink-0"
+                >
                   <AdvertisementMediaFrame
-                    imageUrl={ad.imageUrl}
+                    mediaUrl={ad.mediaUrl || ad.imageUrl}
+                    mediaType={ad.mediaType}
+                    mimeType={ad.mimeType}
                     alt={ad.title}
-                    variant="fullscreen"
+                    variant="banner"
+                    isActiveSlide={isCurrentSlide}
+                    isPaused={isDragging || isClosing || isPageHidden}
+                    videoMuted={videoMuted}
+                    videoLoop={isLoop && count === 1}
+                    onToggleMute={() => setVideoMuted((m) => !m)}
+                    onVideoProgress={(ratio) => {
+                      if (isCurrentSlide) setVideoProgressRatio(ratio);
+                    }}
+                    onVideoEnded={() => {
+                      if (isCurrentSlide) {
+                        advanceAfterSlideComplete();
+                      }
+                    }}
+                    onVideoPlaybackFallback={() => {
+                      setVideoFallbackAdIds((prev) =>
+                        prev[ad.id] ? prev : { ...prev, [ad.id]: true }
+                      );
+                    }}
                     onMediaClick={handleOptionalDestination}
-                    className="shadow-[0_24px_60px_-16px_rgba(6,13,31,0.42)]"
+                    className="border-0 rounded-none"
                   />
+
+                  {/* Clean Compact Caption Strip (Title & Description Only — No VIEW Button) */}
+                  {(ad.title || ad.description) && (
+                    <div className="px-4 py-2.5 min-h-[3rem] bg-white/65 dark:bg-[#071127]/75 backdrop-blur-md border-t border-white/25 flex flex-col justify-center">
+                      {ad.title && (
+                        <h3 className="text-xs sm:text-sm font-black tracking-tight text-slate-900 dark:text-white leading-snug line-clamp-1">
+                          {ad.title}
+                        </h3>
+                      )}
+                      {ad.description && (
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300/85 leading-snug mt-0.5 line-clamp-1">
+                          {ad.description}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
+              );
+            })}
+          </div>
 
-                {/* Title & Description Only (No VIEW Button) */}
-                {(ad.title || ad.description) && (
-                  <div className="shrink-0 w-full max-w-2xl min-h-[3.25rem] text-center px-3 py-1">
-                    {ad.title && (
-                      <h2 className="text-base sm:text-xl font-black tracking-tight text-slate-900 dark:text-white leading-snug line-clamp-1">
-                        {ad.title}
-                      </h2>
-                    )}
-                    {ad.description && (
-                      <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300/90 leading-snug mt-0.5 line-clamp-2">
-                        {ad.description}
-                      </p>
-                    )}
-                  </div>
-                )}
+          {/* Left / Right Navigation Arrows (Multi-Ad Only) */}
+          {isMulti && (
+            <>
+              <div className="absolute left-2 sm:left-3 top-[102px] sm:top-[130px] md:top-[145px] -translate-y-1/2 z-10">
+                <button
+                  type="button"
+                  disabled={!canGoPrev}
+                  onClick={() => goPrev(true)}
+                  aria-label="Previous advertisement"
+                  data-testid="login-ad-prev"
+                  className="w-8 h-8 rounded-full lg-circle-btn flex items-center justify-center text-slate-800 dark:text-white opacity-85 hover:opacity-100 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
               </div>
-            );
-          })}
+              <div className="absolute right-2 sm:right-3 top-[102px] sm:top-[130px] md:top-[145px] -translate-y-1/2 z-10">
+                <button
+                  type="button"
+                  disabled={!canGoNext}
+                  onClick={() => goNext(true)}
+                  aria-label="Next advertisement"
+                  data-testid="login-ad-next"
+                  className="w-8 h-8 rounded-full lg-circle-btn flex items-center justify-center text-slate-800 dark:text-white opacity-85 hover:opacity-100 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </>
+          )}
         </div>
-
-        {/* Left / Right Navigation Arrows (Multi-Ad Only) */}
-        {isMulti && (
-          <>
-            <div className="absolute left-2.5 sm:left-5 top-1/2 -translate-y-1/2 z-10">
-              <button
-                type="button"
-                disabled={!canGoPrev}
-                onClick={() => goPrev(true)}
-                aria-label="Previous advertisement"
-                data-testid="login-ad-prev"
-                className="w-10 h-10 rounded-full lg-circle-btn flex items-center justify-center text-slate-800 dark:text-white opacity-90 hover:opacity-100 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
-              >
-                <ChevronLeft className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="absolute right-2.5 sm:right-5 top-1/2 -translate-y-1/2 z-10">
-              <button
-                type="button"
-                disabled={!canGoNext}
-                onClick={() => goNext(true)}
-                aria-label="Next advertisement"
-                data-testid="login-ad-next"
-                className="w-10 h-10 rounded-full lg-circle-btn flex items-center justify-center text-slate-800 dark:text-white opacity-90 hover:opacity-100 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
-              >
-                <ChevronRight className="w-5 h-5" />
-              </button>
-            </div>
-          </>
-        )}
       </div>
 
-      {/* Bottom Navigation Dots Strip (Multi-Ad Only) */}
+      {/* Flipkart-Style Sleek Pill Pagination Bar Below the Media Box */}
       {isMulti && (
         <div
           role="tablist"
           aria-label="Advertisement slides"
-          className="shrink-0 px-4 pt-1 pb-4 sm:pb-5 safe-bottom flex items-center justify-center gap-2"
+          className="flex items-center justify-center gap-1.5"
         >
           {ads.map((ad, idx) => {
             const isCurrent = idx === activeIndex;
@@ -670,17 +653,40 @@ export default function LoginAdvertisementCarousel({
                 aria-label={`Advertisement ${idx + 1}: ${ad.title}`}
                 data-testid={`login-ad-dot-${idx}`}
                 onClick={() => goToIndex(idx)}
-                className={`h-2.5 rounded-full transition-all duration-300 cursor-pointer ${
+                className={`relative h-1.5 rounded-full overflow-hidden transition-all duration-300 cursor-pointer ${
                   isCurrent
-                    ? "w-7 bg-gradient-to-r from-blue-500 via-cyan-400 to-violet-500 shadow-[0_0_12px_rgba(6,182,212,0.7)]"
-                    : "w-2.5 bg-slate-400/55 dark:bg-white/28 hover:bg-cyan-400/75"
+                    ? "w-8 bg-slate-400/35 dark:bg-white/20"
+                    : "w-2 bg-slate-400/50 dark:bg-white/25 hover:bg-cyan-400/70"
                 }`}
-              />
+              >
+                {isCurrent &&
+                  !isClosing &&
+                  (currentIsVideo ? (
+                    <span
+                      className="absolute inset-y-0 left-0 bg-gradient-to-r from-blue-600 via-cyan-500 to-violet-500 rounded-full transition-[width] duration-150"
+                      style={{
+                        width: `${Math.round(videoProgressRatio * 100)}%`,
+                      }}
+                    />
+                  ) : (
+                    <span
+                      key={`pill-${currentAd.id}-${activeIndex}-${playbackMode}-${timerResetNonce}`}
+                      className="absolute inset-0 bg-gradient-to-r from-blue-600 via-cyan-500 to-violet-500 rounded-full lg-ad-timer-bar"
+                      style={{
+                        animationDuration: `${Math.max(
+                          1,
+                          currentAd.displayDurationSeconds || 2
+                        )}s`,
+                        animationPlayState:
+                          isDragging || isPageHidden ? "paused" : "running",
+                      }}
+                    />
+                  ))}
+              </button>
             );
           })}
         </div>
       )}
-    </div>,
-    document.body
+    </section>
   );
 }

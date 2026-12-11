@@ -13,7 +13,7 @@
 --   * Enables Row Level Security (RLS) on `public.advertisements` and revokes
 --     all direct client PostgREST privileges from PUBLIC, anon, and authenticated.
 --   * Provisions the private `advertisements` Supabase Storage bucket
---     (`public = FALSE`, 5 MB max file size, JPEG / PNG / WebP only).
+--     (`public = FALSE`, 25 MB max file size, JPEG / PNG / WebP / MP4 / WebM).
 -- =============================================================================
 
 BEGIN;
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS public.advertisements (
   id SERIAL PRIMARY KEY,
   title TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
+  media_type TEXT NOT NULL DEFAULT 'IMAGE',
   storage_bucket TEXT NOT NULL DEFAULT 'advertisements',
   storage_path TEXT NOT NULL,
   mime_type TEXT NOT NULL,
@@ -41,6 +42,8 @@ CREATE TABLE IF NOT EXISTS public.advertisements (
   updated_by TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT advertisements_media_type_chk
+    CHECK (media_type IN ('IMAGE', 'VIDEO')),
   CONSTRAINT advertisements_display_duration_chk
     CHECK (display_duration_seconds >= 1 AND display_duration_seconds <= 60),
   CONSTRAINT advertisements_campaign_duration_chk
@@ -48,6 +51,10 @@ CREATE TABLE IF NOT EXISTS public.advertisements (
   CONSTRAINT advertisements_display_order_chk
     CHECK (display_order >= 1)
 );
+
+-- Additive column upgrade if `public.advertisements` was created before video support
+ALTER TABLE public.advertisements
+  ADD COLUMN IF NOT EXISTS media_type TEXT NOT NULL DEFAULT 'IMAGE';
 
 CREATE INDEX IF NOT EXISTS advertisements_active_schedule_idx
   ON public.advertisements (is_active, campaign_start_date, expiry_date, display_order, id);
@@ -67,13 +74,14 @@ REVOKE ALL ON SEQUENCE public.advertisements_id_seq FROM anon;
 REVOKE ALL ON SEQUENCE public.advertisements_id_seq FROM authenticated;
 
 -- Provision private `advertisements` bucket in Supabase Storage (never public)
+-- Supports Images (JPEG/PNG/WebP) and Videos (MP4/WebM) up to 25 MB
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
   'advertisements',
   'advertisements',
   FALSE,
-  5242880,
-  ARRAY['image/jpeg', 'image/png', 'image/webp']
+  26214400,
+  ARRAY['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm']
 )
 ON CONFLICT (id) DO UPDATE SET
   public = FALSE,

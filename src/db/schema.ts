@@ -660,6 +660,7 @@ export const advertisements = pgTable(
     id: serial("id").primaryKey(),
     title: text("title").notNull(),
     description: text("description").notNull().default(""),
+    mediaType: text("media_type").notNull().default("IMAGE"), // IMAGE | VIDEO
     storageBucket: text("storage_bucket").notNull().default("advertisements"),
     storagePath: text("storage_path").notNull(),
     mimeType: text("mime_type").notNull(),

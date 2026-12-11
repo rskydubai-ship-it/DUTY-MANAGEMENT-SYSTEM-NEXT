@@ -9,7 +9,8 @@
 
 import { validateSafetyPassImageBytes } from "./safety-pass-validation";
 
-export const AD_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
+export const AD_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB for images
+export const AD_DEFAULT_MAX_VIDEO_MB = 25; // Configurable via NEXT_PUBLIC_AD_MAX_VIDEO_MB / AD_MAX_VIDEO_MB (1..50 MB)
 export const AD_MAX_DIMENSION = 10_000;
 export const AD_DEFAULT_DISPLAY_DURATION_SECONDS = 2;
 export const AD_MIN_DISPLAY_DURATION_SECONDS = 1;
@@ -20,8 +21,27 @@ export const AD_DEFAULT_CAMPAIGN_DURATION_DAYS = 7;
 export const AD_MIN_CAMPAIGN_DURATION_DAYS = 1;
 export const AD_MAX_CAMPAIGN_DURATION_DAYS = 365;
 
-export type AdvertisementMimeType = "image/jpeg" | "image/png" | "image/webp";
-export type AdvertisementExtension = "jpg" | "png" | "webp";
+export function getAdMaxVideoBytes(): number {
+  const raw =
+    (typeof process !== "undefined" &&
+      (process.env?.AD_MAX_VIDEO_MB ||
+        process.env?.NEXT_PUBLIC_AD_MAX_VIDEO_MB)) ||
+    "";
+  const parsed = Number(raw);
+  const mb =
+    Number.isFinite(parsed) && parsed >= 1 && parsed <= 50
+      ? Math.floor(parsed)
+      : AD_DEFAULT_MAX_VIDEO_MB;
+  return mb * 1024 * 1024;
+}
+
+export type AdvertisementMediaType = "IMAGE" | "VIDEO";
+export type AdvertisementImageMimeType = "image/jpeg" | "image/png" | "image/webp";
+export type AdvertisementVideoMimeType = "video/mp4" | "video/webm";
+export type AdvertisementMimeType =
+  | AdvertisementImageMimeType
+  | AdvertisementVideoMimeType;
+export type AdvertisementExtension = "jpg" | "png" | "webp" | "mp4" | "webm";
 export type AdvertisementCampaignStatus =
   | "ACTIVE"
   | "SCHEDULED"
@@ -53,12 +73,22 @@ export function isValidAdvertisementPlaybackMode(
 
 export interface AdvertisementImageValidationResult {
   valid: boolean;
+  mediaType?: AdvertisementMediaType;
   mimeType?: AdvertisementMimeType;
   ext?: AdvertisementExtension;
   width?: number;
   height?: number;
   sizeBytes: number;
   error?: string;
+}
+
+export function inferAdvertisementMediaType(
+  mimeType?: string | null,
+  storedMediaType?: string | null
+): AdvertisementMediaType {
+  if (String(storedMediaType || "").toUpperCase() === "VIDEO") return "VIDEO";
+  if (String(mimeType || "").toLowerCase().startsWith("video/")) return "VIDEO";
+  return "IMAGE";
 }
 
 export interface CampaignScheduleMetrics {
@@ -77,7 +107,10 @@ export interface PublicAdvertisementItem {
   id: number;
   title: string;
   description: string;
+  mediaType: AdvertisementMediaType;
+  mimeType: string;
   imageUrl: string;
+  mediaUrl: string;
   imageWidth: number | null;
   imageHeight: number | null;
   destinationUrl: string | null;
@@ -90,7 +123,6 @@ export interface PublicAdvertisementItem {
 }
 
 export interface AdminAdvertisementItem extends PublicAdvertisementItem {
-  mimeType: string;
   fileSizeBytes: number;
   originalFilename: string | null;
   lastActiveDate: string;
@@ -421,6 +453,7 @@ function validateWebpBytes(bytes: Uint8Array): AdvertisementImageValidationResul
 
   return {
     valid: true,
+    mediaType: "IMAGE",
     mimeType: "image/webp",
     ext: "webp",
     width,
@@ -475,6 +508,7 @@ export function validateAdvertisementImageBytes(
   if (rasterCheck.valid && rasterCheck.mimeType && rasterCheck.ext) {
     return {
       valid: true,
+      mediaType: "IMAGE",
       mimeType: rasterCheck.mimeType,
       ext: rasterCheck.ext,
       width: rasterCheck.width,
@@ -489,5 +523,185 @@ export function validateAdvertisementImageBytes(
     error:
       rasterCheck.error ||
       "Invalid image file. Only JPG, JPEG, PNG, and WebP images up to 5 MB are allowed.",
+  };
+}
+
+/**
+ * Validates raw MP4 or WebM video header bytes by actual binary container signature
+ * (ISO BMFF `ftyp` box for MP4; EBML `1A 45 DF A3` + `webm` DocType for WebM)
+ * and total file size against the configurable video limit (default 25 MB).
+ */
+export function validateAdvertisementVideoBytes(
+  headerBytes: Uint8Array,
+  totalSizeBytes: number = headerBytes.length
+): AdvertisementImageValidationResult {
+  const maxVideoBytes = getAdMaxVideoBytes();
+  const maxVideoMb = Math.round(maxVideoBytes / (1024 * 1024));
+
+  if (!headerBytes || headerBytes.length < 16 || totalSizeBytes <= 0) {
+    return {
+      valid: false,
+      sizeBytes: totalSizeBytes,
+      error: "Video file is empty or truncated.",
+    };
+  }
+
+  if (totalSizeBytes > maxVideoBytes) {
+    return {
+      valid: false,
+      sizeBytes: totalSizeBytes,
+      error: `Video exceeds the ${maxVideoMb} MB limit (${(
+        totalSizeBytes /
+        (1024 * 1024)
+      ).toFixed(2)} MB).`,
+    };
+  }
+
+  // 1. MP4 (ISO Base Media File Format): bytes 4..7 === 'ftyp' (0x66 0x74 0x79 0x70)
+  if (
+    headerBytes[4] === 0x66 &&
+    headerBytes[5] === 0x74 &&
+    headerBytes[6] === 0x79 &&
+    headerBytes[7] === 0x70
+  ) {
+    const boxSize =
+      ((headerBytes[0] << 24) >>> 0) +
+      ((headerBytes[1] << 16) >>> 0) +
+      ((headerBytes[2] << 8) >>> 0) +
+      (headerBytes[3] >>> 0);
+    const majorBrand = String.fromCharCode(
+      headerBytes[8],
+      headerBytes[9],
+      headerBytes[10],
+      headerBytes[11]
+    );
+    const allowedMp4Brands = new Set([
+      "isom",
+      "iso2",
+      "iso3",
+      "iso4",
+      "iso5",
+      "iso6",
+      "mp41",
+      "mp42",
+      "avc1",
+      "M4V ",
+      "M4VH",
+      "M4VP",
+      "MSNV",
+      "dash",
+      "qt  ",
+      "3gp4",
+      "3gp5",
+    ]);
+    if (boxSize >= 16 && allowedMp4Brands.has(majorBrand)) {
+      return {
+        valid: true,
+        mediaType: "VIDEO",
+        mimeType: "video/mp4",
+        ext: "mp4",
+        sizeBytes: totalSizeBytes,
+      };
+    }
+    return {
+      valid: false,
+      sizeBytes: totalSizeBytes,
+      error: `Unsupported ISO media container brand (${majorBrand.trim() || "unknown"}). Please upload a standard MP4 video.`,
+    };
+  }
+
+  // 2. WebM (Matroska/EBML): magic bytes 1A 45 DF A3 + "webm" DocType in header
+  if (
+    headerBytes[0] === 0x1a &&
+    headerBytes[1] === 0x45 &&
+    headerBytes[2] === 0xdf &&
+    headerBytes[3] === 0xa3
+  ) {
+    const scanLimit = Math.min(headerBytes.length, 4096);
+    let hasWebmBrand = false;
+    for (let i = 4; i <= scanLimit - 4; i++) {
+      if (
+        headerBytes[i] === 0x77 && // w
+        headerBytes[i + 1] === 0x65 && // e
+        headerBytes[i + 2] === 0x62 && // b
+        headerBytes[i + 3] === 0x6d // m
+      ) {
+        hasWebmBrand = true;
+        break;
+      }
+    }
+    if (hasWebmBrand) {
+      return {
+        valid: true,
+        mediaType: "VIDEO",
+        mimeType: "video/webm",
+        ext: "webm",
+        sizeBytes: totalSizeBytes,
+      };
+    }
+    return {
+      valid: false,
+      sizeBytes: totalSizeBytes,
+      error:
+        "EBML container is not a valid WebM video (missing webm DocType). Only MP4 and WebM videos are allowed.",
+    };
+  }
+
+  return {
+    valid: false,
+    sizeBytes: totalSizeBytes,
+    error:
+      "Invalid video file signature. Only genuine MP4 and WebM video files are allowed.",
+  };
+}
+
+/**
+ * Automatic media validator for both Images (JPG, JPEG, PNG, WebP) and Videos (MP4, WebM).
+ * Inspects actual binary magic bytes rather than trusting filename extensions or claimed MIME types.
+ */
+export function validateAdvertisementMediaBytes(
+  bytes: Uint8Array,
+  totalSizeBytes: number = bytes.length
+): AdvertisementImageValidationResult {
+  if (!bytes || bytes.length === 0 || totalSizeBytes <= 0) {
+    return {
+      valid: false,
+      sizeBytes: 0,
+      error: "Advertisement media file is empty (0 bytes).",
+    };
+  }
+
+  // Detect video signatures first (MP4 `ftyp` or WebM `1A 45 DF A3`)
+  const looksMp4 =
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70;
+  const looksEbml =
+    bytes.length >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3;
+
+  if (looksMp4 || looksEbml) {
+    return validateAdvertisementVideoBytes(bytes, totalSizeBytes);
+  }
+
+  // Otherwise validate as a complete raster image (JPG/JPEG, PNG, WebP)
+  const imgResult = validateAdvertisementImageBytes(bytes);
+  if (imgResult.valid) {
+    return {
+      ...imgResult,
+      mediaType: "IMAGE",
+    };
+  }
+
+  return {
+    valid: false,
+    sizeBytes: totalSizeBytes,
+    error:
+      "Unsupported or invalid media file. Upload a valid Image (JPG, JPEG, PNG, WebP up to 5 MB) or Video (MP4, WebM).",
   };
 }

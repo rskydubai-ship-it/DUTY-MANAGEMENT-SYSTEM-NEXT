@@ -6,6 +6,7 @@ import {
   AD_DEFAULT_PLAYBACK_MODE,
   computeCampaignSchedule,
   getTodayIstDateString,
+  inferAdvertisementMediaType,
   type PublicAdvertisementItem,
 } from "@/lib/advertisements";
 import {
@@ -88,11 +89,19 @@ export async function GET() {
           return null;
         }
 
+        const mediaType = inferAdvertisementMediaType(
+          row.mimeType,
+          row.mediaType
+        );
+
         return {
           id: row.id,
           title: row.title,
           description: row.description,
+          mediaType,
+          mimeType: row.mimeType,
           imageUrl: signedUrl,
+          mediaUrl: signedUrl,
           imageWidth: row.imageWidth ?? null,
           imageHeight: row.imageHeight ?? null,
           destinationUrl: row.destinationUrl ?? null,

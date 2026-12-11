@@ -16,6 +16,8 @@ import {
   Clock,
   Edit3,
   Eye,
+  Film,
+  Image as ImageIcon,
   Link2,
   Loader2,
   Megaphone,
@@ -39,15 +41,18 @@ import {
   AD_DISPLAY_DURATION_PRESETS,
   AD_MAX_CAMPAIGN_DURATION_DAYS,
   AD_MAX_DISPLAY_DURATION_SECONDS,
+  AD_MAX_IMAGE_BYTES,
   AD_MIN_CAMPAIGN_DURATION_DAYS,
   AD_MIN_DISPLAY_DURATION_SECONDS,
   computeCampaignSchedule,
   formatIstDateHuman,
+  getAdMaxVideoBytes,
   getTodayIstDateString,
   normalizeAdvertisementPlaybackMode,
-  validateAdvertisementImageBytes,
+  validateAdvertisementMediaBytes,
   type AdminAdvertisementItem,
   type AdvertisementCampaignStatus,
+  type AdvertisementMediaType,
   type AdvertisementPlaybackMode,
 } from "@/lib/advertisements";
 
@@ -65,13 +70,17 @@ interface AdFormState {
   campaignDurationDays: number;
   displayOrder: number;
   isActive: boolean;
-  existingImageUrl: string;
+  existingMediaUrl: string;
+  existingMediaType: AdvertisementMediaType;
+  existingMimeType: string;
 }
 
 interface PreviewModalData {
   title: string;
   description: string;
-  imageUrl: string;
+  mediaUrl: string;
+  mediaType: AdvertisementMediaType;
+  mimeType: string;
   destinationUrl: string | null;
   displayDurationSeconds: number;
   status: AdvertisementCampaignStatus;
@@ -80,6 +89,56 @@ interface PreviewModalData {
   expiryDate: string;
   remainingDays: number;
   campaignDurationDays: number;
+}
+
+interface SelectedMediaMeta {
+  mediaType: AdvertisementMediaType;
+  mimeType: string;
+  width: number | null;
+  height: number | null;
+  sizeBytes: number;
+}
+
+const SIGNED_UPLOAD_THRESHOLD_BYTES = 3_500_000;
+
+function probeVideoDimensions(
+  objectUrl: string
+): Promise<{ width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    if (typeof document === "undefined") {
+      resolve(null);
+      return;
+    }
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    video.muted = true;
+    video.playsInline = true;
+    let settled = false;
+    const finish = (dims: { width: number; height: number } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      video.removeAttribute("src");
+      try {
+        video.load();
+      } catch {
+        // Ignore cleanup errors
+      }
+      resolve(dims);
+    };
+    const timer = setTimeout(() => finish(null), 2000);
+    video.onloadedmetadata = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        finish({ width: video.videoWidth, height: video.videoHeight });
+      } else {
+        finish(null);
+      }
+    };
+    video.onerror = () => finish(null);
+    video.src = objectUrl;
+  });
 }
 
 function buildEmptyForm(todayIst: string, nextOrder: number): AdFormState {
@@ -93,7 +152,9 @@ function buildEmptyForm(todayIst: string, nextOrder: number): AdFormState {
     campaignDurationDays: AD_DEFAULT_CAMPAIGN_DURATION_DAYS,
     displayOrder: nextOrder,
     isActive: true,
-    existingImageUrl: "",
+    existingMediaUrl: "",
+    existingMediaType: "IMAGE",
+    existingMimeType: "",
   };
 }
 
@@ -129,6 +190,9 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   const [busy, setBusy] = useState(false);
   const [migration0008Applied, setMigration0008Applied] = useState(true);
   const [storageConfigured, setStorageConfigured] = useState(true);
+  const [maxVideoBytes, setMaxVideoBytes] = useState<number>(() =>
+    getAdMaxVideoBytes()
+  );
   const [statusFilter, setStatusFilter] = useState<
     "ALL" | AdvertisementCampaignStatus
   >("ALL");
@@ -143,14 +207,12 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
     buildEmptyForm(getTodayIstDateString(), 1)
   );
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [selectedImageMeta, setSelectedImageMeta] = useState<{
-    width: number;
-    height: number;
-    sizeBytes: number;
-  } | null>(null);
+  const [selectedMediaMeta, setSelectedMediaMeta] =
+    useState<SelectedMediaMeta | null>(null);
   const [localPreviewUrl, setLocalPreviewUrl] = useState<string>("");
   const [fileError, setFileError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [uploadStageLabel, setUploadStageLabel] = useState<string | null>(null);
 
   const [previewAd, setPreviewAd] = useState<PreviewModalData | null>(null);
   const [deleteTarget, setDeleteTarget] =
@@ -190,6 +252,9 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
         const mode = normalizeAdvertisementPlaybackMode(json.playbackMode);
         setSavedPlaybackMode(mode);
         setPlaybackModeDraft(mode);
+      }
+      if (typeof json.maxVideoBytes === "number" && json.maxVideoBytes > 0) {
+        setMaxVideoBytes(json.maxVideoBytes);
       }
       setMigration0008Applied(json.migration0008Applied !== false);
       setStorageConfigured(json.storageConfigured !== false);
@@ -237,9 +302,10 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   const openCreateForm = () => {
     revokeLocalPreview();
     setSelectedFile(null);
-    setSelectedImageMeta(null);
+    setSelectedMediaMeta(null);
     setFileError(null);
     setFormError(null);
+    setUploadStageLabel(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
     const nextOrder =
       ads.length > 0 ? Math.max(...ads.map((a) => a.displayOrder)) + 1 : 1;
@@ -250,17 +316,16 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   const openEditForm = (ad: AdminAdvertisementItem) => {
     revokeLocalPreview();
     setSelectedFile(null);
-    setSelectedImageMeta(
-      ad.imageWidth && ad.imageHeight
-        ? {
-            width: ad.imageWidth,
-            height: ad.imageHeight,
-            sizeBytes: ad.fileSizeBytes,
-          }
-        : null
-    );
+    setSelectedMediaMeta({
+      mediaType: ad.mediaType,
+      mimeType: ad.mimeType,
+      width: ad.imageWidth ?? null,
+      height: ad.imageHeight ?? null,
+      sizeBytes: ad.fileSizeBytes,
+    });
     setFileError(null);
     setFormError(null);
+    setUploadStageLabel(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
     setForm({
       id: ad.id,
@@ -272,7 +337,9 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
       campaignDurationDays: ad.campaignDurationDays,
       displayOrder: ad.displayOrder,
       isActive: ad.isActive,
-      existingImageUrl: ad.imageUrl,
+      existingMediaUrl: ad.mediaUrl || ad.imageUrl,
+      existingMediaType: ad.mediaType,
+      existingMimeType: ad.mimeType,
     });
     setShowForm(true);
   };
@@ -280,27 +347,76 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   const closeForm = () => {
     revokeLocalPreview();
     setSelectedFile(null);
-    setSelectedImageMeta(null);
+    setSelectedMediaMeta(null);
     setFileError(null);
     setFormError(null);
+    setUploadStageLabel(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
     setShowForm(false);
   };
 
-  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleMediaPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setFileError(null);
     setFormError(null);
 
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const check = validateAdvertisementImageBytes(bytes);
-      if (!check.valid) {
+      const maxVideoMb = Math.round(maxVideoBytes / (1024 * 1024));
+      if (file.size <= 0) {
+        setFileError("Selected file is empty (0 bytes).");
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        return;
+      }
+
+      // Inspect header first (64 KB) for instant video detection without loading multi-MB video into RAM
+      const headerBytes = new Uint8Array(
+        await file.slice(0, Math.min(file.size, 65536)).arrayBuffer()
+      );
+      const looksLikeVideo =
+        (headerBytes.length >= 12 &&
+          headerBytes[4] === 0x66 &&
+          headerBytes[5] === 0x74 &&
+          headerBytes[6] === 0x79 &&
+          headerBytes[7] === 0x70) ||
+        (headerBytes.length >= 4 &&
+          headerBytes[0] === 0x1a &&
+          headerBytes[1] === 0x45 &&
+          headerBytes[2] === 0xdf &&
+          headerBytes[3] === 0xa3);
+
+      let check;
+      if (looksLikeVideo) {
+        if (file.size > maxVideoBytes) {
+          setSelectedFile(null);
+          revokeLocalPreview();
+          setFileError(
+            `Video exceeds the ${maxVideoMb} MB limit (${formatBytes(file.size)}).`
+          );
+          if (fileInputRef.current) fileInputRef.current.value = "";
+          return;
+        }
+        check = validateAdvertisementMediaBytes(headerBytes, file.size);
+      } else {
+        if (file.size > AD_MAX_IMAGE_BYTES) {
+          setSelectedFile(null);
+          revokeLocalPreview();
+          setFileError(
+            `Image exceeds the 5 MB limit (${formatBytes(file.size)}). For videos, upload MP4 or WebM up to ${maxVideoMb} MB.`
+          );
+          if (fileInputRef.current) fileInputRef.current.value = "";
+          return;
+        }
+        const fullBytes = new Uint8Array(await file.arrayBuffer());
+        check = validateAdvertisementMediaBytes(fullBytes, file.size);
+      }
+
+      if (!check.valid || !check.mediaType || !check.mimeType) {
         setSelectedFile(null);
         revokeLocalPreview();
         setFileError(
-          check.error || "Please select a valid JPG, JPEG, PNG, or WebP image."
+          check.error ||
+            "Please select a valid Image (JPG, JPEG, PNG, WebP) or Video (MP4, WebM)."
         );
         if (fileInputRef.current) fileInputRef.current.value = "";
         return;
@@ -311,17 +427,29 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
       localPreviewUrlRef.current = objUrl;
       setLocalPreviewUrl(objUrl);
       setSelectedFile(file);
-      setSelectedImageMeta(
-        check.width && check.height
-          ? {
-              width: check.width,
-              height: check.height,
-              sizeBytes: check.sizeBytes,
-            }
-          : null
-      );
+
+      const initialMeta: SelectedMediaMeta = {
+        mediaType: check.mediaType,
+        mimeType: check.mimeType,
+        width: check.width ?? null,
+        height: check.height ?? null,
+        sizeBytes: file.size,
+      };
+      setSelectedMediaMeta(initialMeta);
+
+      // Probe video resolution asynchronously for metadata display & server record
+      if (check.mediaType === "VIDEO") {
+        const dims = await probeVideoDimensions(objUrl);
+        if (dims && localPreviewUrlRef.current === objUrl) {
+          setSelectedMediaMeta((prev) =>
+            prev
+              ? { ...prev, width: dims.width, height: dims.height }
+              : initialMeta
+          );
+        }
+      }
     } catch {
-      setFileError("Unable to read selected image file.");
+      setFileError("Unable to read selected advertisement file.");
     }
   };
 
@@ -335,35 +463,111 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
       return;
     }
     if (!form.id && !selectedFile) {
-      setFormError("Please upload an advertisement image (JPG, PNG, or WebP).");
+      setFormError(
+        "Please upload an advertisement image (JPG, JPEG, PNG, WebP) or video (MP4, WebM)."
+      );
       return;
     }
 
     setBusy(true);
     try {
-      const fd = new FormData();
-      if (form.id !== null) {
-        fd.append("id", String(form.id));
-      }
-      fd.append("title", trimmedTitle);
-      fd.append("description", form.description.trim());
-      fd.append("destinationUrl", form.destinationUrl.trim());
-      fd.append(
-        "displayDurationSeconds",
-        String(form.displayDurationSeconds)
+      const useSignedDirectUpload = Boolean(
+        selectedFile &&
+          selectedMediaMeta &&
+          (selectedMediaMeta.mediaType === "VIDEO" ||
+            selectedFile.size > SIGNED_UPLOAD_THRESHOLD_BYTES)
       );
-      fd.append("campaignStartDate", form.campaignStartDate);
-      fd.append("campaignDurationDays", String(form.campaignDurationDays));
-      fd.append("displayOrder", String(form.displayOrder));
-      fd.append("isActive", form.isActive ? "true" : "false");
-      if (selectedFile) {
-        fd.append("image", selectedFile);
+
+      let res: Response;
+      if (useSignedDirectUpload && selectedFile && selectedMediaMeta) {
+        // Step 1: Mint single-use signed upload URL from Admin API (bypasses 4.5 MB serverless body limit)
+        setUploadStageLabel("Preparing secure upload...");
+        const signRes = await fetch("/api/admin/advertisements/upload-url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            fileName: selectedFile.name,
+            mimeType: selectedMediaMeta.mimeType,
+            sizeBytes: selectedFile.size,
+          }),
+        });
+        const signJson = await signRes.json().catch(() => ({}));
+        if (!signRes.ok || !signJson.uploadUrl || !signJson.storagePath) {
+          setFormError(
+            signJson.error || "Unable to initialize secure media upload."
+          );
+          return;
+        }
+
+        // Step 2: Upload raw media directly to Supabase private Storage via signed URL
+        setUploadStageLabel(
+          selectedMediaMeta.mediaType === "VIDEO"
+            ? "Uploading video..."
+            : "Uploading media..."
+        );
+        const putRes = await fetch(signJson.uploadUrl, {
+          method: "PUT",
+          headers: {
+            "Content-Type": selectedMediaMeta.mimeType,
+            "x-upsert": "false",
+          },
+          body: selectedFile,
+        });
+        if (!putRes.ok) {
+          setFormError(
+            "Direct media upload to private Storage failed. Please verify the file and try again."
+          );
+          return;
+        }
+
+        // Step 3: Finalize DB record & trigger server-side binary signature verification
+        setUploadStageLabel("Verifying media & saving...");
+        res = await fetch("/api/admin/advertisements", {
+          method: form.id !== null ? "PATCH" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(form.id !== null ? { id: form.id } : {}),
+            title: trimmedTitle,
+            description: form.description.trim(),
+            destinationUrl: form.destinationUrl.trim(),
+            displayDurationSeconds: form.displayDurationSeconds,
+            campaignStartDate: form.campaignStartDate,
+            campaignDurationDays: form.campaignDurationDays,
+            displayOrder: form.displayOrder,
+            isActive: form.isActive,
+            uploadedStoragePath: signJson.storagePath,
+            uploadedOriginalFilename: selectedFile.name,
+            mediaWidth: selectedMediaMeta.width,
+            mediaHeight: selectedMediaMeta.height,
+          }),
+        });
+      } else {
+        setUploadStageLabel("Saving...");
+        const fd = new FormData();
+        if (form.id !== null) {
+          fd.append("id", String(form.id));
+        }
+        fd.append("title", trimmedTitle);
+        fd.append("description", form.description.trim());
+        fd.append("destinationUrl", form.destinationUrl.trim());
+        fd.append(
+          "displayDurationSeconds",
+          String(form.displayDurationSeconds)
+        );
+        fd.append("campaignStartDate", form.campaignStartDate);
+        fd.append("campaignDurationDays", String(form.campaignDurationDays));
+        fd.append("displayOrder", String(form.displayOrder));
+        fd.append("isActive", form.isActive ? "true" : "false");
+        if (selectedFile) {
+          fd.append("media", selectedFile);
+        }
+
+        res = await fetch("/api/admin/advertisements", {
+          method: form.id !== null ? "PATCH" : "POST",
+          body: fd,
+        });
       }
 
-      const res = await fetch("/api/admin/advertisements", {
-        method: form.id !== null ? "PATCH" : "POST",
-        body: fd,
-      });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setFormError(json.error || "Could not save advertisement.");
@@ -382,6 +586,7 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
     } catch {
       setFormError("Network error while saving advertisement.");
     } finally {
+      setUploadStageLabel(null);
       setBusy(false);
     }
   };
@@ -503,15 +708,23 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   };
 
   const openDraftPreview = () => {
-    const imgUrl = localPreviewUrl || form.existingImageUrl;
-    if (!imgUrl) {
-      setFormError("Upload an advertisement image to preview it.");
+    const mediaUrl = localPreviewUrl || form.existingMediaUrl;
+    if (!mediaUrl) {
+      setFormError("Upload an advertisement image or video to preview it.");
       return;
     }
+    const mediaType: AdvertisementMediaType = localPreviewUrl
+      ? selectedMediaMeta?.mediaType || "IMAGE"
+      : form.existingMediaType;
+    const mimeType = localPreviewUrl
+      ? selectedMediaMeta?.mimeType || ""
+      : form.existingMimeType;
     setPreviewAd({
       title: form.title.trim() || "Untitled Advertisement",
       description: form.description.trim(),
-      imageUrl: imgUrl,
+      mediaUrl,
+      mediaType,
+      mimeType,
       destinationUrl: form.destinationUrl.trim() || null,
       displayDurationSeconds: form.displayDurationSeconds,
       status: liveFormSchedule.status,
@@ -527,7 +740,9 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
     setPreviewAd({
       title: ad.title,
       description: ad.description,
-      imageUrl: ad.imageUrl,
+      mediaUrl: ad.mediaUrl || ad.imageUrl,
+      mediaType: ad.mediaType,
+      mimeType: ad.mimeType,
       destinationUrl: ad.destinationUrl,
       displayDurationSeconds: ad.displayDurationSeconds,
       status: ad.status,
@@ -540,7 +755,14 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   };
 
   const systemReady = migration0008Applied && storageConfigured;
-  const activePreviewImageUrl = localPreviewUrl || form.existingImageUrl;
+  const activePreviewMediaUrl = localPreviewUrl || form.existingMediaUrl;
+  const activePreviewMediaType: AdvertisementMediaType = localPreviewUrl
+    ? selectedMediaMeta?.mediaType || "IMAGE"
+    : form.existingMediaType;
+  const activePreviewMimeType = localPreviewUrl
+    ? selectedMediaMeta?.mimeType || ""
+    : form.existingMimeType;
+  const maxVideoMb = Math.round(maxVideoBytes / (1024 * 1024));
 
   return (
     <div className="lg-page-enter space-y-5">
@@ -698,8 +920,9 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                 <span>Advertisement Playback Mode</span>
               </h4>
               <p className="text-[11px] text-slate-600 dark:text-slate-300/80 mt-0.5">
-                Controls whether the full-screen Login Carousel repeats
-                indefinitely or auto-closes after playing all active ads once.
+                Controls whether the Login Advertisement Carousel repeats
+                indefinitely or stops displaying after playing all active ads
+                once. Video ads always play completely before advancing.
               </p>
             </div>
             <span
@@ -814,8 +1037,8 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                 </span>
               </h4>
               <p className="text-[11px] text-slate-600 dark:text-slate-300/80">
-                Configure image, copy, slide duration, and Asia/Kolkata campaign
-                schedule independently.
+                Upload an image or video, configure title, slide duration, and
+                Asia/Kolkata campaign schedule independently.
               </p>
             </div>
             <button
@@ -835,57 +1058,92 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
 
           <form onSubmit={handleSubmitForm} className="space-y-5">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* Left Column: Image Upload + Live Aspect-Ratio Preview */}
+              {/* Left Column: Image / Video Upload + Live Preview */}
               <div className="lg:col-span-5 space-y-3">
-                <label className="text-xs font-extrabold block">
-                  Advertisement Image{" "}
-                  {form.id === null ? "*" : "(Optional replacement)"}
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-extrabold block">
+                    Advertisement Media (Image / Video){" "}
+                    {form.id === null ? "*" : "(Optional replacement)"}
+                  </label>
+                  {activePreviewMediaUrl && (
+                    <span
+                      data-testid="ad-detected-media-type"
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-black border inline-flex items-center gap-1 ${
+                        activePreviewMediaType === "VIDEO"
+                          ? "bg-violet-500/18 border-violet-400/50 text-violet-700 dark:text-violet-200"
+                          : "bg-cyan-500/18 border-cyan-400/50 text-blue-700 dark:text-cyan-200"
+                      }`}
+                    >
+                      {activePreviewMediaType === "VIDEO" ? (
+                        <Film className="w-3 h-3" />
+                      ) : (
+                        <ImageIcon className="w-3 h-3" />
+                      )}
+                      <span>
+                        Auto-Detected:{" "}
+                        {activePreviewMediaType === "VIDEO" ? "VIDEO" : "IMAGE"}
+                      </span>
+                    </span>
+                  )}
+                </div>
 
                 <div className="rounded-2xl lg-subpanel p-3 space-y-3">
                   <AdvertisementMediaFrame
-                    imageUrl={activePreviewImageUrl}
+                    mediaUrl={activePreviewMediaUrl}
+                    mediaType={activePreviewMediaType}
+                    mimeType={activePreviewMimeType}
                     alt={form.title.trim() || "Advertisement preview"}
                     variant="stage"
-                    emptyTitle="No image selected yet"
-                    emptySubtitle="Auto-fits any image size & aspect ratio with matching ambient backdrop (zero cropping)"
+                    showVideoControls={activePreviewMediaType === "VIDEO"}
+                    videoLoop={activePreviewMediaType === "VIDEO"}
+                    emptyTitle="No image or video selected yet"
+                    emptySubtitle="Auto-detects Images (JPG, JPEG, PNG, WebP) and Videos (MP4, WebM) — zero stretching or cropping"
                   />
 
-                  {selectedImageMeta && (
+                  {selectedMediaMeta && (
                     <div className="text-[10px] font-mono font-bold text-center text-blue-700 dark:text-cyan-300">
-                      Original: {selectedImageMeta.width}×
-                      {selectedImageMeta.height} ·{" "}
-                      {formatBytes(selectedImageMeta.sizeBytes)} · Auto-fitted
-                      (aspect ratio preserved)
+                      {selectedMediaMeta.mediaType === "VIDEO"
+                        ? "VIDEO"
+                        : "IMAGE"}
+                      {" · "}
+                      {selectedMediaMeta.width && selectedMediaMeta.height
+                        ? `${selectedMediaMeta.width}×${selectedMediaMeta.height} · `
+                        : ""}
+                      {formatBytes(selectedMediaMeta.sizeBytes)} · Aspect ratio
+                      preserved
                     </div>
                   )}
 
                   <label className="w-full py-2.5 px-3.5 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer">
                     <Upload className="w-4 h-4" />
-                    <span>
+                    <span className="truncate">
                       {selectedFile
                         ? `Selected: ${selectedFile.name}`
                         : form.id !== null
-                          ? "Replace Advertisement Image"
-                          : "Upload Advertisement Image"}
+                          ? "Replace Image or Video"
+                          : "Upload Image or Video"}
                     </span>
                     <input
                       ref={fileInputRef}
+                      data-testid="ad-media-file-input"
                       type="file"
-                      accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
-                      onChange={(e) => void handleImagePick(e)}
+                      accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,.jpg,.jpeg,.png,.webp,.mp4,.webm"
+                      onChange={(e) => void handleMediaPick(e)}
                       disabled={busy}
                       className="hidden"
                     />
                   </label>
 
                   <p className="text-[10px] text-slate-500 dark:text-slate-400 text-center">
-                    Supports JPG, JPEG, PNG, or WebP · Max 5 MB · Stored in
-                    private Supabase Storage
+                    Images: JPG, JPEG, PNG, WebP (max 5 MB) · Videos: MP4, WebM
+                    (max {maxVideoMb} MB) · Stored in private Supabase Storage
                   </p>
 
                   {fileError && (
-                    <p className="text-[11px] font-bold text-rose-600 dark:text-rose-300 text-center">
+                    <p
+                      data-testid="ad-media-file-error"
+                      className="text-[11px] font-bold text-rose-600 dark:text-rose-300 text-center"
+                    >
                       {fileError}
                     </p>
                   )}
@@ -1040,6 +1298,10 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                       </span>
                     </div>
                   </div>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Used for Image slides (and fallback if a video cannot play).
+                    Playable Video ads always finish completely before advancing.
+                  </p>
                 </div>
 
                 {/* SETTING B: CAMPAIGN DURATION (DAYS · ASIA/KOLKATA) */}
@@ -1163,7 +1425,7 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                     <button
                       type="button"
                       onClick={openDraftPreview}
-                      disabled={!activePreviewImageUrl}
+                      disabled={!activePreviewMediaUrl}
                       className="px-3.5 py-2.5 rounded-2xl lg-btn-glass text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
                     >
                       <Eye className="w-4 h-4 text-cyan-500" />
@@ -1177,7 +1439,7 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                       {busy ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
-                          <span>Saving...</span>
+                          <span>{uploadStageLabel || "Saving..."}</span>
                         </>
                       ) : (
                         <>
@@ -1251,9 +1513,11 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                   key={ad.id}
                   className="p-3.5 sm:p-4 rounded-2xl lg-subpanel flex flex-col md:flex-row gap-4 items-stretch md:items-center"
                 >
-                  {/* Aspect-Ratio-Preserving Thumbnail with Matching Ambient Backdrop */}
+                  {/* Aspect-Ratio-Preserving Image or Video Thumbnail */}
                   <AdvertisementMediaFrame
-                    imageUrl={ad.imageUrl}
+                    mediaUrl={ad.mediaUrl || ad.imageUrl}
+                    mediaType={ad.mediaType}
+                    mimeType={ad.mimeType}
                     alt={ad.title}
                     variant="thumb"
                     badge={
@@ -1273,6 +1537,20 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                       >
                         {ad.status}
                       </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-black border uppercase tracking-wide inline-flex items-center gap-1 ${
+                          ad.mediaType === "VIDEO"
+                            ? "bg-violet-500/18 border-violet-400/45 text-violet-700 dark:text-violet-200"
+                            : "bg-blue-500/12 border-blue-400/35 text-blue-700 dark:text-cyan-200"
+                        }`}
+                      >
+                        {ad.mediaType === "VIDEO" ? (
+                          <Film className="w-2.5 h-2.5" />
+                        ) : (
+                          <ImageIcon className="w-2.5 h-2.5" />
+                        )}
+                        <span>{ad.mediaType}</span>
+                      </span>
                       <h5 className="text-sm font-black truncate">{ad.title}</h5>
                     </div>
 
@@ -1285,7 +1563,11 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                     <div className="flex flex-wrap items-center gap-2 text-[11px]">
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-violet-500/12 border border-violet-400/30 text-violet-700 dark:text-violet-200 font-bold">
                         <Clock className="w-3 h-3" />
-                        <span>Slide: {ad.displayDurationSeconds}s</span>
+                        <span>
+                          {ad.mediaType === "VIDEO"
+                            ? `Plays full video (fallback ${ad.displayDurationSeconds}s)`
+                            : `Slide: ${ad.displayDurationSeconds}s`}
+                        </span>
                       </span>
 
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-cyan-500/12 border border-cyan-400/30 text-blue-800 dark:text-cyan-200 font-bold">
@@ -1344,7 +1626,7 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                     </button>
                     <button
                       type="button"
-                      disabled={busy || !ad.imageUrl}
+                      disabled={busy || !(ad.mediaUrl || ad.imageUrl)}
                       onClick={() => openSavedPreview(ad)}
                       title="Preview Advertisement"
                       className="px-2.5 py-2 rounded-xl lg-btn-glass text-[11px] font-extrabold flex items-center gap-1 cursor-pointer disabled:opacity-40"
@@ -1426,8 +1708,9 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                     {previewAd.status}
                   </span>
                   <span className="text-xs font-extrabold text-slate-600 dark:text-slate-300 truncate">
-                    Login Popup Preview · {previewAd.displayDurationSeconds}s
-                    slide
+                    {previewAd.mediaType === "VIDEO"
+                      ? "Advertisement Video Preview · Plays full video"
+                      : `Advertisement Preview · ${previewAd.displayDurationSeconds}s slide`}
                   </span>
                 </div>
                 <button
@@ -1441,11 +1724,15 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
               </div>
 
               <AdvertisementMediaFrame
-                imageUrl={previewAd.imageUrl}
+                mediaUrl={previewAd.mediaUrl}
+                mediaType={previewAd.mediaType}
+                mimeType={previewAd.mimeType}
                 alt={previewAd.title}
                 variant="stage"
+                showVideoControls={previewAd.mediaType === "VIDEO"}
+                videoLoop={previewAd.mediaType === "VIDEO"}
                 onMediaClick={
-                  previewAd.destinationUrl
+                  previewAd.mediaType === "IMAGE" && previewAd.destinationUrl
                     ? () =>
                         window.open(
                           previewAd.destinationUrl!,
@@ -1503,7 +1790,7 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                   <strong className="text-slate-900 dark:text-white">
                     &ldquo;{deleteTarget.title}&rdquo;
                   </strong>{" "}
-                  and its stored image? This cannot be undone.
+                  and its stored media file? This cannot be undone.
                 </p>
               </div>
               <div className="flex items-center gap-2.5 pt-1">

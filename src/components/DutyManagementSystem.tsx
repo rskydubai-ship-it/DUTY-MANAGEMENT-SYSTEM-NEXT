@@ -1603,8 +1603,33 @@ export default function DutyManagementSystem() {
         {/* 1. LANDING PAGE (3D Liquid Glass Spatial Hub — 4 Cards Visible)   */}
         {/* ----------------------------------------------------------------- */}
         {screen === "LANDING" && (
-          <div className="lg-page-enter min-h-[calc(100dvh-120px)] flex flex-col justify-center max-w-2xl mx-auto py-1 sm:py-4">
-            <div className="text-center space-y-2.5 mb-5 sm:mb-7">
+          <div
+            className={`lg-page-enter max-w-2xl mx-auto py-1 sm:py-3 ${
+              !session && !adsDismissed && loginAds.length > 0
+                ? "space-y-3"
+                : "min-h-[calc(100dvh-120px)] flex flex-col justify-center sm:py-4"
+            }`}
+          >
+            {/* Flipkart-Style Large Advertisement Media Box (Duty Punch stays visible below) */}
+            {authResolved &&
+              !session &&
+              !adsDismissed &&
+              loginAds.length > 0 && (
+                <LoginAdvertisementCarousel
+                  ads={loginAds}
+                  playbackMode={loginAdsPlaybackMode}
+                  onDismiss={() => setAdsDismissed(true)}
+                  maxWidthClass="max-w-2xl"
+                />
+              )}
+
+            <div
+              className={`text-center ${
+                !session && !adsDismissed && loginAds.length > 0
+                  ? "space-y-1 mb-3"
+                  : "space-y-2.5 mb-5 sm:mb-7"
+              }`}
+            >
               <span className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-[11px] font-bold glass-card text-blue-700 dark:text-cyan-300 border border-cyan-400/35">
                 <Clock className="w-3.5 h-3.5 text-cyan-500 dark:text-cyan-300" />
                 <span>IST Synchronized · Enterprise Spatial Portal</span>
@@ -2184,6 +2209,18 @@ export default function DutyManagementSystem() {
               <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
             </button>
 
+            {authResolved &&
+              !session &&
+              !adsDismissed &&
+              loginAds.length > 0 && (
+                <LoginAdvertisementCarousel
+                  ads={loginAds}
+                  playbackMode={loginAdsPlaybackMode}
+                  onDismiss={() => setAdsDismissed(true)}
+                  maxWidthClass="max-w-md"
+                />
+              )}
+
             <LiquidGlassCard className="rounded-[2rem] p-6 sm:p-7 space-y-5">
               <div className="flex items-center gap-3.5">
                 <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-violet-600 via-indigo-500 to-blue-500 text-white flex items-center justify-center shadow-lg border border-white/30">
@@ -2327,6 +2364,18 @@ export default function DutyManagementSystem() {
             >
               <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
             </button>
+
+            {authResolved &&
+              !session &&
+              !adsDismissed &&
+              loginAds.length > 0 && (
+                <LoginAdvertisementCarousel
+                  ads={loginAds}
+                  playbackMode={loginAdsPlaybackMode}
+                  onDismiss={() => setAdsDismissed(true)}
+                  maxWidthClass="max-w-md"
+                />
+              )}
 
             <LiquidGlassCard className="rounded-[2rem] p-6 sm:p-7 space-y-5">
               <div className="flex items-center gap-3.5">
@@ -3133,21 +3182,6 @@ export default function DutyManagementSystem() {
           }}
         />
       )}
-
-      {/* Full-Screen Login Advertisement Carousel Overlay (100dvh, LOOP / NO_LOOP) */}
-      {authResolved &&
-        !session &&
-        !adsDismissed &&
-        loginAds.length > 0 &&
-        (screen === "LANDING" ||
-          screen === "EMPLOYEE_LOGIN" ||
-          screen === "ADMIN_LOGIN") && (
-          <LoginAdvertisementCarousel
-            ads={loginAds}
-            playbackMode={loginAdsPlaybackMode}
-            onDismiss={() => setAdsDismissed(true)}
-          />
-        )}
     </div>
   );
 }
