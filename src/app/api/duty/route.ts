@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/db";
+import { db, getPool } from "@/db";
 import {
   approvedAttendance,
   auditLogs,
@@ -10,7 +10,6 @@ import {
   shiftAssignments,
   userAccounts,
 } from "@/db/schema";
-import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import {
   computeEffectiveAttendanceStart,
@@ -27,7 +26,6 @@ import {
   FACE_NOT_DETECTED_MESSAGE,
   matchBiometric1To1,
   matchBiometric1ToN,
-  resolveIndependentProfilePhotoUrl,
   validateBiometricProbe,
 } from "@/lib/biometrics";
 import { evaluateEmployeeAccountAccess } from "@/lib/account-guards";
@@ -36,7 +34,7 @@ import {
   checkDistributedRateLimit,
   RATE_LIMIT_RULES,
 } from "@/lib/rate-limit";
-import { and, desc, eq, isNull, or } from "drizzle-orm";
+import { and, desc, eq, isNull, like, or } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
 
@@ -80,22 +78,22 @@ async function verifyFaceAgainstRegistration(
   }
 
   // 1:N server-side biometric identification across active registered face profiles
-  // Raw embeddings never leave the server.
-  const [allProfiles, activeEmps] = await Promise.all([
-    db
-      .select({
-        spNumber: faceProfiles.spNumber,
-        faceDescriptor: faceProfiles.faceDescriptor,
-      })
-      .from(faceProfiles),
-    db
-      .select({ spNumber: employees.spNumber })
-      .from(employees)
-      .where(eq(employees.isMasterActive, true)),
-  ]);
-
-  const activeSet = new Set(activeEmps.map((e) => e.spNumber));
-  const activeProfiles = allProfiles.filter((fp) => activeSet.has(fp.spNumber));
+  // Single indexed JOIN (omits multi-MB reference_photo_data; raw embeddings stay server-side).
+  const activeProfilesRes = await getPool().query<{
+    sp_number: string;
+    face_descriptor: string;
+  }>(
+    `
+      SELECT fp.sp_number, fp.face_descriptor
+      FROM face_profiles fp
+      INNER JOIN employees e ON e.sp_number = fp.sp_number
+      WHERE e.is_master_active = TRUE
+    `
+  );
+  const activeProfiles = activeProfilesRes.rows.map((r) => ({
+    spNumber: r.sp_number,
+    faceDescriptor: r.face_descriptor,
+  }));
 
   const match = matchBiometric1ToN(probeDescriptor, activeProfiles);
   if (!match.matched) {
@@ -115,9 +113,25 @@ async function verifyFaceAgainstRegistration(
   };
 }
 
+interface PortalProfileRow {
+  id: number;
+  sp_number: string;
+  full_name: string;
+  department: string;
+  designation: string;
+  skill_matrix: string | null;
+  uan_number: string | null;
+  esic_number: string | null;
+  phone_number: string | null;
+  default_shift: string;
+  profile_photo_url: string | null;
+  is_master_active: boolean;
+  account_status: string | null;
+  registered_phone: string | null;
+}
+
 export async function GET(req: NextRequest) {
   try {
-    await ensureAdminBootstrapped();
     const { searchParams } = new URL(req.url);
     const token = req.cookies.get(SESSION_COOKIE)?.value;
     const session = verifySessionToken(token);
@@ -130,30 +144,14 @@ export async function GET(req: NextRequest) {
     }
 
     const selfOnly = searchParams.get("self") === "1";
+    const safetyPassOnly = searchParams.get("safetyPassOnly") === "1";
+    const calendarOnly = searchParams.get("calendarOnly") === "1";
+    const includePassImage = searchParams.get("includePassImage") === "1";
+    const includeShifts = searchParams.get("includeShifts") === "1";
     let spNumber = (searchParams.get("spNumber") || "").trim().toUpperCase();
 
     if (session.role === "EMPLOYEE") {
       spNumber = session.identifier;
-      const [[empRow], [accRow]] = await Promise.all([
-        db
-          .select({ isMasterActive: employees.isMasterActive })
-          .from(employees)
-          .where(eq(employees.spNumber, spNumber)),
-        db
-          .select({ accountStatus: userAccounts.accountStatus })
-          .from(userAccounts)
-          .where(eq(userAccounts.spNumber, spNumber)),
-      ]);
-      const access = evaluateEmployeeAccountAccess({
-        isMasterActive: empRow?.isMasterActive,
-        accountStatus: accRow?.accountStatus,
-      });
-      if (!access.allowed) {
-        return NextResponse.json(
-          { error: access.error },
-          { status: access.status }
-        );
-      }
     } else if (selfOnly) {
       const { linkedSpNumber } = await resolveAdminEmployee(session.identifier);
       if (!linkedSpNumber) {
@@ -174,62 +172,210 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    // Fast on-demand Safety Pass image fetch ONLY when employee clicks VIEW SAFETY PASS
+    if (safetyPassOnly) {
+      if (session.role === "EMPLOYEE") {
+        const [[empRow], [accRow], [pass]] = await Promise.all([
+          db
+            .select({ isMasterActive: employees.isMasterActive })
+            .from(employees)
+            .where(eq(employees.spNumber, spNumber)),
+          db
+            .select({ accountStatus: userAccounts.accountStatus })
+            .from(userAccounts)
+            .where(eq(userAccounts.spNumber, spNumber)),
+          db
+            .select()
+            .from(safetyPasses)
+            .where(eq(safetyPasses.spNumber, spNumber)),
+        ]);
+        const access = evaluateEmployeeAccountAccess({
+          isMasterActive: empRow?.isMasterActive,
+          accountStatus: accRow?.accountStatus,
+        });
+        if (!access.allowed) {
+          return NextResponse.json(
+            { error: access.error },
+            { status: access.status }
+          );
+        }
+        return NextResponse.json(
+          { safetyPass: pass || null },
+          { headers: { "Cache-Control": "no-store" } }
+        );
+      }
+
+      const [pass] = await db
+        .select()
+        .from(safetyPasses)
+        .where(eq(safetyPasses.spNumber, spNumber));
+      return NextResponse.json(
+        { safetyPass: pass || null },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
     const nowIst = getNowIST();
     const yearParam = parseInt(
       searchParams.get("year") || String(nowIst.year),
       10
     );
     const monthParam = searchParams.get("month") || String(nowIst.month);
+    const monthNum =
+      monthParam === "ALL" ? null : parseInt(monthParam, 10);
+    const validMonth =
+      monthNum !== null &&
+      Number.isInteger(monthNum) &&
+      monthNum >= 1 &&
+      monthNum <= 12
+        ? monthNum
+        : null;
+    const dutyDatePrefix = validMonth
+      ? `${yearParam}-${String(validMonth).padStart(2, "0")}-`
+      : `${yearParam}-`;
 
-    const [[emp], [pass], [faceRef], allApprovedForYear, rawEntries, recentShifts] =
+    // Build SQL-filtered queries (fetches ONLY selected month + PENDING entries in DB,
+    // computes DP vs biometric reference separation in SQL without sending face blobs over the wire,
+    // and omits multi-MB safetyPass.passImageData until VIEW SAFETY PASS is clicked).
+    const profileQuery = calendarOnly
+      ? session.role === "EMPLOYEE"
+        ? getPool().query<{
+            is_master_active: boolean;
+            account_status: string | null;
+          }>(
+            `
+              SELECT e.is_master_active, ua.account_status
+              FROM employees e
+              LEFT JOIN user_accounts ua ON ua.sp_number = e.sp_number
+              WHERE e.sp_number = $1
+              LIMIT 1
+            `,
+            [spNumber]
+          )
+        : Promise.resolve(null)
+      : getPool().query<PortalProfileRow>(
+          `
+            SELECT
+              e.id,
+              e.sp_number,
+              e.full_name,
+              e.department,
+              e.designation,
+              e.skill_matrix,
+              e.uan_number,
+              e.esic_number,
+              e.phone_number,
+              e.default_shift,
+              CASE
+                WHEN e.profile_photo_url IS NOT NULL
+                  AND e.profile_photo_url <> ''
+                  AND e.profile_photo_url IS DISTINCT FROM (
+                    SELECT fp.reference_photo_data
+                    FROM face_profiles fp
+                    WHERE fp.sp_number = e.sp_number
+                    LIMIT 1
+                  )
+                THEN e.profile_photo_url
+                ELSE NULL
+              END AS profile_photo_url,
+              e.is_master_active,
+              ua.account_status,
+              ua.phone_number AS registered_phone
+            FROM employees e
+            LEFT JOIN user_accounts ua ON ua.sp_number = e.sp_number
+            WHERE e.sp_number = $1
+            LIMIT 1
+          `,
+          [spNumber]
+        );
+
+    const passQuery = calendarOnly
+      ? Promise.resolve([])
+      : includePassImage
+        ? db
+            .select()
+            .from(safetyPasses)
+            .where(eq(safetyPasses.spNumber, spNumber))
+        : db
+            .select({
+              id: safetyPasses.id,
+              spNumber: safetyPasses.spNumber,
+              employeeId: safetyPasses.employeeId,
+              passNumber: safetyPasses.passNumber,
+              issueDate: safetyPasses.issueDate,
+              expiryDate: safetyPasses.expiryDate,
+              hazardClearanceLevel: safetyPasses.hazardClearanceLevel,
+              issuedByAdmin: safetyPasses.issuedByAdmin,
+              isActive: safetyPasses.isActive,
+            })
+            .from(safetyPasses)
+            .where(eq(safetyPasses.spNumber, spNumber));
+
+    const approvedConditions = [
+      eq(approvedAttendance.spNumber, spNumber),
+      eq(approvedAttendance.year, yearParam),
+    ];
+    if (validMonth !== null) {
+      approvedConditions.push(eq(approvedAttendance.month, validMonth));
+    }
+
+    const [profileRes, passRows, filteredApproved, filteredPending, recentShifts] =
       await Promise.all([
-        db.select().from(employees).where(eq(employees.spNumber, spNumber)),
-        db
-          .select()
-          .from(safetyPasses)
-          .where(eq(safetyPasses.spNumber, spNumber)),
-        db
-          .select({ referencePhotoData: faceProfiles.referencePhotoData })
-          .from(faceProfiles)
-          .where(eq(faceProfiles.spNumber, spNumber)),
+        profileQuery,
+        passQuery,
         db
           .select()
           .from(approvedAttendance)
-          .where(
-            and(
-              eq(approvedAttendance.spNumber, spNumber),
-              eq(approvedAttendance.year, yearParam)
-            )
-          )
+          .where(and(...approvedConditions))
           .orderBy(desc(approvedAttendance.dutyDate)),
         db
           .select()
           .from(dutyEntries)
-          .where(eq(dutyEntries.spNumber, spNumber))
+          .where(
+            and(
+              eq(dutyEntries.spNumber, spNumber),
+              eq(dutyEntries.approvalStatus, "PENDING"),
+              like(dutyEntries.dutyDate, `${dutyDatePrefix}%`)
+            )
+          )
           .orderBy(desc(dutyEntries.dutyDate), desc(dutyEntries.id))
           .limit(60),
-        db
-          .select()
-          .from(shiftAssignments)
-          .where(eq(shiftAssignments.spNumber, spNumber))
-          .orderBy(desc(shiftAssignments.dutyDate), desc(shiftAssignments.id))
-          .limit(20),
+        includeShifts
+          ? db
+              .select()
+              .from(shiftAssignments)
+              .where(eq(shiftAssignments.spNumber, spNumber))
+              .orderBy(desc(shiftAssignments.dutyDate), desc(shiftAssignments.id))
+              .limit(20)
+          : Promise.resolve([]),
       ]);
 
-    const filteredApproved =
-      monthParam === "ALL"
-        ? allApprovedForYear
-        : allApprovedForYear.filter(
-            (r) => r.month === parseInt(monthParam, 10)
-          );
+    const profileRow = profileRes?.rows?.[0] || null;
 
-    const filteredPending = rawEntries.filter((entry) => {
-      if (entry.approvalStatus !== "PENDING") return false;
-      const [y, m] = entry.dutyDate.split("-").map(Number);
-      if (y !== yearParam) return false;
-      if (monthParam !== "ALL" && m !== parseInt(monthParam, 10)) return false;
-      return true;
-    });
+    if (session.role === "EMPLOYEE") {
+      const access = evaluateEmployeeAccountAccess({
+        isMasterActive: profileRow?.is_master_active,
+        accountStatus: profileRow?.account_status,
+      });
+      if (!access.allowed) {
+        return NextResponse.json(
+          { error: access.error },
+          { status: access.status }
+        );
+      }
+    }
+
+    const fullProfile = !calendarOnly
+      ? (profileRow as PortalProfileRow | null)
+      : null;
+    const rawPass = passRows[0] || null;
+    const passPayload = rawPass
+      ? {
+          ...rawPass,
+          passImageData:
+            "passImageData" in rawPass ? rawPass.passImageData : "",
+        }
+      : null;
 
     let totalDuty = 0;
     let aShiftTotal = 0;
@@ -305,35 +451,44 @@ export async function GET(req: NextRequest) {
       })),
     ].sort((a, b) => b.dutyDate.localeCompare(a.dutyDate));
 
-    return NextResponse.json({
-      employee: emp
-        ? {
-            ...emp,
-            // STRICT SEPARATION: Never expose registration biometric capture as Profile DP
-            profilePhotoUrl: resolveIndependentProfilePhotoUrl(
-              emp.profilePhotoUrl,
-              faceRef?.referencePhotoData
-            ),
-            department: emp.department || "DISPATCH",
-            skillMatrix: emp.skillMatrix || "UNVERIFIED",
-          }
-        : null,
-      safetyPass: pass || null,
-      filters: { year: yearParam, month: monthParam },
-      summary: {
-        totalDuty,
-        aShiftTotal,
-        bShiftTotal,
-        cShiftTotal,
-        gShiftTotal,
-        totalOffDays,
-        totalLeaves,
-        pendingCount: filteredPending.length,
+    return NextResponse.json(
+      {
+        employee: fullProfile
+          ? {
+              id: fullProfile.id,
+              spNumber: fullProfile.sp_number,
+              fullName: fullProfile.full_name,
+              department: fullProfile.department || "DISPATCH",
+              designation: fullProfile.designation,
+              skillMatrix: fullProfile.skill_matrix || "UNVERIFIED",
+              uanNumber: fullProfile.uan_number,
+              esicNumber: fullProfile.esic_number,
+              phoneNumber:
+                fullProfile.registered_phone || fullProfile.phone_number,
+              defaultShift: fullProfile.default_shift,
+              // STRICT SEPARATION enforced in SQL above (IS DISTINCT FROM face_profiles)
+              profilePhotoUrl: fullProfile.profile_photo_url,
+              isMasterActive: fullProfile.is_master_active,
+              accountStatus: fullProfile.account_status || undefined,
+            }
+          : null,
+        safetyPass: passPayload,
+        filters: { year: yearParam, month: monthParam },
+        summary: {
+          totalDuty,
+          aShiftTotal,
+          bShiftTotal,
+          cShiftTotal,
+          gShiftTotal,
+          totalOffDays,
+          totalLeaves,
+          pendingCount: filteredPending.length,
+        },
+        records,
+        shiftHistory: recentShifts,
       },
-      records,
-      shiftHistory: recentShifts,
-      rawEntries: rawEntries.slice(0, 20),
-    });
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (error) {
     console.error("[Duty GET] Error:", error);
     return NextResponse.json(
@@ -356,7 +511,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await ensureAdminBootstrapped();
     const body = await req.json();
     const punchType = body.punchType as "DUTY_IN" | "DUTY_OUT";
     const method = body.method as
@@ -426,10 +580,52 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const [emp] = await db
-      .select()
-      .from(employees)
-      .where(eq(employees.spNumber, verifiedSpNumber));
+    if (punchType === "DUTY_IN" && !isWorkShiftCode(requestedShift)) {
+      return NextResponse.json(
+        {
+          error:
+            "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before confirming Duty IN.",
+        },
+        { status: 400 }
+      );
+    }
+
+    // Parallelize lean employee (no profile_photo_url blob), account status, and
+    // today/open duty entries into ONE DB round-trip (saves 2 sequential round-trips per punch).
+    const [[emp], [account], dutyContextEntries] = await Promise.all([
+      db
+        .select({
+          id: employees.id,
+          spNumber: employees.spNumber,
+          fullName: employees.fullName,
+          department: employees.department,
+          designation: employees.designation,
+          skillMatrix: employees.skillMatrix,
+          isMasterActive: employees.isMasterActive,
+        })
+        .from(employees)
+        .where(eq(employees.spNumber, verifiedSpNumber)),
+      db
+        .select({ accountStatus: userAccounts.accountStatus })
+        .from(userAccounts)
+        .where(eq(userAccounts.spNumber, verifiedSpNumber)),
+      punchType === "DUTY_IN"
+        ? db
+            .select()
+            .from(dutyEntries)
+            .where(
+              and(
+                eq(dutyEntries.spNumber, verifiedSpNumber),
+                eq(dutyEntries.dutyDate, nowIst.dateStr)
+              )
+            )
+        : db
+            .select()
+            .from(dutyEntries)
+            .where(eq(dutyEntries.spNumber, verifiedSpNumber))
+            .orderBy(desc(dutyEntries.id))
+            .limit(10),
+    ]);
 
     if (!emp || !emp.isMasterActive) {
       return NextResponse.json(
@@ -439,11 +635,6 @@ export async function POST(req: NextRequest) {
         { status: 404 }
       );
     }
-
-    const [account] = await db
-      .select({ accountStatus: userAccounts.accountStatus })
-      .from(userAccounts)
-      .where(eq(userAccounts.spNumber, verifiedSpNumber));
 
     if (
       account &&
@@ -470,15 +661,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const existingToday = await db
-        .select()
-        .from(dutyEntries)
-        .where(
-          and(
-            eq(dutyEntries.spNumber, verifiedSpNumber),
-            eq(dutyEntries.dutyDate, nowIst.dateStr)
-          )
-        );
+      const existingToday = dutyContextEntries;
 
       const activeEntry = existingToday.find(
         (e) => e.approvalStatus !== "REJECTED"
@@ -582,12 +765,7 @@ export async function POST(req: NextRequest) {
     }
 
     // DUTY_OUT: find the latest open IN entry (supports overnight Shift C across midnight!)
-    const recentEntries = await db
-      .select()
-      .from(dutyEntries)
-      .where(eq(dutyEntries.spNumber, verifiedSpNumber))
-      .orderBy(desc(dutyEntries.id))
-      .limit(10);
+    const recentEntries = dutyContextEntries;
 
     const openInEntry = recentEntries.find(
       (e) =>

@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { employees, userAccounts } from "@/db/schema";
-import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import { evaluateEmployeeAccountAccess } from "@/lib/account-guards";
 import { getNowIST, SESSION_COOKIE, verifySessionToken } from "@/lib/duty-utils";
@@ -22,7 +21,6 @@ export const preferredRegion = "sin1";
  */
 export async function GET(req: NextRequest) {
   try {
-    await ensureAdminBootstrapped();
     const token = req.cookies.get(SESSION_COOKIE)?.value;
     const session = verifySessionToken(token);
 

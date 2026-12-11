@@ -18,7 +18,7 @@ import {
   SalarySlipData,
   UNVERIFIED_SKILL_SALARY_MESSAGE,
 } from "@/lib/salary-calc";
-import { and, desc, eq, lte, ne } from "drizzle-orm";
+import { and, desc, eq, like, lte, ne } from "drizzle-orm";
 
 function mapConfigRow(row: typeof salaryConfigs.$inferSelect): SalaryRateConfig {
   return {
@@ -138,55 +138,82 @@ export async function resolveEmployeeSalaryForMonth(params: {
     };
   }
 
-  const [[emp], monthApproved, monthEntries, [adjustment], [excelRec]] =
-    await Promise.all([
-      db.select().from(employees).where(eq(employees.spNumber, spNumber)),
-      db
-        .select()
-        .from(approvedAttendance)
-        .where(
-          and(
-            eq(approvedAttendance.spNumber, spNumber),
-            eq(approvedAttendance.year, year),
-            eq(approvedAttendance.month, month)
-          )
-        ),
-      db
-        .select()
-        .from(dutyEntries)
-        .where(
-          and(
-            eq(dutyEntries.spNumber, spNumber),
-            ne(dutyEntries.approvalStatus, "REJECTED")
-          )
-        ),
-      db
-        .select()
-        .from(monthlySalaryAdjustments)
-        .where(
-          and(
-            eq(monthlySalaryAdjustments.spNumber, spNumber),
-            eq(monthlySalaryAdjustments.salaryYear, year),
-            eq(monthlySalaryAdjustments.salaryMonth, month)
-          )
-        ),
-      db
-        .select()
-        .from(monthlySalaryRecords)
-        .where(
-          and(
-            eq(monthlySalaryRecords.spNumber, spNumber),
-            eq(monthlySalaryRecords.salaryYear, year),
-            eq(monthlySalaryRecords.salaryMonth, month)
-          )
-        ),
-    ]);
-
-  // Filter duty entries belonging to the target month to detect incomplete/pending records
   const targetPrefix = `${year}-${String(month).padStart(2, "0")}-`;
-  const entriesInMonth = monthEntries.filter((e) =>
-    e.dutyDate.startsWith(targetPrefix)
-  );
+
+  // Fetch all required salary data in ONE parallel round-trip (omitting multi-MB profile_photo_url
+  // and filtering duty_entries to the target month directly in PostgreSQL).
+  const [
+    [emp],
+    monthApproved,
+    entriesInMonth,
+    [adjustment],
+    [excelRec],
+    effectiveSalaryConfig,
+  ] = await Promise.all([
+    db
+      .select({
+        spNumber: employees.spNumber,
+        fullName: employees.fullName,
+        skillMatrix: employees.skillMatrix,
+        uanNumber: employees.uanNumber,
+        esicNumber: employees.esicNumber,
+      })
+      .from(employees)
+      .where(eq(employees.spNumber, spNumber)),
+    db
+      .select({
+        dutyDate: approvedAttendance.dutyDate,
+        shiftCode: approvedAttendance.shiftCode,
+        attendanceStatus: approvedAttendance.attendanceStatus,
+      })
+      .from(approvedAttendance)
+      .where(
+        and(
+          eq(approvedAttendance.spNumber, spNumber),
+          eq(approvedAttendance.year, year),
+          eq(approvedAttendance.month, month)
+        )
+      ),
+    db
+      .select({
+        dutyDate: dutyEntries.dutyDate,
+        dutyInTime: dutyEntries.dutyInTime,
+        dutyOutTime: dutyEntries.dutyOutTime,
+        approvalStatus: dutyEntries.approvalStatus,
+      })
+      .from(dutyEntries)
+      .where(
+        and(
+          eq(dutyEntries.spNumber, spNumber),
+          like(dutyEntries.dutyDate, `${targetPrefix}%`),
+          ne(dutyEntries.approvalStatus, "REJECTED")
+        )
+      ),
+    db
+      .select()
+      .from(monthlySalaryAdjustments)
+      .where(
+        and(
+          eq(monthlySalaryAdjustments.spNumber, spNumber),
+          eq(monthlySalaryAdjustments.salaryYear, year),
+          eq(monthlySalaryAdjustments.salaryMonth, month)
+        )
+      ),
+    db
+      .select()
+      .from(monthlySalaryRecords)
+      .where(
+        and(
+          eq(monthlySalaryRecords.spNumber, spNumber),
+          eq(monthlySalaryRecords.salaryYear, year),
+          eq(monthlySalaryRecords.salaryMonth, month)
+        )
+      ),
+    isCurrentMonth
+      ? getActiveSalaryConfig()
+      : getEffectiveSalaryConfigForMonth(year, month),
+  ]);
+
   const pendingOrIncomplete = entriesInMonth.filter(
     (e) =>
       e.approvalStatus === "PENDING" ||
@@ -229,7 +256,7 @@ export async function resolveEmployeeSalaryForMonth(params: {
       };
     }
 
-    const activeConfig = await getActiveSalaryConfig();
+    const activeConfig = effectiveSalaryConfig;
     const otHours = adjustment
       ? Number(adjustment.otHours)
       : Number(activeConfig.defaultOtHours || 0);
@@ -274,10 +301,7 @@ export async function resolveEmployeeSalaryForMonth(params: {
       };
     }
 
-    const historicalConfig = await getEffectiveSalaryConfigForMonth(
-      year,
-      month
-    );
+    const historicalConfig = effectiveSalaryConfig;
 
     // Fetch historical OT from Admin monthly adjustment first; fallback to uploaded Excel OT if present; never assume 0 when historical OT exists
     const historicalOt = adjustment
