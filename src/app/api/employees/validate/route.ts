@@ -93,7 +93,19 @@ export async function GET(req: NextRequest) {
         e.phone_number,
         e.default_shift,
         e.is_master_active,
-        ${includePhoto ? "e.profile_photo_url," : ""}
+        ${
+          includePhoto
+            ? `CASE
+          WHEN e.profile_photo_url IS NOT NULL
+            AND e.profile_photo_url <> ''
+            AND e.profile_photo_url IS DISTINCT FROM (
+              SELECT fp.reference_photo_data FROM face_profiles fp WHERE fp.sp_number = e.sp_number LIMIT 1
+            )
+          THEN e.profile_photo_url
+          ELSE NULL
+        END AS profile_photo_url,`
+            : ""
+        }
         ua.account_status,
         EXISTS(SELECT 1 FROM face_profiles fp WHERE fp.sp_number = e.sp_number) AS has_face_profile,
         EXISTS(SELECT 1 FROM safety_passes sp WHERE sp.sp_number = e.sp_number) AS has_safety_pass,

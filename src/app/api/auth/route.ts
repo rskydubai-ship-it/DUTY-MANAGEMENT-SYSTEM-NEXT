@@ -15,12 +15,18 @@ import {
   getNowIST,
   hashPassword,
   isValidImageDataUrl,
-  parseFaceDescriptor,
   SESSION_COOKIE,
   signSessionToken,
   verifyPassword,
   verifySessionToken,
 } from "@/lib/duty-utils";
+import {
+  BIOMETRIC_MODEL_VERSION,
+  FACE_NOT_DETECTED_MESSAGE,
+  findDuplicateBiometricOwner,
+  resolveIndependentProfilePhotoUrl,
+  validateBiometricProbe,
+} from "@/lib/biometrics";
 import { eq } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
@@ -119,7 +125,10 @@ export async function GET(req: NextRequest) {
         .from(safetyPasses)
         .where(eq(safetyPasses.spNumber, session.identifier)),
       db
-        .select({ id: faceProfiles.id })
+        .select({
+          id: faceProfiles.id,
+          referencePhotoData: faceProfiles.referencePhotoData,
+        })
         .from(faceProfiles)
         .where(eq(faceProfiles.spNumber, session.identifier)),
     ]);
@@ -133,6 +142,11 @@ export async function GET(req: NextRequest) {
       },
       employee: {
         ...emp,
+        // STRICT SEPARATION: Never return biometric registration face image as employee DP
+        profilePhotoUrl: resolveIndependentProfilePhotoUrl(
+          emp.profilePhotoUrl,
+          face?.referencePhotoData
+        ),
         department: emp.department || "DISPATCH",
         skillMatrix: emp.skillMatrix || "UNVERIFIED",
         phoneNumber: account.phoneNumber || emp.phoneNumber,
@@ -188,7 +202,10 @@ export async function POST(req: NextRequest) {
       const password = String(body.password || "");
       const confirmPassword = String(body.confirmPassword || "");
       const facePhotoData = String(body.facePhotoData || "");
-      const parsedDescriptor = parseFaceDescriptor(body.faceDescriptor);
+      const probeValidation = validateBiometricProbe(
+        body.faceDescriptor,
+        "REGISTER"
+      );
       const requireAdminApproval = body.requireAdminApproval !== false;
       const ALLOWED_SKILLS = new Set(["SKILLED", "SEMISKILLED", "UNSKILLED"]);
 
@@ -243,11 +260,15 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      if (!parsedDescriptor) {
+      if (
+        !probeValidation.ok ||
+        !probeValidation.descriptor ||
+        !probeValidation.payload
+      ) {
         return NextResponse.json(
           {
-            error:
-              "Valid face descriptor could not be extracted. Please recapture your face.",
+            code: probeValidation.code || "FACE_NOT_DETECTED",
+            error: probeValidation.error || FACE_NOT_DETECTED_MESSAGE,
           },
           { status: 400 }
         );
@@ -290,6 +311,39 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Prevent duplicate biometric association across two different active employee SP Numbers
+      const [existingProfiles, activeEmpRows] = await Promise.all([
+        db
+          .select({
+            spNumber: faceProfiles.spNumber,
+            faceDescriptor: faceProfiles.faceDescriptor,
+          })
+          .from(faceProfiles),
+        db
+          .select({ spNumber: employees.spNumber })
+          .from(employees)
+          .where(eq(employees.isMasterActive, true)),
+      ]);
+      const activeEmpSet = new Set(activeEmpRows.map((r) => r.spNumber));
+      const duplicateOwner = findDuplicateBiometricOwner(
+        probeValidation.descriptor,
+        spNumber,
+        existingProfiles.filter((fp) => activeEmpSet.has(fp.spNumber))
+      );
+      if (duplicateOwner) {
+        return NextResponse.json(
+          {
+            code: "DUPLICATE_BIOMETRIC_FACE",
+            error:
+              "This face is already registered under another active employee account. Please contact your Administrator if you need assistance.",
+          },
+          { status: 409 }
+        );
+      }
+
+      const validatedPayload = probeValidation.payload;
+      const serializedBiometricEnvelope = JSON.stringify(validatedPayload);
+
       const resolvedSkillMatrix = rawSkillMatrix;
 
       const initialStatus = requireAdminApproval
@@ -315,7 +369,7 @@ export async function POST(req: NextRequest) {
         });
 
         // STRICT IMAGE SEPARATION: Registration face capture is stored ONLY
-        // inside `face_profiles` for face verification, NEVER copied to
+        // inside `face_profiles` for biometric verification, NEVER copied to
         // `employees.profile_photo_url` (employee DP).
         await tx
           .insert(faceProfiles)
@@ -323,18 +377,20 @@ export async function POST(req: NextRequest) {
             spNumber,
             employeeId: masterEmp.id,
             referencePhotoData: facePhotoData,
-            faceDescriptor: JSON.stringify(parsedDescriptor),
-            captureDevice: String(body.captureDevice || "Web / Android Camera").slice(
-              0,
-              100
-            ),
+            faceDescriptor: serializedBiometricEnvelope,
+            captureDevice: String(
+              body.captureDevice || `Biometric ${validatedPayload.detector}`
+            ).slice(0, 100),
             verifiedStatus: "VERIFIED",
           })
           .onConflictDoUpdate({
             target: faceProfiles.spNumber,
             set: {
               referencePhotoData: facePhotoData,
-              faceDescriptor: JSON.stringify(parsedDescriptor),
+              faceDescriptor: serializedBiometricEnvelope,
+              captureDevice: String(
+                body.captureDevice || `Biometric ${validatedPayload.detector}`
+              ).slice(0, 100),
               verifiedStatus: "VERIFIED",
               updatedAt: new Date(),
             },
@@ -366,6 +422,8 @@ export async function POST(req: NextRequest) {
             skillMatrix: resolvedSkillMatrix,
             accountStatus: initialStatus,
             faceEnrolled: true,
+            biometricModel: BIOMETRIC_MODEL_VERSION,
+            livenessVerified: validatedPayload.liveness.verified,
           }),
           timestampIst: nowIst.isoIst,
         });
@@ -688,6 +746,72 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         message: "Profile photograph updated successfully.",
+      });
+    }
+
+    if (action === "DELETE_PROFILE_PHOTO") {
+      const token = req.cookies.get(SESSION_COOKIE)?.value;
+      const session = verifySessionToken(token);
+      if (!session) {
+        return NextResponse.json(
+          { error: "Unauthorized: Sign in to remove profile photograph." },
+          { status: 401 }
+        );
+      }
+
+      let targetSp = session.identifier;
+      if (session.role === "ADMIN") {
+        const requestedSp = String(body.spNumber || "").trim().toUpperCase();
+        if (requestedSp) {
+          targetSp = requestedSp;
+        } else {
+          const { linkedSpNumber } = await resolveAdminEmployee(
+            session.identifier
+          );
+          targetSp = linkedSpNumber || "";
+        }
+      }
+
+      if (!targetSp) {
+        return NextResponse.json(
+          { error: "Target employee is required." },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, targetSp));
+
+      if (!emp || !emp.isMasterActive) {
+        return NextResponse.json(
+          { error: "Active employee record not found." },
+          { status: 404 }
+        );
+      }
+
+      // STRICT IMAGE SEPARATION: Removing DP clears ONLY `employees.profile_photo_url`
+      // and NEVER alters or deletes `face_profiles` biometric recognition data.
+      await db.transaction(async (tx) => {
+        await tx
+          .update(employees)
+          .set({ profilePhotoUrl: null, updatedAt: new Date() })
+          .where(eq(employees.id, emp.id));
+
+        await tx.insert(auditLogs).values({
+          actorRole: session.role,
+          actorIdentifier: session.identifier,
+          actionType: "DELETE_PROFILE_PHOTO",
+          targetEntity: "employees",
+          targetIdentifier: targetSp,
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: "Profile photograph removed. Biometric face recognition remains active.",
       });
     }
 

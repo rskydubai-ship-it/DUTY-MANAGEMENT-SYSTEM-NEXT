@@ -17,6 +17,7 @@ import {
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import { processOverdueAutoPunchOuts } from "@/lib/auto-punch-out";
+import { resolveIndependentProfilePhotoUrl } from "@/lib/biometrics";
 import { uploadPrivateImageIfConfigured } from "@/lib/supabase";
 import {
   generateSafetyPassSvg,
@@ -85,21 +86,30 @@ export async function GET(req: NextRequest) {
     }
 
     // Fast on-demand single Profile Photo (DP) fetch — strictly reads ONLY
-    // `employees.profile_photo_url` (NEVER `face_profiles.reference_photo_data`)
+    // `employees.profile_photo_url` (NEVER exposes `face_profiles.reference_photo_data`)
     if (profilePhotoSp) {
-      const [emp] = await db
-        .select({
-          spNumber: employees.spNumber,
-          fullName: employees.fullName,
-          profilePhotoUrl: employees.profilePhotoUrl,
-        })
-        .from(employees)
-        .where(eq(employees.spNumber, profilePhotoSp));
+      const [[emp], [faceRef]] = await Promise.all([
+        db
+          .select({
+            spNumber: employees.spNumber,
+            fullName: employees.fullName,
+            profilePhotoUrl: employees.profilePhotoUrl,
+          })
+          .from(employees)
+          .where(eq(employees.spNumber, profilePhotoSp)),
+        db
+          .select({ referencePhotoData: faceProfiles.referencePhotoData })
+          .from(faceProfiles)
+          .where(eq(faceProfiles.spNumber, profilePhotoSp)),
+      ]);
       return NextResponse.json(
         {
           spNumber: emp?.spNumber || profilePhotoSp,
           fullName: emp?.fullName || null,
-          profilePhotoUrl: emp?.profilePhotoUrl || null,
+          profilePhotoUrl: resolveIndependentProfilePhotoUrl(
+            emp?.profilePhotoUrl,
+            faceRef?.referencePhotoData
+          ),
         },
         { headers: { "Cache-Control": "no-store" } }
       );
@@ -1224,6 +1234,50 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         message: `Profile Photo (DP) updated for ${emp.fullName} (${spNumber}). Face verification data untouched.`,
+      });
+    }
+
+    if (action === "ADMIN_DELETE_DP") {
+      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      if (!spNumber) {
+        return NextResponse.json(
+          { error: "SP Number is required." },
+          { status: 400 }
+        );
+      }
+
+      const [emp] = await db
+        .select()
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      if (!emp) {
+        return NextResponse.json(
+          { error: `Employee ${spNumber} not found.` },
+          { status: 404 }
+        );
+      }
+
+      // Strictly clear ONLY `employees.profile_photo_url` (NEVER touch `face_profiles`)
+      await db.transaction(async (tx) => {
+        await tx
+          .update(employees)
+          .set({ profilePhotoUrl: null, updatedAt: new Date() })
+          .where(eq(employees.id, emp.id));
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "ADMIN_DELETE_PROFILE_PHOTO",
+          targetEntity: "employees",
+          targetIdentifier: spNumber,
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: `Profile Photo (DP) removed for ${emp.fullName} (${spNumber}). Face verification data untouched.`,
       });
     }
 

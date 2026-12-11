@@ -8,7 +8,18 @@ import {
   AlertTriangle,
   X,
   ScanFace,
+  Eye,
+  ShieldCheck,
+  Loader2,
 } from "lucide-react";
+import {
+  analyzeLiveFaceFrame,
+  captureVerifiedBiometric,
+  initBiometricEngine,
+  LivenessSessionTracker,
+  type LiveFrameAnalysis,
+} from "@/lib/face-client";
+import { FACE_NOT_DETECTED_MESSAGE } from "@/lib/biometrics";
 
 interface FaceCaptureModalProps {
   isOpen: boolean;
@@ -36,12 +47,32 @@ export default function FaceCaptureModal({
 }: FaceCaptureModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const trackerRef = useRef<LivenessSessionTracker>(new LivenessSessionTracker());
+  const streamRef = useRef<MediaStream | null>(null);
+
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [modelsReady, setModelsReady] = useState(false);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelError, setModelError] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [liveScan, setLiveScan] = useState<LiveFrameAnalysis | null>(null);
 
-  const startCamera = async () => {
+  const stopCameraStream = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
+  const startCamera = async (): Promise<MediaStream | null> => {
+    stopCameraStream();
     setCameraError(null);
+    setCaptureError(null);
     setCameraActive(false);
 
     if (
@@ -59,11 +90,12 @@ export default function FaceCaptureModal({
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: "user",
-          width: { ideal: 480 },
+          width: { ideal: 640 },
           height: { ideal: 480 },
         },
         audio: false,
       });
+      streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => {});
@@ -81,32 +113,131 @@ export default function FaceCaptureModal({
     }
   };
 
+  // Start camera and load MediaPipe + ResNet-34 biometric models when modal opens
   useEffect(() => {
-    let activeStream: MediaStream | null = null;
+    const tracker = trackerRef.current;
+    if (!isOpen) {
+      stopCameraStream();
+      tracker.reset();
+      return;
+    }
+
     let cancelled = false;
-    const timer = isOpen
-      ? setTimeout(() => {
-          void startCamera().then((s) => {
-            if (cancelled && s) {
-              s.getTracks().forEach((t) => t.stop());
-            } else {
-              activeStream = s;
-            }
-          });
-        }, 0)
-      : null;
+    tracker.reset();
+
+    const initTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      setCaptureError(null);
+      setLiveScan(null);
+      setModelError(null);
+      setModelsLoading(true);
+
+      void startCamera().then((stream) => {
+        if (cancelled && stream) {
+          stream.getTracks().forEach((t) => t.stop());
+          if (streamRef.current === stream) {
+            streamRef.current = null;
+          }
+        }
+      });
+
+      void initBiometricEngine()
+        .then(() => {
+          if (!cancelled) {
+            setModelsReady(true);
+            setModelsLoading(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setModelsLoading(false);
+            setModelsReady(false);
+            setModelError(
+              "Unable to load biometric face recognition models. Please check your internet connection and retry."
+            );
+          }
+        });
+    }, 0);
+
     return () => {
       cancelled = true;
-      if (timer) clearTimeout(timer);
-      if (activeStream) {
-        activeStream.getTracks().forEach((track) => track.stop());
+      window.clearTimeout(initTimer);
+      stopCameraStream();
+      tracker.reset();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  // Real-time throttled detection + framing + liveness loop (~5–6 FPS, Android WebView friendly)
+  useEffect(() => {
+    if (!isOpen || !cameraActive || !modelsReady) return;
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const tick = async () => {
+      if (cancelled) return;
+      if (
+        !capturing &&
+        !submitting &&
+        videoRef.current &&
+        canvasRef.current &&
+        videoRef.current.readyState >= 2
+      ) {
+        try {
+          const analysis = await analyzeLiveFaceFrame(
+            videoRef.current,
+            canvasRef.current,
+            trackerRef.current
+          );
+          if (!cancelled) {
+            setLiveScan(analysis);
+            if (analysis.status === "READY") {
+              setCaptureError(null);
+            }
+          }
+        } catch {
+          // Ignore transient video frame decode errors
+        }
+      }
+      if (!cancelled) {
+        timerId = window.setTimeout(() => {
+          void tick();
+        }, 180);
       }
     };
-  }, [isOpen]);
+
+    timerId = window.setTimeout(() => {
+      void tick();
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isOpen, cameraActive, modelsReady, capturing, submitting]);
 
   if (!isOpen) return null;
 
-  const handleCapture = () => {
+  const handleRetryModels = () => {
+    setModelError(null);
+    setModelsLoading(true);
+    void initBiometricEngine()
+      .then(() => {
+        setModelsReady(true);
+        setModelsLoading(false);
+      })
+      .catch(() => {
+        setModelsLoading(false);
+        setModelsReady(false);
+        setModelError(
+          "Unable to load biometric face recognition models. Please check your internet connection and retry."
+        );
+      });
+  };
+
+  const handleCapture = async () => {
+    setCaptureError(null);
     if (!cameraActive || !videoRef.current || !canvasRef.current) {
       setCameraError(
         "Live camera feed is required to capture and verify your face."
@@ -114,63 +245,54 @@ export default function FaceCaptureModal({
       return;
     }
 
-    setCapturing(true);
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext("2d");
-    canvas.width = 256;
-    canvas.height = 256;
-
-    if (!ctx) {
-      setCapturing(false);
+    if (!modelsReady) {
+      setCaptureError(
+        "Biometric recognition models are still loading. Please wait a moment."
+      );
       return;
     }
 
-    const video = videoRef.current;
-    const vw = video.videoWidth || 256;
-    const vh = video.videoHeight || 256;
-    const side = Math.min(vw, vh);
-    const sx = (vw - side) / 2;
-    const sy = (vh - side) / 2;
-    ctx.drawImage(video, sx, sy, side, side, 0, 0, 256, 256);
+    setCapturing(true);
+    try {
+      const result = await captureVerifiedBiometric(
+        videoRef.current,
+        canvasRef.current,
+        trackerRef.current
+      );
 
-    const imgData = ctx.getImageData(0, 0, 256, 256).data;
-    const grid = 8;
-    const cellW = 256 / grid;
-    const descriptor: number[] = [];
-
-    for (let gy = 0; gy < grid; gy++) {
-      for (let gx = 0; gx < grid; gx++) {
-        let lumSum = 0;
-        let count = 0;
-        for (
-          let y = Math.floor(gy * cellW);
-          y < Math.floor((gy + 1) * cellW);
-          y += 2
-        ) {
-          for (
-            let x = Math.floor(gx * cellW);
-            x < Math.floor((gx + 1) * cellW);
-            x += 2
-          ) {
-            const idx = (y * 256 + x) * 4;
-            const r = imgData[idx] || 0;
-            const g = imgData[idx + 1] || 0;
-            const b = imgData[idx + 2] || 0;
-            lumSum += (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-            count++;
-          }
-        }
-        descriptor.push(Number((lumSum / Math.max(1, count)).toFixed(4)));
+      if (!result.ok) {
+        setCaptureError(result.error || FACE_NOT_DETECTED_MESSAGE);
+        return;
       }
-    }
 
-    const photoDataUrl = canvas.toDataURL("image/jpeg", 0.85);
-    setCapturing(false);
-    onCaptureSuccess({
-      photoDataUrl,
-      faceDescriptor: JSON.stringify(descriptor),
-    });
+      onCaptureSuccess({
+        photoDataUrl: result.photoDataUrl,
+        faceDescriptor: result.faceDescriptor,
+      });
+    } catch {
+      setCaptureError(FACE_NOT_DETECTED_MESSAGE);
+    } finally {
+      setCapturing(false);
+    }
   };
+
+  const ovalBorderClass =
+    liveScan?.status === "READY"
+      ? "border-emerald-400/90 shadow-[0_0_24px_-4px_rgba(16,185,129,0.55)]"
+      : liveScan?.status === "NO_FACE" || liveScan?.status === "MULTIPLE_FACES"
+        ? "border-rose-400/80"
+        : liveScan?.status === "ADJUST_POSITION" ||
+            liveScan?.status === "POOR_LIGHTING" ||
+            liveScan?.status === "BLURRY"
+          ? "border-amber-300/85"
+          : "border-cyan-300/65";
+
+  const frameRingClass =
+    liveScan?.status === "READY"
+      ? "border-emerald-400/80 shadow-[0_0_34px_-6px_rgba(16,185,129,0.5)]"
+      : "border-cyan-400/70 shadow-[0_0_32px_-6px_rgba(6,182,212,0.45)]";
+
+  const activeError = captureError || verificationError;
 
   return (
     <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-3 sm:p-5">
@@ -205,8 +327,10 @@ export default function FaceCaptureModal({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 overflow-y-auto">
-          <div className="relative w-full max-w-[260px] aspect-square mx-auto rounded-[2rem] overflow-hidden bg-[#060d1f] border-2 border-cyan-400/70 shadow-[0_0_32px_-6px_rgba(6,182,212,0.45)] flex items-center justify-center">
+        <div className="p-5 space-y-3.5 overflow-y-auto">
+          <div
+            className={`relative w-full max-w-[260px] aspect-square mx-auto rounded-[2rem] overflow-hidden bg-[#060d1f] border-2 flex items-center justify-center transition-colors ${frameRingClass}`}
+          >
             <video
               ref={videoRef}
               playsInline
@@ -224,10 +348,83 @@ export default function FaceCaptureModal({
                 </p>
               </div>
             )}
-            <div className="absolute inset-4 rounded-full border-2 border-dashed border-cyan-300/65 pointer-events-none" />
+            <div
+              className={`absolute inset-4 rounded-full border-2 border-dashed pointer-events-none transition-colors ${ovalBorderClass}`}
+            />
+            {cameraActive && modelsReady && liveScan && (
+              <div className="absolute bottom-2.5 inset-x-3 flex justify-center pointer-events-none">
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-extrabold backdrop-blur-md border ${
+                    liveScan.status === "READY"
+                      ? "bg-emerald-600/85 border-emerald-200/50 text-white"
+                      : liveScan.status === "NO_FACE" ||
+                          liveScan.status === "MULTIPLE_FACES"
+                        ? "bg-rose-600/85 border-rose-200/50 text-white"
+                        : "bg-slate-900/75 border-cyan-300/40 text-cyan-100"
+                  }`}
+                >
+                  {liveScan.status === "READY" ? (
+                    <>
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>Live Face Ready</span>
+                    </>
+                  ) : liveScan.status === "NEED_LIVENESS" ? (
+                    <>
+                      <Eye className="w-3 h-3" />
+                      <span>Blink or Turn Slightly</span>
+                    </>
+                  ) : liveScan.status === "MULTIPLE_FACES" ? (
+                    <span>Multiple Faces Detected</span>
+                  ) : liveScan.status === "NO_FACE" ? (
+                    <span>No Face Detected</span>
+                  ) : (
+                    <span>Adjust Framing / Light</span>
+                  )}
+                </span>
+              </div>
+            )}
           </div>
 
           <canvas ref={canvasRef} className="hidden" />
+
+          {/* Live Biometric Engine Status / Guidance */}
+          {modelsLoading && (
+            <div className="flex items-center justify-center gap-2 p-2.5 rounded-2xl bg-blue-500/12 border border-blue-400/35 text-blue-800 dark:text-cyan-200 text-xs font-bold">
+              <Loader2 className="w-4 h-4 animate-spin text-cyan-500 shrink-0" />
+              <span>Loading biometric face detection &amp; liveness engine...</span>
+            </div>
+          )}
+
+          {modelError && (
+            <div className="flex items-start gap-2.5 p-3 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-rose-800 dark:text-rose-200 text-xs">
+              <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+              <div className="space-y-1.5">
+                <p>{modelError}</p>
+                <button
+                  type="button"
+                  onClick={handleRetryModels}
+                  className="text-[11px] font-extrabold underline cursor-pointer"
+                >
+                  Retry Loading Models
+                </button>
+              </div>
+            </div>
+          )}
+
+          {cameraActive && modelsReady && liveScan && !activeError && (
+            <div
+              className={`p-2.5 rounded-2xl border text-xs font-bold text-center ${
+                liveScan.status === "READY"
+                  ? "bg-emerald-500/15 border-emerald-400/45 text-emerald-900 dark:text-emerald-200"
+                  : liveScan.status === "NO_FACE" ||
+                      liveScan.status === "MULTIPLE_FACES"
+                    ? "bg-amber-500/15 border-amber-400/45 text-amber-900 dark:text-amber-200"
+                    : "bg-cyan-500/12 border-cyan-400/35 text-slate-800 dark:text-cyan-100"
+              }`}
+            >
+              {liveScan.guidance}
+            </div>
+          )}
 
           {cameraError && (
             <div className="flex items-start gap-2.5 p-3 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-rose-800 dark:text-rose-200 text-xs">
@@ -236,7 +433,7 @@ export default function FaceCaptureModal({
                 <p>{cameraError}</p>
                 <button
                   type="button"
-                  onClick={() => startCamera()}
+                  onClick={() => void startCamera()}
                   className="text-[11px] font-extrabold underline cursor-pointer"
                 >
                   Retry Camera Access
@@ -245,17 +442,20 @@ export default function FaceCaptureModal({
             </div>
           )}
 
-          {verificationError && (
-            <div className="flex items-start gap-2.5 p-3 rounded-2xl bg-rose-500/15 border border-rose-400/45 text-rose-800 dark:text-rose-200 text-xs font-bold">
+          {activeError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 p-3 rounded-2xl bg-rose-500/15 border border-rose-400/45 text-rose-800 dark:text-rose-200 text-xs font-bold"
+            >
               <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
-              <p className="flex-1">{verificationError}</p>
+              <p className="flex-1">{activeError}</p>
             </div>
           )}
 
           <p className="text-[11px] text-center text-slate-600 dark:text-slate-300/80">
             {mode === "REGISTER"
-              ? "Registration face capture is stored strictly for face verification and is never used as your Profile Photo (DP)."
-              : "Face capture is matched server-side against your registration face data. Ensure even lighting and face the camera directly."}
+              ? "Biometric face reference is saved exclusively for identity verification and is never used as your Profile Photo (DP)."
+              : "Live face detection, liveness check, and server-side biometric matching verify your identity securely."}
           </p>
 
           <div className="flex items-center gap-3">
@@ -269,14 +469,14 @@ export default function FaceCaptureModal({
             </button>
             <button
               type="button"
-              onClick={handleCapture}
-              disabled={capturing || submitting || !cameraActive}
+              onClick={() => void handleCapture()}
+              disabled={capturing || submitting || !cameraActive || !modelsReady}
               className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               {capturing || submitting ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>{submitting ? "Verifying..." : "Processing..."}</span>
+                  <span>{submitting ? "Verifying..." : "Analyzing..."}</span>
                 </>
               ) : (
                 <>
