@@ -514,6 +514,58 @@ body {
   }
 }
 
+/* Bulk Safety Pass Success Checkmark & 3s Auto-Reset Progress Animations */
+.lg-check-ring {
+  animation: lg-check-ring-pop 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.lg-check-circle {
+  stroke-dasharray: 166;
+  stroke-dashoffset: 166;
+  animation: lg-check-stroke 480ms cubic-bezier(0.65, 0, 0.45, 1) 80ms forwards;
+}
+
+.lg-check-tick {
+  stroke-dasharray: 54;
+  stroke-dashoffset: 54;
+  animation: lg-check-stroke 340ms cubic-bezier(0.65, 0, 0.45, 1) 360ms forwards;
+}
+
+.lg-auto-reset-bar {
+  transform-origin: left center;
+  animation: lg-countdown-shrink 3000ms linear forwards;
+}
+
+@keyframes lg-check-ring-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.65);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes lg-check-stroke {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes lg-countdown-shrink {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
 /* Fallback when backdrop-filter is unsupported (older Android WebViews) */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .glass-card,
@@ -530,8 +582,14 @@ body {
   .lg-orb,
   .lg-page-enter,
   .lg-modal-enter,
-  .lg-fab-menu-enter {
+  .lg-fab-menu-enter,
+  .lg-check-ring {
     animation: none !important;
+  }
+  .lg-check-circle,
+  .lg-check-tick {
+    animation: none !important;
+    stroke-dashoffset: 0 !important;
   }
   .glass-card,
   .lg-panel,

@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type JSZip from "jszip";
+import LiquidGlassCard from "@/components/LiquidGlassCard";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -65,6 +67,13 @@ interface UploadItemOutcome {
   error?: string;
 }
 
+interface UploadSuccessSummary {
+  totalProcessed: number;
+  uploaded: number;
+  replaced: number;
+  failed: number;
+}
+
 interface BulkSafetyPassUploadProps {
   onUploadComplete: () => Promise<void> | void;
   onNotice?: (type: "success" | "error", text: string) => void;
@@ -73,6 +82,7 @@ interface BulkSafetyPassUploadProps {
 const PREVIEW_PAGE_SIZE = 8;
 const MAX_BATCH_FILES = 5;
 const MAX_BATCH_BYTES = 2_400_000; // ~2.4 MB per batch (safely under Vercel's 4.5 MB limit)
+const SUCCESS_MODAL_AUTO_RESET_MS = 3000;
 
 function formatKb(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -86,6 +96,9 @@ export default function BulkSafetyPassUpload({
 }: BulkSafetyPassUploadProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const zipArchiveRef = useRef<JSZip | null>(null);
+  const thumbnailsRef = useRef<Record<string, string>>({});
+  const autoResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
 
   const [zipFileName, setZipFileName] = useState("");
   const [parsing, setParsing] = useState(false);
@@ -117,12 +130,23 @@ export default function BulkSafetyPassUpload({
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0 });
   const [outcomes, setOutcomes] = useState<Record<string, UploadItemOutcome>>({});
+  const [successSummary, setSuccessSummary] =
+    useState<UploadSuccessSummary | null>(null);
+
+  const clearAutoResetTimer = useCallback(() => {
+    if (autoResetTimerRef.current !== null) {
+      clearTimeout(autoResetTimerRef.current);
+      autoResetTimerRef.current = null;
+    }
+  }, []);
 
   const resetAll = useCallback(() => {
-    setPageThumbnails((prev) => {
-      Object.values(prev).forEach((url) => URL.revokeObjectURL(url));
-      return {};
-    });
+    clearAutoResetTimer();
+    Object.values(thumbnailsRef.current).forEach((url) =>
+      URL.revokeObjectURL(url)
+    );
+    thumbnailsRef.current = {};
+    setPageThumbnails({});
     zipArchiveRef.current = null;
     setZipFileName("");
     setParsing(false);
@@ -141,20 +165,24 @@ export default function BulkSafetyPassUpload({
     setUploading(false);
     setUploadProgress({ done: 0, total: 0 });
     setOutcomes({});
+    setSuccessSummary(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
-  }, []);
+  }, [clearAutoResetTimer]);
 
-  // Revoke any object URLs on unmount to prevent memory leaks
+  // Revoke any object URLs and clear timers on unmount to prevent memory leaks
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      setPageThumbnails((prev) => {
-        Object.values(prev).forEach((url) => URL.revokeObjectURL(url));
-        return {};
-      });
+      isMountedRef.current = false;
+      clearAutoResetTimer();
+      Object.values(thumbnailsRef.current).forEach((url) =>
+        URL.revokeObjectURL(url)
+      );
+      thumbnailsRef.current = {};
     };
-  }, []);
+  }, [clearAutoResetTimer]);
 
   const overwriteCount = useMemo(
     () => matchedItems.filter((m) => m.willReplaceExisting).length,
@@ -197,10 +225,11 @@ export default function BulkSafetyPassUpload({
     const loadVisibleThumbnails = async () => {
       const archive = zipArchiveRef.current;
       if (!archive || visibleMatchedPage.length === 0) {
-        setPageThumbnails((prev) => {
-          Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
-          return {};
-        });
+        Object.values(thumbnailsRef.current).forEach((u) =>
+          URL.revokeObjectURL(u)
+        );
+        thumbnailsRef.current = {};
+        setPageThumbnails({});
         return;
       }
 
@@ -228,10 +257,11 @@ export default function BulkSafetyPassUpload({
         return;
       }
 
-      setPageThumbnails((prev) => {
-        Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
-        return nextMap;
-      });
+      Object.values(thumbnailsRef.current).forEach((u) =>
+        URL.revokeObjectURL(u)
+      );
+      thumbnailsRef.current = nextMap;
+      setPageThumbnails(nextMap);
     };
 
     void loadVisibleThumbnails();
@@ -525,6 +555,7 @@ export default function BulkSafetyPassUpload({
   const canStartUpload =
     !uploading &&
     !parsing &&
+    !successSummary &&
     migration0007Applied &&
     storageConfigured &&
     itemsEligibleForUpload.length > 0 &&
@@ -534,6 +565,8 @@ export default function BulkSafetyPassUpload({
     const archive = zipArchiveRef.current;
     if (!archive || targetItems.length === 0) return;
 
+    clearAutoResetTimer();
+    setSuccessSummary(null);
     setUploading(true);
     setUploadProgress({ done: 0, total: targetItems.length });
 
@@ -559,10 +592,10 @@ export default function BulkSafetyPassUpload({
       batches.push(currentBatch);
     }
 
+    const mergedOutcomes: Record<string, UploadItemOutcome> = { ...outcomes };
     let processed = 0;
-    let totalUploaded = 0;
-    let totalReplaced = 0;
-    let totalFailed = 0;
+    let runUploaded = 0;
+    let runReplaced = 0;
 
     for (const batch of batches) {
       const formData = new FormData();
@@ -577,19 +610,20 @@ export default function BulkSafetyPassUpload({
       for (const item of batch) {
         const zipEntry = archive.file(item.entryKey);
         if (!zipEntry) {
+          const missingOutcome: UploadItemOutcome = {
+            entryKey: item.entryKey,
+            fileName: item.fileName,
+            spNumber: item.spNumber,
+            employeeName: item.fullName,
+            status: "FAILED",
+            error: "Entry missing from ZIP archive.",
+          };
+          mergedOutcomes[item.entryKey] = missingOutcome;
           setOutcomes((prev) => ({
             ...prev,
-            [item.entryKey]: {
-              entryKey: item.entryKey,
-              fileName: item.fileName,
-              spNumber: item.spNumber,
-              employeeName: item.fullName,
-              status: "FAILED",
-              error: "Entry missing from ZIP archive.",
-            },
+            [item.entryKey]: missingOutcome,
           }));
           processed++;
-          totalFailed++;
           continue;
         }
         const blob = await zipEntry.async("blob");
@@ -611,7 +645,7 @@ export default function BulkSafetyPassUpload({
           method: "POST",
           body: formData,
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => ({}));
 
         if (!res.ok) {
           const errMsg = json.error || `Batch failed (HTTP ${res.status}).`;
@@ -626,18 +660,34 @@ export default function BulkSafetyPassUpload({
               error: errMsg,
             };
           }
+          Object.assign(mergedOutcomes, failedMap);
           setOutcomes((prev) => ({ ...prev, ...failedMap }));
           processed += includedInForm.length;
-          totalFailed += includedInForm.length;
         } else {
-          const batchResults: UploadItemOutcome[] = json.results || [];
+          const batchResults: UploadItemOutcome[] = Array.isArray(json.results)
+            ? json.results
+            : [];
           const nextMap: Record<string, UploadItemOutcome> = {};
           for (const outcome of batchResults) {
             nextMap[outcome.entryKey] = outcome;
-            if (outcome.status === "UPLOADED") totalUploaded++;
-            else if (outcome.status === "REPLACED") totalReplaced++;
-            else if (outcome.status === "FAILED") totalFailed++;
+            if (outcome.status === "UPLOADED") runUploaded++;
+            else if (outcome.status === "REPLACED") runReplaced++;
           }
+          // Defensive server-confirmation check: every uploaded file must receive a server result
+          for (const item of includedInForm) {
+            if (!nextMap[item.entryKey]) {
+              nextMap[item.entryKey] = {
+                entryKey: item.entryKey,
+                fileName: item.fileName,
+                spNumber: item.spNumber,
+                employeeName: item.fullName,
+                status: "FAILED",
+                error:
+                  "Server did not confirm upload completion for this file. Use Retry Failed.",
+              };
+            }
+          }
+          Object.assign(mergedOutcomes, nextMap);
           setOutcomes((prev) => ({ ...prev, ...nextMap }));
           processed += includedInForm.length;
         }
@@ -653,9 +703,9 @@ export default function BulkSafetyPassUpload({
             error: "Network error during batch upload. Use Retry Failed to resume.",
           };
         }
+        Object.assign(mergedOutcomes, failedMap);
         setOutcomes((prev) => ({ ...prev, ...failedMap }));
         processed += includedInForm.length;
-        totalFailed += includedInForm.length;
       }
 
       setUploadProgress({ done: processed, total: targetItems.length });
@@ -663,22 +713,68 @@ export default function BulkSafetyPassUpload({
 
     setUploading(false);
 
-    const savedTotal = totalUploaded + totalReplaced;
-    if (savedTotal > 0) {
-      await onUploadComplete();
+    // Evaluate cumulative server-confirmed outcomes for this ZIP batch
+    const expectedEntries = matchedItems.filter(
+      (item) => !(overwriteMode === "SKIP_EXISTING" && item.willReplaceExisting)
+    );
+    const allOutcomes = Object.values(mergedOutcomes);
+    const cumulativeUploaded = allOutcomes.filter(
+      (o) => o.status === "UPLOADED"
+    ).length;
+    const cumulativeReplaced = allOutcomes.filter(
+      (o) => o.status === "REPLACED"
+    ).length;
+    const cumulativeSkipped = allOutcomes.filter(
+      (o) => o.status === "SKIPPED"
+    ).length;
+    const cumulativeFailed = allOutcomes.filter(
+      (o) => o.status === "FAILED"
+    ).length;
+    const cumulativeSaved = cumulativeUploaded + cumulativeReplaced;
+
+    if (runUploaded + runReplaced > 0) {
+      try {
+        await onUploadComplete();
+      } catch {
+        // Upload succeeded on the server; background dashboard refresh failure should not block confirmation
+      }
     }
-    if (onNotice) {
-      if (totalFailed === 0 && savedTotal > 0) {
+
+    if (!isMountedRef.current) return;
+
+    const isCompleteSuccess =
+      cumulativeFailed === 0 &&
+      cumulativeSkipped === 0 &&
+      cumulativeSaved > 0 &&
+      expectedEntries.every((item) => {
+        const st = mergedOutcomes[item.entryKey]?.status;
+        return st === "UPLOADED" || st === "REPLACED";
+      });
+
+    if (isCompleteSuccess) {
+      setSuccessSummary({
+        totalProcessed: cumulativeSaved,
+        uploaded: cumulativeUploaded,
+        replaced: cumulativeReplaced,
+        failed: 0,
+      });
+      if (onNotice) {
         onNotice(
           "success",
-          `Bulk Safety Pass Upload complete: ${totalUploaded} new, ${totalReplaced} replaced.`
-        );
-      } else if (totalFailed > 0) {
-        onNotice(
-          "error",
-          `Bulk upload finished with ${totalFailed} failed item(s) (${savedTotal} saved). Click "Retry Failed" to retry only failed uploads.`
+          `Bulk Safety Pass Upload complete: ${cumulativeUploaded} uploaded, ${cumulativeReplaced} replaced.`
         );
       }
+      autoResetTimerRef.current = setTimeout(() => {
+        autoResetTimerRef.current = null;
+        if (isMountedRef.current) {
+          resetAll();
+        }
+      }, SUCCESS_MODAL_AUTO_RESET_MS);
+    } else if (cumulativeFailed > 0 && onNotice) {
+      onNotice(
+        "error",
+        `Bulk upload finished with ${cumulativeFailed} failed item(s) (${cumulativeSaved} saved). Review the failed file details and click "Retry Failed".`
+      );
     }
   };
 
@@ -706,14 +802,20 @@ export default function BulkSafetyPassUpload({
             <button
               type="button"
               onClick={resetAll}
-              disabled={uploading || parsing}
+              disabled={uploading || parsing || Boolean(successSummary)}
               className="px-3 py-2 rounded-xl lg-btn-glass text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>Clear ZIP</span>
             </button>
           )}
-          <label className="px-3.5 py-2 rounded-xl lg-btn lg-btn-electric text-[11px] font-extrabold flex items-center gap-1.5 cursor-pointer">
+          <label
+            className={`px-3.5 py-2 rounded-xl lg-btn lg-btn-electric text-[11px] font-extrabold flex items-center gap-1.5 ${
+              uploading || parsing || Boolean(successSummary)
+                ? "opacity-50 pointer-events-none"
+                : "cursor-pointer"
+            }`}
+          >
             <Upload className="w-3.5 h-3.5" />
             <span>{zipFileName ? "Choose Another ZIP" : "Select Safety Pass ZIP"}</span>
             <input
@@ -721,7 +823,7 @@ export default function BulkSafetyPassUpload({
               type="file"
               accept=".zip,application/zip,application/x-zip-compressed"
               onChange={(e) => void handleZipSelection(e)}
-              disabled={uploading || parsing}
+              disabled={uploading || parsing || Boolean(successSummary)}
               className="hidden"
             />
           </label>
@@ -1192,6 +1294,54 @@ export default function BulkSafetyPassUpload({
                   Failed: {outcomeCounts.failed}
                 </span>
               </div>
+
+              {/* Explicit Warning Panel with Failed File Details — never cleared until resolved */}
+              {!uploading && failedItems.length > 0 && (
+                <div
+                  role="alert"
+                  className="mt-2 p-3.5 rounded-2xl bg-rose-500/12 border border-rose-400/40 space-y-2"
+                >
+                  <div className="flex items-start gap-2 text-xs text-rose-800 dark:text-rose-200">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                    <div>
+                      <p className="font-extrabold">
+                        Upload Incomplete: {failedItems.length} file
+                        {failedItems.length === 1 ? "" : "s"} failed to upload.
+                      </p>
+                      <p className="text-[11px] opacity-90 mt-0.5">
+                        Successfully saved passes have been preserved. Review the
+                        failed files below and click{" "}
+                        <span className="font-bold">Retry Failed</span> to retry
+                        only the failed uploads.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="max-h-40 overflow-y-auto rounded-xl bg-white/50 dark:bg-slate-950/40 border border-rose-400/25 divide-y divide-rose-400/15">
+                    {failedItems.map((item) => {
+                      const failOutcome = outcomes[item.entryKey];
+                      return (
+                        <div
+                          key={item.entryKey}
+                          className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-mono font-bold text-rose-700 dark:text-rose-300">
+                              {item.fileName}
+                            </span>
+                            <span className="text-slate-600 dark:text-slate-300">
+                              {" "}
+                              · {item.spNumber} ({item.fullName})
+                            </span>
+                          </div>
+                          <span className="text-rose-700 dark:text-rose-200 font-semibold">
+                            {failOutcome?.error || "Upload failed."}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1229,6 +1379,113 @@ export default function BulkSafetyPassUpload({
           </div>
         </div>
       )}
+
+      {/* 3D Liquid Glass Success Confirmation Modal with Animated Checkmark & 3s Auto-Reset */}
+      {successSummary &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bulk-pass-success-title"
+            className="fixed inset-0 z-[140] lg-modal-backdrop flex items-center justify-center p-4"
+          >
+            <LiquidGlassCard className="lg-modal-enter w-full max-w-md rounded-[2rem] p-6 sm:p-7 space-y-5 text-center border border-emerald-400/35">
+              {/* Animated 3D Glass Checkmark Badge */}
+              <div className="relative mx-auto w-20 h-20 flex items-center justify-center">
+                <div className="absolute inset-0 rounded-full bg-gradient-to-br from-emerald-400/30 via-teal-400/25 to-cyan-400/30 blur-xl animate-pulse" />
+                <div className="lg-check-ring relative w-20 h-20 rounded-full bg-gradient-to-br from-emerald-500 via-teal-500 to-cyan-500 p-[2px] shadow-[0_14px_34px_-8px_rgba(16,185,129,0.65)]">
+                  <div className="w-full h-full rounded-full bg-gradient-to-br from-emerald-500/95 via-teal-500/95 to-cyan-600/95 flex items-center justify-center border border-white/35">
+                    <svg
+                      viewBox="0 0 56 56"
+                      className="w-12 h-12 text-white drop-shadow-[0_2px_8px_rgba(0,0,0,0.22)]"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="28"
+                        cy="28"
+                        r="24"
+                        stroke="currentColor"
+                        strokeOpacity="0.35"
+                        strokeWidth="2.5"
+                        className="lg-check-circle"
+                      />
+                      <path
+                        d="M17 28.5L24.5 36L39.5 21"
+                        stroke="currentColor"
+                        strokeWidth="4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className="lg-check-tick"
+                      />
+                    </svg>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <h3
+                  id="bulk-pass-success-title"
+                  className="text-base sm:text-lg font-black tracking-tight text-slate-900 dark:text-white"
+                >
+                  Your Safety Passes Have Been Successfully Uploaded!
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300/85">
+                  All validated Safety Passes are stored securely and ready for
+                  employee viewing.
+                </p>
+              </div>
+
+              {/* Dynamic Upload Summary Stats */}
+              <div className="grid grid-cols-2 gap-2.5 text-left">
+                <div className="p-3 rounded-2xl lg-subpanel">
+                  <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Total Processed
+                  </div>
+                  <div className="mt-1 text-lg font-black font-mono text-slate-900 dark:text-white">
+                    {successSummary.totalProcessed}
+                  </div>
+                </div>
+                <div className="p-3 rounded-2xl bg-emerald-500/12 border border-emerald-400/35">
+                  <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                    Successfully Uploaded
+                  </div>
+                  <div className="mt-1 text-lg font-black font-mono text-emerald-700 dark:text-emerald-300">
+                    {successSummary.uploaded}
+                  </div>
+                </div>
+                <div className="p-3 rounded-2xl bg-cyan-500/12 border border-cyan-400/35">
+                  <div className="text-[10px] font-bold uppercase tracking-wide text-cyan-700 dark:text-cyan-300">
+                    Successfully Replaced
+                  </div>
+                  <div className="mt-1 text-lg font-black font-mono text-cyan-700 dark:text-cyan-300">
+                    {successSummary.replaced}
+                  </div>
+                </div>
+                <div className="p-3 rounded-2xl bg-slate-500/10 border border-slate-400/30">
+                  <div className="text-[10px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                    Failed
+                  </div>
+                  <div className="mt-1 text-lg font-black font-mono text-slate-800 dark:text-slate-100">
+                    {successSummary.failed}
+                  </div>
+                </div>
+              </div>
+
+              {/* 3-Second Auto-Reset Countdown Progress Bar */}
+              <div className="space-y-1.5 pt-1">
+                <div className="w-full h-1.5 rounded-full bg-slate-200/70 dark:bg-white/10 overflow-hidden">
+                  <div className="lg-auto-reset-bar h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-teal-400 to-cyan-400" />
+                </div>
+                <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  Closing &amp; resetting form automatically in 3 seconds...
+                </p>
+              </div>
+            </LiquidGlassCard>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
