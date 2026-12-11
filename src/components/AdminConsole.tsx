@@ -31,6 +31,9 @@ import PasswordInput from "./PasswordInput";
 const SafetyPassModal = dynamic(() => import("./SafetyPassModal"), {
   ssr: false,
 });
+const BulkSafetyPassUpload = dynamic(() => import("./BulkSafetyPassUpload"), {
+  ssr: false,
+});
 
 const AdminSalarySection = dynamic(() => import("./AdminSalarySection"), {
   ssr: false,
@@ -240,24 +243,6 @@ export default function AdminConsole({
 
   const openSafetyPassViewer = async (emp: AdminEmployee) => {
     passAbortRef.current?.abort();
-    if (!emp.safetyPass) {
-      setPassViewer({
-        employeeName: emp.fullName,
-        spNumber: emp.spNumber,
-        safetyPass: null,
-        loading: false,
-      });
-      return;
-    }
-    if (emp.safetyPass.passImageData) {
-      setPassViewer({
-        employeeName: emp.fullName,
-        spNumber: emp.spNumber,
-        safetyPass: emp.safetyPass,
-        loading: false,
-      });
-      return;
-    }
     const controller = new AbortController();
     passAbortRef.current = controller;
     setPassViewer({
@@ -276,7 +261,7 @@ export default function AdminConsole({
       setPassViewer({
         employeeName: emp.fullName,
         spNumber: emp.spNumber,
-        safetyPass: json.safetyPass || emp.safetyPass,
+        safetyPass: json.safetyPass || null,
         loading: false,
       });
     } catch (err) {
@@ -397,6 +382,7 @@ export default function AdminConsole({
         action: "UPLOAD_SAFETY_PASS",
         spNumber,
         passImageData: result,
+        originalFilename: file.name,
       });
     };
     reader.readAsDataURL(file);
@@ -1269,6 +1255,11 @@ export default function AdminConsole({
                 </div>
               )}
             </div>
+
+            <BulkSafetyPassUpload
+              onUploadComplete={onRefresh}
+              onNotice={onNotice}
+            />
           </LiquidGlassCard>
 
           {/* Add Master Employee & Bulk Master Import */}
@@ -1833,6 +1824,18 @@ export default function AdminConsole({
           spNumber={passViewer?.spNumber || ""}
           safetyPass={passViewer?.safetyPass || null}
           loading={Boolean(passViewer?.loading)}
+          downloadUrl={
+            passViewer?.spNumber
+              ? `/api/safety-pass?download=1&spNumber=${encodeURIComponent(passViewer.spNumber)}`
+              : undefined
+          }
+          onRefresh={() => {
+            if (!passViewer) return;
+            const match = (data?.employees || []).find(
+              (e) => e.spNumber === passViewer.spNumber
+            );
+            if (match) void openSafetyPassViewer(match);
+          }}
         />
       )}
     </div>

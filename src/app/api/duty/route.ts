@@ -11,6 +11,7 @@ import {
   userAccounts,
 } from "@/db/schema";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
+import { resolveSafetyPassForClient } from "@/lib/supabase";
 import {
   computeEffectiveAttendanceStart,
   formatIstTime12h,
@@ -148,9 +149,18 @@ export async function GET(req: NextRequest) {
     const calendarOnly = searchParams.get("calendarOnly") === "1";
     const includePassImage = searchParams.get("includePassImage") === "1";
     const includeShifts = searchParams.get("includeShifts") === "1";
-    let spNumber = (searchParams.get("spNumber") || "").trim().toUpperCase();
+    const requestedSpNumber = (searchParams.get("spNumber") || "")
+      .trim()
+      .toUpperCase();
+    let spNumber = requestedSpNumber;
 
     if (session.role === "EMPLOYEE") {
+      if (safetyPassOnly && requestedSpNumber && requestedSpNumber !== session.identifier) {
+        return NextResponse.json(
+          { error: "Forbidden: You can only view your own Safety Pass." },
+          { status: 403, headers: { "Cache-Control": "private, no-store" } }
+        );
+      }
       spNumber = session.identifier;
     } else if (selfOnly) {
       const { linkedSpNumber } = await resolveAdminEmployee(session.identifier);
@@ -173,6 +183,7 @@ export async function GET(req: NextRequest) {
     }
 
     // Fast on-demand Safety Pass image fetch ONLY when employee clicks VIEW SAFETY PASS
+    // Mints a fresh short-lived signed URL when backed by private Supabase Storage
     if (safetyPassOnly) {
       if (session.role === "EMPLOYEE") {
         const [[empRow], [accRow], [pass]] = await Promise.all([
@@ -199,9 +210,10 @@ export async function GET(req: NextRequest) {
             { status: access.status }
           );
         }
+        const resolved = await resolveSafetyPassForClient(pass);
         return NextResponse.json(
-          { safetyPass: pass || null },
-          { headers: { "Cache-Control": "no-store" } }
+          { safetyPass: resolved },
+          { headers: { "Cache-Control": "private, no-store" } }
         );
       }
 
@@ -209,9 +221,10 @@ export async function GET(req: NextRequest) {
         .select()
         .from(safetyPasses)
         .where(eq(safetyPasses.spNumber, spNumber));
+      const resolved = await resolveSafetyPassForClient(pass);
       return NextResponse.json(
-        { safetyPass: pass || null },
-        { headers: { "Cache-Control": "no-store" } }
+        { safetyPass: resolved },
+        { headers: { "Cache-Control": "private, no-store" } }
       );
     }
 
@@ -370,11 +383,12 @@ export async function GET(req: NextRequest) {
       : null;
     const rawPass = passRows[0] || null;
     const passPayload = rawPass
-      ? {
-          ...rawPass,
-          passImageData:
-            "passImageData" in rawPass ? rawPass.passImageData : "",
-        }
+      ? includePassImage && "passImageData" in rawPass
+        ? await resolveSafetyPassForClient(rawPass)
+        : {
+            ...rawPass,
+            passImageData: "",
+          }
       : null;
 
     let totalDuty = 0;

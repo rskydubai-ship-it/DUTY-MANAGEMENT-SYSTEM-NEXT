@@ -1,0 +1,1199 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type JSZip from "jszip";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  FileArchive,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Upload,
+  XCircle,
+} from "lucide-react";
+import {
+  inspectSafetyPassFilename,
+  SAFETY_PASS_MAX_ZIP_FILES,
+  validateSafetyPassImageBytes,
+} from "@/lib/safety-pass-validation";
+
+interface LocalIssueItem {
+  entryKey: string;
+  fileName: string;
+  spNumber: string;
+  category: "DUPLICATE" | "INVALID_IMAGE" | "UNSUPPORTED_FORMAT" | "SECURITY_BLOCKED";
+  reason: string;
+}
+
+interface MatchedEmployeePreview {
+  entryKey: string;
+  fileName: string;
+  spNumber: string;
+  employeeId: number;
+  fullName: string;
+  department: string;
+  designation: string;
+  skillMatrix: string;
+  isMasterActive: boolean;
+  mimeType: string;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  willReplaceExisting: boolean;
+  existingFilename: string | null;
+  existingUpdatedAt: string | null;
+  existingUploadedVia: string | null;
+}
+
+interface UnmatchedItem {
+  entryKey: string;
+  fileName: string;
+  spNumber: string;
+  reason: string;
+}
+
+interface UploadItemOutcome {
+  entryKey: string;
+  fileName: string;
+  spNumber: string;
+  employeeName?: string;
+  status: "UPLOADED" | "REPLACED" | "SKIPPED" | "FAILED";
+  error?: string;
+}
+
+interface BulkSafetyPassUploadProps {
+  onUploadComplete: () => Promise<void> | void;
+  onNotice?: (type: "success" | "error", text: string) => void;
+}
+
+const PREVIEW_PAGE_SIZE = 8;
+const MAX_BATCH_FILES = 5;
+const MAX_BATCH_BYTES = 2_400_000; // ~2.4 MB per batch (safely under Vercel's 4.5 MB limit)
+
+function formatKb(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export default function BulkSafetyPassUpload({
+  onUploadComplete,
+  onNotice,
+}: BulkSafetyPassUploadProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const zipArchiveRef = useRef<JSZip | null>(null);
+
+  const [zipFileName, setZipFileName] = useState("");
+  const [parsing, setParsing] = useState(false);
+  const [parseProgress, setParseProgress] = useState({ done: 0, total: 0 });
+  const [parseError, setParseError] = useState<string | null>(null);
+
+  const [storageConfigured, setStorageConfigured] = useState(true);
+  const [totalEntriesFound, setTotalEntriesFound] = useState(0);
+  const [matchedItems, setMatchedItems] = useState<MatchedEmployeePreview[]>([]);
+  const [unmatchedItems, setUnmatchedItems] = useState<UnmatchedItem[]>([]);
+  const [localIssues, setLocalIssues] = useState<LocalIssueItem[]>([]);
+
+  const [previewTab, setPreviewTab] = useState<
+    "MATCHED" | "UNMATCHED" | "ISSUES"
+  >("MATCHED");
+  const [previewPage, setPreviewPage] = useState(1);
+  const [pageThumbnails, setPageThumbnails] = useState<Record<string, string>>(
+    {}
+  );
+
+  // Overwrite protection — Admin must explicitly choose replace vs skip
+  const [overwriteMode, setOverwriteMode] = useState<"REPLACE" | "SKIP_EXISTING">(
+    "REPLACE"
+  );
+  const [confirmOverwriteChecked, setConfirmOverwriteChecked] = useState(false);
+
+  // Upload batching & retry-failed-only state
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0 });
+  const [outcomes, setOutcomes] = useState<Record<string, UploadItemOutcome>>({});
+
+  const resetAll = useCallback(() => {
+    setPageThumbnails((prev) => {
+      Object.values(prev).forEach((url) => URL.revokeObjectURL(url));
+      return {};
+    });
+    zipArchiveRef.current = null;
+    setZipFileName("");
+    setParsing(false);
+    setParseProgress({ done: 0, total: 0 });
+    setParseError(null);
+    setStorageConfigured(true);
+    setTotalEntriesFound(0);
+    setMatchedItems([]);
+    setUnmatchedItems([]);
+    setLocalIssues([]);
+    setPreviewTab("MATCHED");
+    setPreviewPage(1);
+    setOverwriteMode("REPLACE");
+    setConfirmOverwriteChecked(false);
+    setUploading(false);
+    setUploadProgress({ done: 0, total: 0 });
+    setOutcomes({});
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }, []);
+
+  // Revoke any object URLs on unmount to prevent memory leaks
+  useEffect(() => {
+    return () => {
+      setPageThumbnails((prev) => {
+        Object.values(prev).forEach((url) => URL.revokeObjectURL(url));
+        return {};
+      });
+    };
+  }, []);
+
+  const overwriteCount = useMemo(
+    () => matchedItems.filter((m) => m.willReplaceExisting).length,
+    [matchedItems]
+  );
+  const newPassCount = matchedItems.length - overwriteCount;
+
+  const duplicateIssues = useMemo(
+    () => localIssues.filter((i) => i.category === "DUPLICATE"),
+    [localIssues]
+  );
+  const invalidIssues = useMemo(
+    () => localIssues.filter((i) => i.category === "INVALID_IMAGE"),
+    [localIssues]
+  );
+  const unsupportedIssues = useMemo(
+    () =>
+      localIssues.filter(
+        (i) =>
+          i.category === "UNSUPPORTED_FORMAT" ||
+          i.category === "SECURITY_BLOCKED"
+      ),
+    [localIssues]
+  );
+
+  const totalPreviewPages = Math.max(
+    1,
+    Math.ceil(matchedItems.length / PREVIEW_PAGE_SIZE)
+  );
+  const visibleMatchedPage = useMemo(() => {
+    const start = (previewPage - 1) * PREVIEW_PAGE_SIZE;
+    return matchedItems.slice(start, start + PREVIEW_PAGE_SIZE);
+  }, [matchedItems, previewPage]);
+
+  // Lazy per-page thumbnail extraction so 250 full-size images NEVER live in RAM at once
+  useEffect(() => {
+    let cancelled = false;
+    const createdUrls: string[] = [];
+
+    const loadVisibleThumbnails = async () => {
+      const archive = zipArchiveRef.current;
+      if (!archive || visibleMatchedPage.length === 0) {
+        setPageThumbnails((prev) => {
+          Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
+          return {};
+        });
+        return;
+      }
+
+      const nextMap: Record<string, string> = {};
+      for (const item of visibleMatchedPage) {
+        if (cancelled) break;
+        const zipEntry = archive.file(item.entryKey);
+        if (!zipEntry) continue;
+        try {
+          const blob = await zipEntry.async("blob");
+          if (cancelled) break;
+          const typedBlob = new Blob([blob], {
+            type: item.mimeType || "image/png",
+          });
+          const objUrl = URL.createObjectURL(typedBlob);
+          createdUrls.push(objUrl);
+          nextMap[item.entryKey] = objUrl;
+        } catch {
+          // Ignore thumbnail error for single item
+        }
+      }
+
+      if (cancelled) {
+        createdUrls.forEach((u) => URL.revokeObjectURL(u));
+        return;
+      }
+
+      setPageThumbnails((prev) => {
+        Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
+        return nextMap;
+      });
+    };
+
+    void loadVisibleThumbnails();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [visibleMatchedPage]);
+
+  const handleZipSelection = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    resetAll();
+    setZipFileName(file.name);
+
+    if (!file.name.toLowerCase().endsWith(".zip")) {
+      setParseError("Please select a valid .zip archive containing JPG, JPEG, or PNG Safety Pass images.");
+      return;
+    }
+
+    setParsing(true);
+    setParseError(null);
+
+    try {
+      const JSZipModule = await import("jszip");
+      const JSZipCtor = JSZipModule.default;
+      const archive = await JSZipCtor.loadAsync(file);
+      zipArchiveRef.current = archive;
+
+      const allEntryKeys = Object.keys(archive.files);
+      const issues: LocalIssueItem[] = [];
+      const validFilenameCandidates: Array<{
+        entryKey: string;
+        fileName: string;
+        spNumber: string;
+      }> = [];
+
+      let nonIgnoredCount = 0;
+
+      // Pass 1: Fast path-safety, extension, and SP Number extraction
+      for (const key of allEntryKeys) {
+        const entry = archive.files[key];
+        if (entry.dir) continue;
+
+        const inspection = inspectSafetyPassFilename(key);
+        if (inspection.status === "IGNORE") continue;
+
+        nonIgnoredCount++;
+
+        if (inspection.status === "SECURITY_BLOCKED") {
+          issues.push({
+            entryKey: key,
+            fileName: inspection.fileName,
+            spNumber: "",
+            category: "SECURITY_BLOCKED",
+            reason: inspection.reason || "Unsafe ZIP path blocked.",
+          });
+          continue;
+        }
+
+        if (inspection.status === "UNSUPPORTED_FORMAT") {
+          issues.push({
+            entryKey: key,
+            fileName: inspection.fileName,
+            spNumber: "",
+            category: "UNSUPPORTED_FORMAT",
+            reason: inspection.reason || "Unsupported file format.",
+          });
+          continue;
+        }
+
+        if (inspection.status === "INVALID_SP_FILENAME" || !inspection.spNumber) {
+          issues.push({
+            entryKey: key,
+            fileName: inspection.fileName,
+            spNumber: "",
+            category: "INVALID_IMAGE",
+            reason: inspection.reason || "Invalid SP Number filename.",
+          });
+          continue;
+        }
+
+        validFilenameCandidates.push({
+          entryKey: key,
+          fileName: inspection.fileName,
+          spNumber: inspection.spNumber,
+        });
+      }
+
+      setTotalEntriesFound(nonIgnoredCount);
+
+      if (nonIgnoredCount === 0) {
+        setParseError("This ZIP file does not contain any files.");
+        setParsing(false);
+        return;
+      }
+
+      if (validFilenameCandidates.length > SAFETY_PASS_MAX_ZIP_FILES) {
+        setParseError(
+          `ZIP contains ${validFilenameCandidates.length} images, which exceeds the ${SAFETY_PASS_MAX_ZIP_FILES}-file safety limit per ZIP. Split into smaller ZIP archives.`
+        );
+        setParsing(false);
+        return;
+      }
+
+      // Detect duplicate SP Numbers across the entire ZIP before decoding bytes
+      const spCounts = new Map<string, number>();
+      for (const c of validFilenameCandidates) {
+        spCounts.set(c.spNumber, (spCounts.get(c.spNumber) || 0) + 1);
+      }
+
+      const uniqueCandidates: typeof validFilenameCandidates = [];
+      for (const c of validFilenameCandidates) {
+        if ((spCounts.get(c.spNumber) || 0) > 1) {
+          issues.push({
+            entryKey: c.entryKey,
+            fileName: c.fileName,
+            spNumber: c.spNumber,
+            category: "DUPLICATE",
+            reason: `Duplicate SP Number ${c.spNumber} appears multiple times in ZIP.`,
+          });
+        } else {
+          uniqueCandidates.push(c);
+        }
+      }
+
+      // Pass 2: Lazy, chunked binary signature validation (yields to UI every 10 files)
+      const manifestItems: Array<{
+        entryKey: string;
+        fileName: string;
+        spNumber: string;
+        mimeType: string;
+        sizeBytes: number;
+        width: number;
+        height: number;
+      }> = [];
+
+      setParseProgress({ done: 0, total: uniqueCandidates.length });
+
+      for (let i = 0; i < uniqueCandidates.length; i++) {
+        const cand = uniqueCandidates[i];
+        const zipEntry = archive.file(cand.entryKey);
+        if (!zipEntry) continue;
+
+        try {
+          const bytes = await zipEntry.async("uint8array");
+          const check = validateSafetyPassImageBytes(bytes);
+          if (!check.valid || !check.mimeType) {
+            issues.push({
+              entryKey: cand.entryKey,
+              fileName: cand.fileName,
+              spNumber: cand.spNumber,
+              category: "INVALID_IMAGE",
+              reason: check.error || "Invalid or corrupted image binary.",
+            });
+          } else {
+            manifestItems.push({
+              entryKey: cand.entryKey,
+              fileName: cand.fileName,
+              spNumber: cand.spNumber,
+              mimeType: check.mimeType,
+              sizeBytes: check.sizeBytes,
+              width: check.width || 0,
+              height: check.height || 0,
+            });
+          }
+        } catch {
+          issues.push({
+            entryKey: cand.entryKey,
+            fileName: cand.fileName,
+            spNumber: cand.spNumber,
+            category: "INVALID_IMAGE",
+            reason: "Failed to decompress image entry from ZIP.",
+          });
+        }
+
+        if ((i + 1) % 10 === 0 || i + 1 === uniqueCandidates.length) {
+          setParseProgress({ done: i + 1, total: uniqueCandidates.length });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      }
+
+      // Pass 3: Validate lightweight manifest against PostgreSQL employees & existing passes
+      if (manifestItems.length === 0) {
+        setLocalIssues(issues);
+        setMatchedItems([]);
+        setUnmatchedItems([]);
+        setPreviewTab("ISSUES");
+        setParsing(false);
+        return;
+      }
+
+      const res = await fetch("/api/admin/safety-passes/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items: manifestItems }),
+        cache: "no-store",
+      });
+      const json = await res.json();
+
+      if (!res.ok) {
+        setParseError(
+          json.error || "Server validation failed. Please try again."
+        );
+        setLocalIssues(issues);
+        setParsing(false);
+        return;
+      }
+
+      const serverDupes: LocalIssueItem[] = (json.duplicates || []).map(
+        (d: { entryKey: string; fileName: string; spNumber: string; reason: string }) => ({
+          entryKey: d.entryKey,
+          fileName: d.fileName,
+          spNumber: d.spNumber,
+          category: "DUPLICATE" as const,
+          reason: d.reason,
+        })
+      );
+      const serverInvalid: LocalIssueItem[] = (json.invalid || []).map(
+        (d: { entryKey: string; fileName: string; spNumber: string; reason: string }) => ({
+          entryKey: d.entryKey,
+          fileName: d.fileName,
+          spNumber: d.spNumber,
+          category: "INVALID_IMAGE" as const,
+          reason: d.reason,
+        })
+      );
+
+      setStorageConfigured(json.storageConfigured !== false);
+      setMatchedItems(json.matched || []);
+      setUnmatchedItems(json.unmatched || []);
+      setLocalIssues([...issues, ...serverDupes, ...serverInvalid]);
+      setPreviewPage(1);
+      setPreviewTab(
+        (json.matched || []).length > 0
+          ? "MATCHED"
+          : (json.unmatched || []).length > 0
+            ? "UNMATCHED"
+            : "ISSUES"
+      );
+    } catch (err) {
+      setParseError(
+        err instanceof Error
+          ? `Could not read ZIP file: ${err.message}`
+          : "Could not read ZIP file. Make sure it is a valid .zip archive."
+      );
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const itemsEligibleForUpload = useMemo(() => {
+    return matchedItems.filter((item) => {
+      if (overwriteMode === "SKIP_EXISTING" && item.willReplaceExisting) {
+        return false;
+      }
+      const existingOutcome = outcomes[item.entryKey];
+      // Never re-upload items that already succeeded!
+      if (
+        existingOutcome?.status === "UPLOADED" ||
+        existingOutcome?.status === "REPLACED"
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [matchedItems, overwriteMode, outcomes]);
+
+  const failedItems = useMemo(
+    () =>
+      matchedItems.filter(
+        (item) => outcomes[item.entryKey]?.status === "FAILED"
+      ),
+    [matchedItems, outcomes]
+  );
+
+  const outcomeCounts = useMemo(() => {
+    const vals = Object.values(outcomes);
+    return {
+      uploaded: vals.filter((v) => v.status === "UPLOADED").length,
+      replaced: vals.filter((v) => v.status === "REPLACED").length,
+      skipped: vals.filter((v) => v.status === "SKIPPED").length,
+      failed: vals.filter((v) => v.status === "FAILED").length,
+    };
+  }, [outcomes]);
+
+  const needsOverwriteCheckbox =
+    overwriteCount > 0 && overwriteMode === "REPLACE";
+  const canStartUpload =
+    !uploading &&
+    !parsing &&
+    storageConfigured &&
+    itemsEligibleForUpload.length > 0 &&
+    (!needsOverwriteCheckbox || confirmOverwriteChecked);
+
+  const runBatchUpload = async (targetItems: MatchedEmployeePreview[]) => {
+    const archive = zipArchiveRef.current;
+    if (!archive || targetItems.length === 0) return;
+
+    setUploading(true);
+    setUploadProgress({ done: 0, total: targetItems.length });
+
+    // Group target items into Vercel-safe chunks (<= 5 files AND <= 2.4 MB per batch)
+    const batches: MatchedEmployeePreview[][] = [];
+    let currentBatch: MatchedEmployeePreview[] = [];
+    let currentBatchBytes = 0;
+
+    for (const item of targetItems) {
+      if (
+        currentBatch.length >= MAX_BATCH_FILES ||
+        (currentBatch.length > 0 &&
+          currentBatchBytes + item.sizeBytes > MAX_BATCH_BYTES)
+      ) {
+        batches.push(currentBatch);
+        currentBatch = [];
+        currentBatchBytes = 0;
+      }
+      currentBatch.push(item);
+      currentBatchBytes += item.sizeBytes;
+    }
+    if (currentBatch.length > 0) {
+      batches.push(currentBatch);
+    }
+
+    let processed = 0;
+    let totalUploaded = 0;
+    let totalReplaced = 0;
+    let totalFailed = 0;
+
+    for (const batch of batches) {
+      const formData = new FormData();
+      formData.append(
+        "allowOverwrite",
+        overwriteMode === "REPLACE" && confirmOverwriteChecked ? "true" : "false"
+      );
+      formData.append("batchLabel", zipFileName || "Bulk ZIP Upload");
+
+      const includedInForm: MatchedEmployeePreview[] = [];
+
+      for (const item of batch) {
+        const zipEntry = archive.file(item.entryKey);
+        if (!zipEntry) {
+          setOutcomes((prev) => ({
+            ...prev,
+            [item.entryKey]: {
+              entryKey: item.entryKey,
+              fileName: item.fileName,
+              spNumber: item.spNumber,
+              employeeName: item.fullName,
+              status: "FAILED",
+              error: "Entry missing from ZIP archive.",
+            },
+          }));
+          processed++;
+          totalFailed++;
+          continue;
+        }
+        const blob = await zipEntry.async("blob");
+        const typedFile = new File([blob], item.fileName, {
+          type: item.mimeType || "image/png",
+        });
+        formData.append("files", typedFile);
+        formData.append("entryKeys", item.entryKey);
+        includedInForm.push(item);
+      }
+
+      if (includedInForm.length === 0) {
+        setUploadProgress({ done: processed, total: targetItems.length });
+        continue;
+      }
+
+      try {
+        const res = await fetch("/api/admin/safety-passes/bulk-upload", {
+          method: "POST",
+          body: formData,
+        });
+        const json = await res.json();
+
+        if (!res.ok) {
+          const errMsg = json.error || `Batch failed (HTTP ${res.status}).`;
+          const failedMap: Record<string, UploadItemOutcome> = {};
+          for (const item of includedInForm) {
+            failedMap[item.entryKey] = {
+              entryKey: item.entryKey,
+              fileName: item.fileName,
+              spNumber: item.spNumber,
+              employeeName: item.fullName,
+              status: "FAILED",
+              error: errMsg,
+            };
+          }
+          setOutcomes((prev) => ({ ...prev, ...failedMap }));
+          processed += includedInForm.length;
+          totalFailed += includedInForm.length;
+        } else {
+          const batchResults: UploadItemOutcome[] = json.results || [];
+          const nextMap: Record<string, UploadItemOutcome> = {};
+          for (const outcome of batchResults) {
+            nextMap[outcome.entryKey] = outcome;
+            if (outcome.status === "UPLOADED") totalUploaded++;
+            else if (outcome.status === "REPLACED") totalReplaced++;
+            else if (outcome.status === "FAILED") totalFailed++;
+          }
+          setOutcomes((prev) => ({ ...prev, ...nextMap }));
+          processed += includedInForm.length;
+        }
+      } catch {
+        const failedMap: Record<string, UploadItemOutcome> = {};
+        for (const item of includedInForm) {
+          failedMap[item.entryKey] = {
+            entryKey: item.entryKey,
+            fileName: item.fileName,
+            spNumber: item.spNumber,
+            employeeName: item.fullName,
+            status: "FAILED",
+            error: "Network error during batch upload. Use Retry Failed to resume.",
+          };
+        }
+        setOutcomes((prev) => ({ ...prev, ...failedMap }));
+        processed += includedInForm.length;
+        totalFailed += includedInForm.length;
+      }
+
+      setUploadProgress({ done: processed, total: targetItems.length });
+    }
+
+    setUploading(false);
+
+    const savedTotal = totalUploaded + totalReplaced;
+    if (savedTotal > 0) {
+      await onUploadComplete();
+    }
+    if (onNotice) {
+      if (totalFailed === 0 && savedTotal > 0) {
+        onNotice(
+          "success",
+          `Bulk Safety Pass Upload complete: ${totalUploaded} new, ${totalReplaced} replaced.`
+        );
+      } else if (totalFailed > 0) {
+        onNotice(
+          "error",
+          `Bulk upload finished with ${totalFailed} failed item(s) (${savedTotal} saved). Click "Retry Failed" to retry only failed uploads.`
+        );
+      }
+    }
+  };
+
+  const hasAnalyzedZip =
+    zipFileName.length > 0 && !parsing && !parseError && totalEntriesFound > 0;
+
+  return (
+    <div className="pt-4 mt-4 border-t border-white/15 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h5 className="text-xs sm:text-sm font-black flex items-center gap-2">
+            <FileArchive className="w-4 h-4 text-cyan-400 lg-icon-glow" />
+            <span>Bulk Safety Pass Upload (ZIP)</span>
+          </h5>
+          <p className="text-[11px] text-slate-600 dark:text-slate-300/80">
+            Upload a ZIP archive of JPG, JPEG, or PNG Safety Pass images named by
+            exact employee SP Number (e.g.{" "}
+            <span className="font-mono font-semibold">TW0924604122.png</span>).
+            Supports 20, 100, or 250+ employees in safe chunks.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {zipFileName && (
+            <button
+              type="button"
+              onClick={resetAll}
+              disabled={uploading || parsing}
+              className="px-3 py-2 rounded-xl lg-btn-glass text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Clear ZIP</span>
+            </button>
+          )}
+          <label className="px-3.5 py-2 rounded-xl lg-btn lg-btn-electric text-[11px] font-extrabold flex items-center gap-1.5 cursor-pointer">
+            <Upload className="w-3.5 h-3.5" />
+            <span>{zipFileName ? "Choose Another ZIP" : "Select Safety Pass ZIP"}</span>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".zip,application/zip,application/x-zip-compressed"
+              onChange={(e) => void handleZipSelection(e)}
+              disabled={uploading || parsing}
+              className="hidden"
+            />
+          </label>
+        </div>
+      </div>
+
+      {parsing && (
+        <div className="p-4 rounded-2xl lg-subpanel space-y-2">
+          <div className="flex items-center justify-between text-xs font-bold">
+            <span className="flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 text-cyan-400 animate-spin" />
+              <span>
+                Inspecting ZIP signatures &amp; matching SP Numbers ({zipFileName})...
+              </span>
+            </span>
+            {parseProgress.total > 0 && (
+              <span className="font-mono text-cyan-600 dark:text-cyan-300">
+                {parseProgress.done} / {parseProgress.total}
+              </span>
+            )}
+          </div>
+          {parseProgress.total > 0 && (
+            <div className="w-full h-2 rounded-full bg-slate-200/60 dark:bg-white/10 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-blue-500 via-cyan-400 to-teal-400 transition-all duration-200"
+                style={{
+                  width: `${Math.round(
+                    (parseProgress.done / Math.max(1, parseProgress.total)) * 100
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {parseError && (
+        <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/35 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2.5">
+          <XCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+          <span>{parseError}</span>
+        </div>
+      )}
+
+      {hasAnalyzedZip && (
+        <div className="space-y-4">
+          {!storageConfigured && (
+            <div className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+              <div>
+                <p className="font-extrabold">
+                  Private Supabase Storage Not Configured
+                </p>
+                <p className="mt-0.5 text-[11px] opacity-90">
+                  Preview &amp; SP Number matching succeeded, but uploading to the
+                  private <span className="font-mono">safety-passes</span> bucket
+                  requires <span className="font-mono">NEXT_PUBLIC_SUPABASE_URL</span>{" "}
+                  and <span className="font-mono">SUPABASE_SERVICE_ROLE_KEY</span> on
+                  the server.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Validation Summary KPI Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <div className="p-3 rounded-2xl lg-subpanel">
+              <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Total Found
+              </div>
+              <div className="mt-1 text-lg font-black font-mono">
+                {totalEntriesFound}
+              </div>
+            </div>
+            <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-400/30">
+              <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                Matched
+              </div>
+              <div className="mt-1 text-lg font-black font-mono text-emerald-700 dark:text-emerald-300">
+                {matchedItems.length}
+              </div>
+              <div className="text-[10px] text-emerald-700/80 dark:text-emerald-200/80">
+                {newPassCount} new · {overwriteCount} replace
+              </div>
+            </div>
+            <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-400/30">
+              <div className="text-[10px] font-bold uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                Unmatched SP
+              </div>
+              <div className="mt-1 text-lg font-black font-mono text-amber-700 dark:text-amber-300">
+                {unmatchedItems.length}
+              </div>
+            </div>
+            <div className="p-3 rounded-2xl bg-orange-500/10 border border-orange-400/30">
+              <div className="text-[10px] font-bold uppercase tracking-wide text-orange-700 dark:text-orange-300">
+                Duplicate SP
+              </div>
+              <div className="mt-1 text-lg font-black font-mono text-orange-700 dark:text-orange-300">
+                {duplicateIssues.length}
+              </div>
+            </div>
+            <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-400/30">
+              <div className="text-[10px] font-bold uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                Invalid Images
+              </div>
+              <div className="mt-1 text-lg font-black font-mono text-rose-700 dark:text-rose-300">
+                {invalidIssues.length}
+              </div>
+            </div>
+            <div className="p-3 rounded-2xl bg-slate-500/10 border border-slate-400/30">
+              <div className="text-[10px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                Unsupported
+              </div>
+              <div className="mt-1 text-lg font-black font-mono">
+                {unsupportedIssues.length}
+              </div>
+            </div>
+          </div>
+
+          {/* Existing Safety Pass Replacement Confirmation Warning */}
+          {overwriteCount > 0 && (
+            <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-400/40 space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                <div className="text-xs text-amber-900 dark:text-amber-100">
+                  <p className="font-extrabold">
+                    Warning: {overwriteCount} matched employee(s) already have an
+                    uploaded Safety Pass.
+                  </p>
+                  <p className="text-[11px] opacity-90 mt-0.5">
+                    Existing Safety Passes are never overwritten silently. If a
+                    replacement fails, the previous image is automatically preserved.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverwriteMode("REPLACE");
+                  }}
+                  disabled={uploading}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition ${
+                    overwriteMode === "REPLACE"
+                      ? "bg-amber-500 text-slate-950 shadow"
+                      : "lg-btn-glass"
+                  }`}
+                >
+                  Replace Existing ({overwriteCount}) + Upload New ({newPassCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverwriteMode("SKIP_EXISTING");
+                    setConfirmOverwriteChecked(false);
+                  }}
+                  disabled={uploading}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition ${
+                    overwriteMode === "SKIP_EXISTING"
+                      ? "bg-teal-500 text-slate-950 shadow"
+                      : "lg-btn-glass"
+                  }`}
+                >
+                  Skip Existing — Upload New Only ({newPassCount})
+                </button>
+              </div>
+
+              {overwriteMode === "REPLACE" && (
+                <label className="flex items-center gap-2 text-xs font-bold text-amber-950 dark:text-amber-100 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={confirmOverwriteChecked}
+                    onChange={(e) => setConfirmOverwriteChecked(e.target.checked)}
+                    disabled={uploading}
+                    className="w-4 h-4 accent-amber-500 rounded"
+                  />
+                  <span>
+                    I confirm replacing {overwriteCount} existing Safety Pass
+                    image(s).
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
+
+          {/* Preview Filter Tabs */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPreviewTab("MATCHED")}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition ${
+                  previewTab === "MATCHED"
+                    ? "lg-btn lg-btn-teal"
+                    : "lg-btn-glass"
+                }`}
+              >
+                Matched Preview ({matchedItems.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewTab("UNMATCHED")}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition ${
+                  previewTab === "UNMATCHED"
+                    ? "bg-amber-500/25 border border-amber-400/50 text-amber-800 dark:text-amber-200"
+                    : "lg-btn-glass"
+                }`}
+              >
+                Unmatched ({unmatchedItems.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewTab("ISSUES")}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition ${
+                  previewTab === "ISSUES"
+                    ? "bg-rose-500/25 border border-rose-400/50 text-rose-800 dark:text-rose-200"
+                    : "lg-btn-glass"
+                }`}
+              >
+                Duplicates / Invalid / Unsupported ({localIssues.length})
+              </button>
+            </div>
+
+            {previewTab === "MATCHED" && totalPreviewPages > 1 && (
+              <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                  disabled={previewPage <= 1}
+                  className="p-1.5 rounded-lg lg-btn-glass disabled:opacity-40 cursor-pointer"
+                  aria-label="Previous preview page"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="font-mono px-1">
+                  Page {previewPage} / {totalPreviewPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPreviewPage((p) => Math.min(totalPreviewPages, p + 1))
+                  }
+                  disabled={previewPage >= totalPreviewPages}
+                  className="p-1.5 rounded-lg lg-btn-glass disabled:opacity-40 cursor-pointer"
+                  aria-label="Next preview page"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Preview Body */}
+          {previewTab === "MATCHED" && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {visibleMatchedPage.map((item) => {
+                const outcome = outcomes[item.entryKey];
+                const thumbUrl = pageThumbnails[item.entryKey];
+                return (
+                  <div
+                    key={item.entryKey}
+                    className="p-3 rounded-2xl lg-subpanel flex flex-col gap-2"
+                  >
+                    <div className="relative h-28 rounded-xl overflow-hidden bg-slate-950/25 border border-white/15 flex items-center justify-center">
+                      {thumbUrl ? (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img
+                          src={thumbUrl}
+                          alt={`Preview ${item.spNumber}`}
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <div className="text-[10px] text-slate-400 animate-pulse">
+                          Loading preview...
+                        </div>
+                      )}
+                      <span
+                        className={`absolute top-1.5 right-1.5 px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                          outcome?.status === "UPLOADED" ||
+                          outcome?.status === "REPLACED"
+                            ? "bg-emerald-500 text-white"
+                            : outcome?.status === "FAILED"
+                              ? "bg-rose-500 text-white"
+                              : outcome?.status === "SKIPPED"
+                                ? "bg-slate-600 text-white"
+                                : item.willReplaceExisting
+                                  ? "bg-amber-500 text-slate-950"
+                                  : "bg-cyan-500 text-slate-950"
+                        }`}
+                      >
+                        {outcome?.status ||
+                          (item.willReplaceExisting ? "Replace" : "New")}
+                      </span>
+                    </div>
+
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold truncate">
+                        {item.fullName}
+                      </div>
+                      <div className="text-[11px] font-mono font-bold text-blue-600 dark:text-cyan-300 truncate">
+                        {item.spNumber}
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                        {item.fileName} · {item.width}×{item.height} ·{" "}
+                        {formatKb(item.sizeBytes)}
+                      </div>
+                      {!item.isMasterActive && (
+                        <div className="text-[10px] font-bold text-amber-600 dark:text-amber-300 mt-0.5">
+                          Inactive master employee
+                        </div>
+                      )}
+                      {outcome?.error && (
+                        <div className="text-[10px] font-semibold text-rose-600 dark:text-rose-300 mt-0.5">
+                          {outcome.error}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {matchedItems.length === 0 && (
+                <div className="col-span-full p-4 rounded-2xl lg-subpanel text-center text-xs text-slate-500">
+                  No ZIP filenames matched existing employees in the database.
+                </div>
+              )}
+            </div>
+          )}
+
+          {previewTab === "UNMATCHED" && (
+            <div className="max-h-56 overflow-y-auto rounded-2xl lg-subpanel divide-y divide-white/10">
+              {unmatchedItems.length === 0 ? (
+                <div className="p-4 text-center text-xs text-emerald-600 dark:text-emerald-300 font-bold">
+                  All valid ZIP filenames matched existing employees.
+                </div>
+              ) : (
+                unmatchedItems.map((u) => (
+                  <div
+                    key={u.entryKey}
+                    className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <span className="font-mono font-bold text-amber-700 dark:text-amber-300">
+                      {u.spNumber} ({u.fileName})
+                    </span>
+                    <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                      {u.reason}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {previewTab === "ISSUES" && (
+            <div className="max-h-56 overflow-y-auto rounded-2xl lg-subpanel divide-y divide-white/10">
+              {localIssues.length === 0 ? (
+                <div className="p-4 text-center text-xs text-emerald-600 dark:text-emerald-300 font-bold">
+                  Zero duplicates, invalid images, or unsupported files detected.
+                </div>
+              ) : (
+                localIssues.map((iss, idx) => (
+                  <div
+                    key={`${iss.entryKey}-${idx}`}
+                    className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="px-2 py-0.5 rounded-full text-[9px] font-black bg-rose-500/20 text-rose-700 dark:text-rose-200 uppercase shrink-0">
+                        {iss.category.replace("_", " ")}
+                      </span>
+                      <span className="font-mono font-bold truncate">
+                        {iss.fileName}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                      {iss.reason}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {/* Upload Progress Bar & Summary */}
+          {(uploading || Object.keys(outcomes).length > 0) && (
+            <div className="p-4 rounded-2xl lg-subpanel space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold">
+                <span className="flex items-center gap-2">
+                  {uploading ? (
+                    <RefreshCw className="w-4 h-4 text-cyan-400 animate-spin" />
+                  ) : outcomeCounts.failed > 0 ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-400" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  )}
+                  <span>
+                    {uploading
+                      ? `Uploading Safety Passes in secure batches...`
+                      : `Upload Summary`}
+                  </span>
+                </span>
+                <span className="font-mono text-[11px]">
+                  {uploadProgress.done} / {uploadProgress.total} (
+                  {uploadProgress.total > 0
+                    ? Math.round(
+                        (uploadProgress.done / uploadProgress.total) * 100
+                      )
+                    : 100}
+                  %)
+                </span>
+              </div>
+
+              <div className="w-full h-2.5 rounded-full bg-slate-200/60 dark:bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-teal-500 via-cyan-400 to-blue-500 transition-all duration-200"
+                  style={{
+                    width: `${
+                      uploadProgress.total > 0
+                        ? Math.round(
+                            (uploadProgress.done / uploadProgress.total) * 100
+                          )
+                        : 100
+                    }%`,
+                  }}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold">
+                <span className="text-emerald-600 dark:text-emerald-300">
+                  Uploaded: {outcomeCounts.uploaded}
+                </span>
+                <span className="text-cyan-600 dark:text-cyan-300">
+                  Replaced: {outcomeCounts.replaced}
+                </span>
+                <span className="text-slate-500 dark:text-slate-300">
+                  Skipped: {outcomeCounts.skipped}
+                </span>
+                <span className="text-rose-600 dark:text-rose-300">
+                  Failed: {outcomeCounts.failed}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Action Bar: Confirm & Upload + Retry Failed Only */}
+          <div className="flex flex-wrap items-center justify-end gap-2.5">
+            {failedItems.length > 0 && !uploading && (
+              <button
+                type="button"
+                onClick={() => void runBatchUpload(failedItems)}
+                className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer shadow"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Failed ({failedItems.length})</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void runBatchUpload(itemsEligibleForUpload)}
+              disabled={!canStartUpload}
+              className="px-4 py-2.5 rounded-xl lg-btn lg-btn-teal text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>
+                {uploading
+                  ? "Uploading..."
+                  : itemsEligibleForUpload.length === 0 &&
+                      outcomeCounts.uploaded + outcomeCounts.replaced > 0
+                    ? "All Matched Passes Uploaded"
+                    : `Confirm & Upload (${itemsEligibleForUpload.length} Pass${
+                        itemsEligibleForUpload.length === 1 ? "" : "es"
+                      })`}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

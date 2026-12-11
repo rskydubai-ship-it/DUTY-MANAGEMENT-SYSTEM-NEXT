@@ -10,7 +10,10 @@ import {
 } from "@/db/schema";
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
-import { uploadPrivateImageIfConfigured } from "@/lib/supabase";
+import {
+  resolveSafetyPassForClient,
+  uploadPrivateImageIfConfigured,
+} from "@/lib/supabase";
 import {
   getNowIST,
   hashPassword,
@@ -180,6 +183,8 @@ export async function GET(req: NextRequest) {
       return blocked;
     }
 
+    const resolvedPass = await resolveSafetyPassForClient(pass);
+
     return NextResponse.json(
       {
         authenticated: true,
@@ -201,7 +206,7 @@ export async function GET(req: NextRequest) {
           accountStatus: account.accountStatus,
           lastLoginAt: account.lastLoginAt,
         },
-        safetyPass: pass || null,
+        safetyPass: resolvedPass,
         hasFaceProfile: Boolean(face),
       },
       { headers: { "Cache-Control": "no-store" } }

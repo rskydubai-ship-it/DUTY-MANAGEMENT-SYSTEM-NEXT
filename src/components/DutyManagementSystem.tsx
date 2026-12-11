@@ -558,41 +558,31 @@ export default function DutyManagementSystem() {
     [session, calYear, calMonth]
   );
 
-  // Lazy-load Safety Pass image ONLY when employee clicks VIEW SAFETY PASS
+  // Always fetch a fresh short-lived signed URL when employee clicks VIEW SAFETY PASS
   const handleOpenSafetyPass = useCallback(async () => {
     setPassModalOpen(true);
-    const currentPass = portalData?.safetyPass;
-    if (!session || !currentPass || currentPass.passImageData) return;
+    if (!session) return;
 
     setPassImageLoading(true);
     try {
-      const qs = new URLSearchParams({
-        safetyPassOnly: "1",
-        ...(session.role === "ADMIN" ? { self: "1" } : {}),
-      });
-      const res = await fetch(`/api/duty?${qs.toString()}`, {
+      const qs = new URLSearchParams(
+        session.role === "ADMIN" ? { self: "1" } : {}
+      );
+      const url = qs.toString()
+        ? `/api/safety-pass?${qs.toString()}`
+        : "/api/safety-pass";
+      const res = await fetch(url, {
         cache: "no-store",
       });
       if (!res.ok) return;
       const json = await res.json();
-      if (json.safetyPass) {
-        if (portalProfileRef.current) {
-          portalProfileRef.current.safetyPass = json.safetyPass;
-        }
-        portalCacheRef.current.forEach((entry, k) => {
-          portalCacheRef.current.set(k, {
-            ...entry,
-            safetyPass: json.safetyPass,
-          });
-        });
-        setPortalData((prev) =>
-          prev ? { ...prev, safetyPass: json.safetyPass } : prev
-        );
-      }
+      setPortalData((prev) =>
+        prev ? { ...prev, safetyPass: json.safetyPass || null } : prev
+      );
     } finally {
       setPassImageLoading(false);
     }
-  }, [session, portalData]);
+  }, [session]);
 
   // Restore session on mount using lightweight endpoint (?lite=1 skips heavy image blobs)
   const restoreSession = useCallback(async () => {
@@ -2762,6 +2752,12 @@ export default function DutyManagementSystem() {
                     spNumber={portalData.employee.spNumber}
                     safetyPass={portalData.safetyPass}
                     loading={passImageLoading}
+                    downloadUrl={
+                      session?.role === "ADMIN"
+                        ? "/api/safety-pass?self=1&download=1"
+                        : "/api/safety-pass?download=1"
+                    }
+                    onRefresh={handleOpenSafetyPass}
                   />
                 )}
               </>

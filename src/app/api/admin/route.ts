@@ -18,7 +18,15 @@ import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import { processOverdueAutoPunchOuts } from "@/lib/auto-punch-out";
 import { resolveIndependentProfilePhotoUrl } from "@/lib/biometrics";
-import { uploadPrivateImageIfConfigured } from "@/lib/supabase";
+import {
+  deleteSafetyPassFromPrivateStorage,
+  isSupabaseStorageConfigured,
+  resolveSafetyPassForClient,
+  SAFETY_PASS_BUCKET,
+  uploadPrivateImageIfConfigured,
+  uploadSafetyPassToPrivateStorage,
+} from "@/lib/supabase";
+import { decodeAndValidateSafetyPassDataUrl } from "@/lib/safety-pass-validation";
 import {
   generateSafetyPassSvg,
   getDayOfWeekFromDateStr,
@@ -73,15 +81,17 @@ export async function GET(req: NextRequest) {
       .toUpperCase();
 
     // Fast on-demand single Safety Pass image fetch (avoids transferring
-    // megabytes of pass_image_data for every employee on initial Admin load)
+    // megabytes of pass_image_data for every employee on initial Admin load,
+    // and mints a fresh short-lived signed URL when backed by private Storage)
     if (safetyPassSp) {
       const [pass] = await db
         .select()
         .from(safetyPasses)
         .where(eq(safetyPasses.spNumber, safetyPassSp));
+      const resolved = await resolveSafetyPassForClient(pass);
       return NextResponse.json(
-        { safetyPass: pass || null },
-        { headers: { "Cache-Control": "no-store" } }
+        { safetyPass: resolved },
+        { headers: { "Cache-Control": "private, no-store" } }
       );
     }
 
@@ -1574,10 +1584,13 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 9. UPLOAD / REPLACE SAFETY PASS IMAGE
+    // 9. UPLOAD / REPLACE SAFETY PASS IMAGE (Manual Single Upload — preserved & hardened)
     if (action === "UPLOAD_SAFETY_PASS") {
       const spNumber = String(body.spNumber || "").trim().toUpperCase();
       const passImageData = String(body.passImageData || "");
+      const originalFilename = String(body.originalFilename || "")
+        .trim()
+        .slice(0, 200);
 
       if (!isValidImageDataUrl(passImageData, ["jpeg", "jpg", "png", "webp"])) {
         return NextResponse.json(
@@ -1604,47 +1617,114 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      await uploadPrivateImageIfConfigured({
-        bucket: "safety-passes",
-        path: `${spNumber}/safety-pass.jpg`,
-        dataUrl: passImageData,
-      });
+      const [existingPass] = await db
+        .select()
+        .from(safetyPasses)
+        .where(eq(safetyPasses.spNumber, emp.spNumber));
 
-      await db.transaction(async (tx) => {
-        await tx
-          .insert(safetyPasses)
-          .values({
-            spNumber: emp.spNumber,
-            employeeId: emp.id,
-            passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
-            issueDate: nowIst.dateStr,
-            expiryDate: String(body.expiryDate || "2028-12-31"),
-            hazardClearanceLevel: String(
-              body.hazardClearanceLevel || "LEVEL-4 PLANT SAFETY CLEARANCE"
-            ),
-            passImageData,
-            issuedByAdmin: adminUsername,
-            isActive: true,
-          })
-          .onConflictDoUpdate({
-            target: safetyPasses.spNumber,
-            set: {
-              passImageData,
+      const decoded = decodeAndValidateSafetyPassDataUrl(passImageData);
+      let uploaded: Awaited<
+        ReturnType<typeof uploadSafetyPassToPrivateStorage>
+      > | null = null;
+
+      if (isSupabaseStorageConfigured() && decoded.valid && decoded.bytes && decoded.mimeType && decoded.ext) {
+        // Upload to a fresh versioned path first so the old pass is preserved on failure
+        uploaded = await uploadSafetyPassToPrivateStorage({
+          spNumber: emp.spNumber,
+          bytes: decoded.bytes,
+          mimeType: decoded.mimeType,
+          ext: decoded.ext,
+        });
+      }
+
+      try {
+        await db.transaction(async (tx) => {
+          const persistedImageData = uploaded
+            ? `storage://${uploaded.bucket}/${uploaded.path}`
+            : passImageData;
+
+          await tx
+            .insert(safetyPasses)
+            .values({
+              spNumber: emp.spNumber,
+              employeeId: emp.id,
+              passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
+              issueDate: nowIst.dateStr,
+              expiryDate: String(body.expiryDate || "2028-12-31"),
+              hazardClearanceLevel: String(
+                body.hazardClearanceLevel || "LEVEL-4 PLANT SAFETY CLEARANCE"
+              ),
+              passImageData: persistedImageData,
+              storageBucket: uploaded?.bucket ?? null,
+              storagePath: uploaded?.path ?? null,
+              mimeType: uploaded?.mimeType ?? decoded.mimeType ?? null,
+              fileSizeBytes: uploaded?.sizeBytes ?? (decoded.sizeBytes || null),
+              originalFilename:
+                originalFilename ||
+                (decoded.ext ? `${emp.spNumber}.${decoded.ext}` : null),
+              uploadedVia: "SINGLE",
               issuedByAdmin: adminUsername,
               isActive: true,
-              updatedAt: new Date(),
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: safetyPasses.spNumber,
+              set: {
+                passImageData: persistedImageData,
+                storageBucket: uploaded?.bucket ?? null,
+                storagePath: uploaded?.path ?? null,
+                mimeType: uploaded?.mimeType ?? decoded.mimeType ?? null,
+                fileSizeBytes: uploaded?.sizeBytes ?? (decoded.sizeBytes || null),
+                originalFilename:
+                  originalFilename ||
+                  (decoded.ext ? `${emp.spNumber}.${decoded.ext}` : null),
+                uploadedVia: "SINGLE",
+                issuedByAdmin: adminUsername,
+                isActive: true,
+                updatedAt: new Date(),
+              },
+            });
 
-        await tx.insert(auditLogs).values({
-          actorRole: "ADMIN",
-          actorIdentifier: adminUsername,
-          actionType: "SAFETY_PASS_UPDATED",
-          targetEntity: "safety_passes",
-          targetIdentifier: spNumber,
-          timestampIst: nowIst.isoIst,
+          await tx.insert(auditLogs).values({
+            actorRole: "ADMIN",
+            actorIdentifier: adminUsername,
+            actionType: "SAFETY_PASS_UPDATED",
+            targetEntity: "safety_passes",
+            targetIdentifier: spNumber,
+            beforeSnapshot: existingPass
+              ? JSON.stringify({
+                  storagePath: existingPass.storagePath,
+                  originalFilename: existingPass.originalFilename,
+                })
+              : null,
+            afterSnapshot: JSON.stringify({
+              storagePath: uploaded?.path ?? null,
+              uploadedVia: "SINGLE",
+            }),
+            timestampIst: nowIst.isoIst,
+          });
         });
-      });
+
+        // Clean up superseded Storage object ONLY after DB commit succeeded
+        if (
+          uploaded &&
+          existingPass?.storagePath &&
+          existingPass.storagePath !== uploaded.path
+        ) {
+          await deleteSafetyPassFromPrivateStorage(
+            existingPass.storagePath,
+            existingPass.storageBucket || SAFETY_PASS_BUCKET
+          );
+        }
+      } catch (err) {
+        // Rollback newly uploaded orphan file; old Safety Pass remains intact
+        if (uploaded?.path) {
+          await deleteSafetyPassFromPrivateStorage(
+            uploaded.path,
+            uploaded.bucket
+          );
+        }
+        throw err;
+      }
 
       return NextResponse.json({
         success: true,
