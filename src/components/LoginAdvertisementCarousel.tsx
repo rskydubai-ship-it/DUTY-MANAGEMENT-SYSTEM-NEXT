@@ -56,12 +56,21 @@ export default function LoginAdvertisementCarousel({
   const snapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rafRef = useRef<number | null>(null);
-  const touchStateRef = useRef<{
+  const swipeStateRef = useRef<{
+    pointerId: number | null;
     startX: number;
     startY: number;
+    lastDx: number;
     lockedAxis: "none" | "x" | "y";
     active: boolean;
-  }>({ startX: 0, startY: 0, lockedAxis: "none", active: false });
+  }>({
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    lastDx: 0,
+    lockedAxis: "none",
+    active: false,
+  });
 
   // Derive active logical index (0 .. count-1) cleanly even during clone transition
   const activeIndex = useMemo(() => {
@@ -251,24 +260,24 @@ export default function LoginAdvertisementCarousel({
     }
   };
 
-  // Smooth mobile touch swipe handlers (vertical scroll never blocked)
-  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!isMulti || isClosing || e.touches.length !== 1) return;
-    const t = e.touches[0];
-    touchStateRef.current = {
-      startX: t.clientX,
-      startY: t.clientY,
+  // Unified smooth swipe handlers (works on Android WebView touch, mobile browsers, and desktop pointer drag)
+  const beginSwipe = (clientX: number, clientY: number, pointerId: number | null) => {
+    if (!isMulti || isClosing) return;
+    swipeStateRef.current = {
+      pointerId,
+      startX: clientX,
+      startY: clientY,
+      lastDx: 0,
       lockedAxis: "none",
       active: true,
     };
   };
 
-  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    const st = touchStateRef.current;
-    if (!st.active || !isMulti || e.touches.length !== 1) return;
-    const t = e.touches[0];
-    const dx = t.clientX - st.startX;
-    const dy = t.clientY - st.startY;
+  const moveSwipe = (clientX: number, clientY: number) => {
+    const st = swipeStateRef.current;
+    if (!st.active || !isMulti) return;
+    const dx = clientX - st.startX;
+    const dy = clientY - st.startY;
 
     if (st.lockedAxis === "none") {
       if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
@@ -283,29 +292,92 @@ export default function LoginAdvertisementCarousel({
     }
 
     if (st.lockedAxis === "x") {
+      st.lastDx = dx;
       setDragOffsetPx(dx);
     }
   };
 
-  const finishTouch = () => {
-    const st = touchStateRef.current;
+  const endSwipe = () => {
+    const st = swipeStateRef.current;
     if (!st.active) return;
+    const offset = st.lastDx;
+    const axis = st.lockedAxis;
     st.active = false;
-    const offset = dragOffsetPx;
+    st.pointerId = null;
+    st.lastDx = 0;
+    st.lockedAxis = "none";
     setIsDragging(false);
     setDragOffsetPx(0);
 
-    if (st.lockedAxis === "x") {
+    if (axis === "x") {
       if (offset <= -SWIPE_THRESHOLD_PX) {
         goNext(true);
       } else if (offset >= SWIPE_THRESHOLD_PX) {
         goPrev(true);
       } else {
-        // Minor swipe canceled -> reset current ad timer cleanly
         setTimerResetNonce((n) => n + 1);
       }
     }
-    st.lockedAxis = "none";
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isMulti || isClosing) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a")) return;
+    beginSwipe(e.clientX, e.clientY, e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors on synthetic pointer events
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = swipeStateRef.current;
+    if (!st.active || (st.pointerId !== null && st.pointerId !== e.pointerId)) {
+      return;
+    }
+    moveSwipe(e.clientX, e.clientY);
+  };
+
+  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = swipeStateRef.current;
+    if (!st.active || (st.pointerId !== null && st.pointerId !== e.pointerId)) {
+      return;
+    }
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+    endSwipe();
+  };
+
+  // TouchEvent fallback for older Android WebViews without PointerEvent touch support
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (swipeStateRef.current.active) return;
+    if (!e.touches || e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a")) return;
+    beginSwipe(e.touches[0].clientX, e.touches[0].clientY, null);
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!swipeStateRef.current.active || swipeStateRef.current.pointerId !== null) {
+      return;
+    }
+    if (!e.touches || e.touches.length !== 1) return;
+    moveSwipe(e.touches[0].clientX, e.touches[0].clientY);
+  };
+
+  const handleTouchEnd = () => {
+    if (!swipeStateRef.current.active || swipeStateRef.current.pointerId !== null) {
+      return;
+    }
+    endSwipe();
   };
 
   const handleDismissClick = () => {
@@ -385,11 +457,17 @@ export default function LoginAdvertisementCarousel({
 
         {/* Horizontal Sliding Viewport */}
         <div
-          className="relative overflow-hidden touch-pan-y"
+          className={`relative overflow-hidden touch-pan-y select-none ${
+            isMulti ? "cursor-grab active:cursor-grabbing" : ""
+          }`}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUpOrCancel}
+          onPointerCancel={handlePointerUpOrCancel}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
-          onTouchEnd={finishTouch}
-          onTouchCancel={finishTouch}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
         >
           <div
             data-testid="login-ad-track"
@@ -473,24 +551,28 @@ export default function LoginAdvertisementCarousel({
           {/* Left / Right Manual Navigation Arrows (Multi-Ad Only) */}
           {isMulti && (
             <>
-              <button
-                type="button"
-                onClick={() => goPrev(true)}
-                aria-label="Previous advertisement"
-                data-testid="login-ad-prev"
-                className="absolute left-2 top-[4.25rem] sm:top-[5.25rem] -translate-y-1/2 w-8 h-8 rounded-full lg-circle-btn flex items-center justify-center text-slate-700 dark:text-white opacity-85 hover:opacity-100 cursor-pointer z-10"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => goNext(true)}
-                aria-label="Next advertisement"
-                data-testid="login-ad-next"
-                className="absolute right-2 top-[4.25rem] sm:top-[5.25rem] -translate-y-1/2 w-8 h-8 rounded-full lg-circle-btn flex items-center justify-center text-slate-700 dark:text-white opacity-85 hover:opacity-100 cursor-pointer z-10"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
+              <div className="absolute left-2 top-[4.5rem] sm:top-[5.5rem] -translate-y-1/2 z-10">
+                <button
+                  type="button"
+                  onClick={() => goPrev(true)}
+                  aria-label="Previous advertisement"
+                  data-testid="login-ad-prev"
+                  className="w-8 h-8 rounded-full lg-circle-btn flex items-center justify-center text-slate-700 dark:text-white opacity-90 hover:opacity-100 cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="absolute right-2 top-[4.5rem] sm:top-[5.5rem] -translate-y-1/2 z-10">
+                <button
+                  type="button"
+                  onClick={() => goNext(true)}
+                  aria-label="Next advertisement"
+                  data-testid="login-ad-next"
+                  className="w-8 h-8 rounded-full lg-circle-btn flex items-center justify-center text-slate-700 dark:text-white opacity-90 hover:opacity-100 cursor-pointer"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
             </>
           )}
         </div>
