@@ -26,6 +26,10 @@ import {
   uploadPrivateImageIfConfigured,
   uploadSafetyPassToPrivateStorage,
 } from "@/lib/supabase";
+import {
+  hasSafetyPassStorageSchema,
+  selectSafetyPassBySp,
+} from "@/lib/safety-pass-db";
 import { decodeAndValidateSafetyPassDataUrl } from "@/lib/safety-pass-validation";
 import {
   generateSafetyPassSvg,
@@ -84,10 +88,7 @@ export async function GET(req: NextRequest) {
     // megabytes of pass_image_data for every employee on initial Admin load,
     // and mints a fresh short-lived signed URL when backed by private Storage)
     if (safetyPassSp) {
-      const [pass] = await db
-        .select()
-        .from(safetyPasses)
-        .where(eq(safetyPasses.spNumber, safetyPassSp));
+      const pass = await selectSafetyPassBySp(safetyPassSp);
       const resolved = await resolveSafetyPassForClient(pass);
       return NextResponse.json(
         { safetyPass: resolved },
@@ -1617,17 +1618,22 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const [existingPass] = await db
-        .select()
-        .from(safetyPasses)
-        .where(eq(safetyPasses.spNumber, emp.spNumber));
+      const migration0007Applied = await hasSafetyPassStorageSchema();
+      const existingPass = await selectSafetyPassBySp(emp.spNumber);
 
       const decoded = decodeAndValidateSafetyPassDataUrl(passImageData);
       let uploaded: Awaited<
         ReturnType<typeof uploadSafetyPassToPrivateStorage>
       > | null = null;
 
-      if (isSupabaseStorageConfigured() && decoded.valid && decoded.bytes && decoded.mimeType && decoded.ext) {
+      if (
+        migration0007Applied &&
+        isSupabaseStorageConfigured() &&
+        decoded.valid &&
+        decoded.bytes &&
+        decoded.mimeType &&
+        decoded.ext
+      ) {
         // Upload to a fresh versioned path first so the old pass is preserved on failure
         uploaded = await uploadSafetyPassToPrivateStorage({
           spNumber: emp.spNumber,
@@ -1643,32 +1649,18 @@ export async function POST(req: NextRequest) {
             ? `storage://${uploaded.bucket}/${uploaded.path}`
             : passImageData;
 
-          await tx
-            .insert(safetyPasses)
-            .values({
-              spNumber: emp.spNumber,
-              employeeId: emp.id,
-              passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
-              issueDate: nowIst.dateStr,
-              expiryDate: String(body.expiryDate || "2028-12-31"),
-              hazardClearanceLevel: String(
-                body.hazardClearanceLevel || "LEVEL-4 PLANT SAFETY CLEARANCE"
-              ),
-              passImageData: persistedImageData,
-              storageBucket: uploaded?.bucket ?? null,
-              storagePath: uploaded?.path ?? null,
-              mimeType: uploaded?.mimeType ?? decoded.mimeType ?? null,
-              fileSizeBytes: uploaded?.sizeBytes ?? (decoded.sizeBytes || null),
-              originalFilename:
-                originalFilename ||
-                (decoded.ext ? `${emp.spNumber}.${decoded.ext}` : null),
-              uploadedVia: "SINGLE",
-              issuedByAdmin: adminUsername,
-              isActive: true,
-            })
-            .onConflictDoUpdate({
-              target: safetyPasses.spNumber,
-              set: {
+          if (migration0007Applied) {
+            await tx
+              .insert(safetyPasses)
+              .values({
+                spNumber: emp.spNumber,
+                employeeId: emp.id,
+                passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
+                issueDate: nowIst.dateStr,
+                expiryDate: String(body.expiryDate || "2028-12-31"),
+                hazardClearanceLevel: String(
+                  body.hazardClearanceLevel || "LEVEL-4 PLANT SAFETY CLEARANCE"
+                ),
                 passImageData: persistedImageData,
                 storageBucket: uploaded?.bucket ?? null,
                 storagePath: uploaded?.path ?? null,
@@ -1680,9 +1672,51 @@ export async function POST(req: NextRequest) {
                 uploadedVia: "SINGLE",
                 issuedByAdmin: adminUsername,
                 isActive: true,
-                updatedAt: new Date(),
-              },
-            });
+              })
+              .onConflictDoUpdate({
+                target: safetyPasses.spNumber,
+                set: {
+                  passImageData: persistedImageData,
+                  storageBucket: uploaded?.bucket ?? null,
+                  storagePath: uploaded?.path ?? null,
+                  mimeType: uploaded?.mimeType ?? decoded.mimeType ?? null,
+                  fileSizeBytes: uploaded?.sizeBytes ?? (decoded.sizeBytes || null),
+                  originalFilename:
+                    originalFilename ||
+                    (decoded.ext ? `${emp.spNumber}.${decoded.ext}` : null),
+                  uploadedVia: "SINGLE",
+                  issuedByAdmin: adminUsername,
+                  isActive: true,
+                  updatedAt: new Date(),
+                },
+              });
+          } else {
+            // Pre-0007 legacy database compatibility — preserves manual upload without crashing
+            await tx
+              .insert(safetyPasses)
+              .values({
+                spNumber: emp.spNumber,
+                employeeId: emp.id,
+                passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
+                issueDate: nowIst.dateStr,
+                expiryDate: String(body.expiryDate || "2028-12-31"),
+                hazardClearanceLevel: String(
+                  body.hazardClearanceLevel || "LEVEL-4 PLANT SAFETY CLEARANCE"
+                ),
+                passImageData: persistedImageData,
+                issuedByAdmin: adminUsername,
+                isActive: true,
+              })
+              .onConflictDoUpdate({
+                target: safetyPasses.spNumber,
+                set: {
+                  passImageData: persistedImageData,
+                  issuedByAdmin: adminUsername,
+                  isActive: true,
+                  updatedAt: new Date(),
+                },
+              });
+          }
 
           await tx.insert(auditLogs).values({
             actorRole: "ADMIN",

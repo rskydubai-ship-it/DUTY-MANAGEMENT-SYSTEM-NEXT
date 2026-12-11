@@ -5,7 +5,6 @@ import {
   auditLogs,
   employees,
   faceProfiles,
-  safetyPasses,
   userAccounts,
 } from "@/db/schema";
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
@@ -14,6 +13,7 @@ import {
   resolveSafetyPassForClient,
   uploadPrivateImageIfConfigured,
 } from "@/lib/supabase";
+import { selectSafetyPassBySp } from "@/lib/safety-pass-db";
 import {
   getNowIST,
   hashPassword,
@@ -143,7 +143,7 @@ export async function GET(req: NextRequest) {
     }
 
     // Full path (backward-compatible): fetch all 4 tables in ONE parallel round-trip
-    const [[emp], [account], [pass], [face]] = await Promise.all([
+    const [[emp], [account], pass, [face]] = await Promise.all([
       db
         .select()
         .from(employees)
@@ -156,10 +156,7 @@ export async function GET(req: NextRequest) {
         })
         .from(userAccounts)
         .where(eq(userAccounts.spNumber, session.identifier)),
-      db
-        .select()
-        .from(safetyPasses)
-        .where(eq(safetyPasses.spNumber, session.identifier)),
+      selectSafetyPassBySp(session.identifier),
       db
         .select({
           id: faceProfiles.id,

@@ -3,6 +3,10 @@ import { db } from "@/db";
 import { auditLogs, employees, safetyPasses } from "@/db/schema";
 import { getNowIST, SESSION_COOKIE, verifySessionToken } from "@/lib/duty-utils";
 import {
+  buildSafeSafetyPassDbError,
+  hasSafetyPassStorageSchema,
+} from "@/lib/safety-pass-db";
+import {
   inspectSafetyPassFilename,
   isRealUploadedSafetyPass,
   SAFETY_PASS_MAX_BYTES,
@@ -46,13 +50,26 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const migration0007Applied = await hasSafetyPassStorageSchema();
+    if (!migration0007Applied) {
+      return NextResponse.json(
+        {
+          error:
+            "Database migration 0007 (drizzle/0007_bulk_safety_pass_storage.sql) has not been applied to this environment's database yet. Apply migration 0007 before running Bulk Safety Pass Upload.",
+          errorCode: "MIGRATION_0007_REQUIRED",
+        },
+        { status: 503, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
     if (!isSupabaseStorageConfigured()) {
       return NextResponse.json(
         {
           error:
             "Private Supabase Storage is not configured. Set NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the server before uploading Safety Passes.",
+          errorCode: "STORAGE_NOT_CONFIGURED",
         },
-        { status: 503 }
+        { status: 503, headers: { "Cache-Control": "no-store" } }
       );
     }
 
@@ -393,9 +410,13 @@ export async function POST(req: NextRequest) {
     );
   } catch (error) {
     console.error("[Admin Bulk Safety Pass Upload] Error:", error);
+    const safeErr = buildSafeSafetyPassDbError(
+      error,
+      "Failed to process Safety Pass upload batch."
+    );
     return NextResponse.json(
-      { error: "Failed to process Safety Pass upload batch." },
-      { status: 500 }
+      { error: safeErr.message, errorCode: safeErr.code },
+      { status: safeErr.status, headers: { "Cache-Control": "no-store" } }
     );
   }
 }

@@ -92,6 +92,7 @@ export default function BulkSafetyPassUpload({
   const [parseProgress, setParseProgress] = useState({ done: 0, total: 0 });
   const [parseError, setParseError] = useState<string | null>(null);
 
+  const [migration0007Applied, setMigration0007Applied] = useState(true);
   const [storageConfigured, setStorageConfigured] = useState(true);
   const [totalEntriesFound, setTotalEntriesFound] = useState(0);
   const [matchedItems, setMatchedItems] = useState<MatchedEmployeePreview[]>([]);
@@ -127,6 +128,7 @@ export default function BulkSafetyPassUpload({
     setParsing(false);
     setParseProgress({ done: 0, total: 0 });
     setParseError(null);
+    setMigration0007Applied(true);
     setStorageConfigured(true);
     setTotalEntriesFound(0);
     setMatchedItems([]);
@@ -459,6 +461,7 @@ export default function BulkSafetyPassUpload({
         })
       );
 
+      setMigration0007Applied(json.migration0007Applied !== false);
       setStorageConfigured(json.storageConfigured !== false);
       setMatchedItems(json.matched || []);
       setUnmatchedItems(json.unmatched || []);
@@ -522,6 +525,7 @@ export default function BulkSafetyPassUpload({
   const canStartUpload =
     !uploading &&
     !parsing &&
+    migration0007Applied &&
     storageConfigured &&
     itemsEligibleForUpload.length > 0 &&
     (!needsOverwriteCheckbox || confirmOverwriteChecked);
@@ -763,20 +767,51 @@ export default function BulkSafetyPassUpload({
 
       {hasAnalyzedZip && (
         <div className="space-y-4">
-          {!storageConfigured && (
+          {(!migration0007Applied || !storageConfigured) && (
             <div className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2.5">
               <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
-              <div>
+              <div className="space-y-1">
                 <p className="font-extrabold">
-                  Private Supabase Storage Not Configured
+                  Bulk Safety Pass Upload Setup Required in This Environment
                 </p>
-                <p className="mt-0.5 text-[11px] opacity-90">
-                  Preview &amp; SP Number matching succeeded, but uploading to the
-                  private <span className="font-mono">safety-passes</span> bucket
-                  requires <span className="font-mono">NEXT_PUBLIC_SUPABASE_URL</span>{" "}
-                  and <span className="font-mono">SUPABASE_SERVICE_ROLE_KEY</span> on
-                  the server.
+                <p className="text-[11px] opacity-90">
+                  Validation &amp; employee SP Number matching succeeded, but Bulk
+                  Upload is disabled until all server prerequisites are ready:
                 </p>
+                <ul className="text-[11px] space-y-0.5 list-disc pl-4">
+                  <li>
+                    Database Migration{" "}
+                    <span className="font-mono font-bold">
+                      0007_bulk_safety_pass_storage.sql
+                    </span>
+                    :{" "}
+                    <strong
+                      className={
+                        migration0007Applied
+                          ? "text-emerald-700 dark:text-emerald-300"
+                          : "text-rose-700 dark:text-rose-300"
+                      }
+                    >
+                      {migration0007Applied ? "Applied" : "Not Applied"}
+                    </strong>
+                  </li>
+                  <li>
+                    Private Supabase Storage (
+                    <span className="font-mono">NEXT_PUBLIC_SUPABASE_URL</span>{" "}
+                    &amp;{" "}
+                    <span className="font-mono">SUPABASE_SERVICE_ROLE_KEY</span>
+                    ):{" "}
+                    <strong
+                      className={
+                        storageConfigured
+                          ? "text-emerald-700 dark:text-emerald-300"
+                          : "text-rose-700 dark:text-rose-300"
+                      }
+                    >
+                      {storageConfigured ? "Configured" : "Missing"}
+                    </strong>
+                  </li>
+                </ul>
               </div>
             </div>
           )}

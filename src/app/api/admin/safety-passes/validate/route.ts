@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { employees, safetyPasses } from "@/db/schema";
+import { employees } from "@/db/schema";
 import { SESSION_COOKIE, verifySessionToken } from "@/lib/duty-utils";
+import {
+  buildSafeSafetyPassDbError,
+  hasSafetyPassStorageSchema,
+  selectSafetyPassSummariesBySpArray,
+} from "@/lib/safety-pass-db";
 import {
   isRealUploadedSafetyPass,
   SAFETY_PASS_MAX_BYTES,
@@ -111,38 +116,31 @@ export async function POST(req: NextRequest) {
       }
     >();
 
+    let migration0007Applied = await hasSafetyPassStorageSchema();
+
     if (validCandidateSps.length > 0) {
       const spArrayLiteral = `{${validCandidateSps
         .map((s) => `"${s.replace(/["\\]/g, "")}"`)
         .join(",")}}`;
 
-      const empRows = await db
-        .select({
-          id: employees.id,
-          spNumber: employees.spNumber,
-          fullName: employees.fullName,
-          department: employees.department,
-          designation: employees.designation,
-          skillMatrix: employees.skillMatrix,
-          isMasterActive: employees.isMasterActive,
-        })
-        .from(employees)
-        .where(sql`UPPER(${employees.spNumber}) = ANY(${spArrayLiteral}::text[])`);
+      const [empRows, passResult] = await Promise.all([
+        db
+          .select({
+            id: employees.id,
+            spNumber: employees.spNumber,
+            fullName: employees.fullName,
+            department: employees.department,
+            designation: employees.designation,
+            skillMatrix: employees.skillMatrix,
+            isMasterActive: employees.isMasterActive,
+          })
+          .from(employees)
+          .where(sql`UPPER(${employees.spNumber}) = ANY(${spArrayLiteral}::text[])`),
+        selectSafetyPassSummariesBySpArray(spArrayLiteral),
+      ]);
 
-      const passRows = await db
-        .select({
-          spNumber: safetyPasses.spNumber,
-          passNumber: safetyPasses.passNumber,
-          passImageData: safetyPasses.passImageData,
-          storagePath: safetyPasses.storagePath,
-          originalFilename: safetyPasses.originalFilename,
-          uploadedVia: safetyPasses.uploadedVia,
-          updatedAt: safetyPasses.updatedAt,
-        })
-        .from(safetyPasses)
-        .where(
-          sql`UPPER(${safetyPasses.spNumber}) = ANY(${spArrayLiteral}::text[])`
-        );
+      migration0007Applied = passResult.migration0007Applied;
+      const passRows = passResult.rows;
 
       const passBySp = new Map(
         passRows.map((p) => [p.spNumber.trim().toUpperCase(), p])
@@ -280,9 +278,14 @@ export async function POST(req: NextRequest) {
     const overwriteCount = matched.filter((m) => m.willReplaceExisting).length;
     const newCount = matched.length - overwriteCount;
 
+    const storageConfigured = isSupabaseStorageConfigured();
+    const uploadReady = migration0007Applied && storageConfigured;
+
     return NextResponse.json(
       {
-        storageConfigured: isSupabaseStorageConfigured(),
+        migration0007Applied,
+        storageConfigured,
+        uploadReady,
         matched,
         unmatched,
         duplicates,
@@ -301,9 +304,13 @@ export async function POST(req: NextRequest) {
     );
   } catch (error) {
     console.error("[Admin Bulk Safety Pass Validate] Error:", error);
+    const safeErr = buildSafeSafetyPassDbError(
+      error,
+      "Failed to validate Safety Pass manifest against database."
+    );
     return NextResponse.json(
-      { error: "Failed to validate Safety Pass manifest against database." },
-      { status: 500 }
+      { error: safeErr.message, errorCode: safeErr.code },
+      { status: safeErr.status, headers: { "Cache-Control": "no-store" } }
     );
   }
 }

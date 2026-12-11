@@ -1,9 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { auditLogs, employees, safetyPasses, userAccounts } from "@/db/schema";
+import { auditLogs, employees, userAccounts } from "@/db/schema";
 import { evaluateEmployeeAccountAccess } from "@/lib/account-guards";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import { getNowIST, SESSION_COOKIE, verifySessionToken } from "@/lib/duty-utils";
+import {
+  buildSafeSafetyPassDbError,
+  selectSafetyPassBySp,
+} from "@/lib/safety-pass-db";
 import {
   downloadSafetyPassFromPrivateStorage,
   resolveSafetyPassForClient,
@@ -112,10 +116,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Forbidden." }, { status: 403 });
     }
 
-    const [pass] = await db
-      .select()
-      .from(safetyPasses)
-      .where(eq(safetyPasses.spNumber, targetSp));
+    const pass = await selectSafetyPassBySp(targetSp);
 
     if (!pass || !pass.isActive) {
       if (isDownload) {
@@ -195,9 +196,13 @@ export async function GET(req: NextRequest) {
     );
   } catch (error) {
     console.error("[Safety Pass GET] Error:", error);
+    const safeErr = buildSafeSafetyPassDbError(
+      error,
+      "Failed to retrieve Safety Pass."
+    );
     return NextResponse.json(
-      { error: "Failed to retrieve Safety Pass." },
-      { status: 500 }
+      { error: safeErr.message, errorCode: safeErr.code },
+      { status: safeErr.status, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 }

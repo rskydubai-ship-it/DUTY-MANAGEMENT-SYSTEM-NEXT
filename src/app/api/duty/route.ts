@@ -11,6 +11,7 @@ import {
   userAccounts,
 } from "@/db/schema";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
+import { selectSafetyPassBySp } from "@/lib/safety-pass-db";
 import { resolveSafetyPassForClient } from "@/lib/supabase";
 import {
   computeEffectiveAttendanceStart,
@@ -186,7 +187,7 @@ export async function GET(req: NextRequest) {
     // Mints a fresh short-lived signed URL when backed by private Supabase Storage
     if (safetyPassOnly) {
       if (session.role === "EMPLOYEE") {
-        const [[empRow], [accRow], [pass]] = await Promise.all([
+        const [[empRow], [accRow], pass] = await Promise.all([
           db
             .select({ isMasterActive: employees.isMasterActive })
             .from(employees)
@@ -195,10 +196,7 @@ export async function GET(req: NextRequest) {
             .select({ accountStatus: userAccounts.accountStatus })
             .from(userAccounts)
             .where(eq(userAccounts.spNumber, spNumber)),
-          db
-            .select()
-            .from(safetyPasses)
-            .where(eq(safetyPasses.spNumber, spNumber)),
+          selectSafetyPassBySp(spNumber),
         ]);
         const access = evaluateEmployeeAccountAccess({
           isMasterActive: empRow?.isMasterActive,
@@ -217,10 +215,7 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      const [pass] = await db
-        .select()
-        .from(safetyPasses)
-        .where(eq(safetyPasses.spNumber, spNumber));
+      const pass = await selectSafetyPassBySp(spNumber);
       const resolved = await resolveSafetyPassForClient(pass);
       return NextResponse.json(
         { safetyPass: resolved },
@@ -305,10 +300,7 @@ export async function GET(req: NextRequest) {
     const passQuery = calendarOnly
       ? Promise.resolve([])
       : includePassImage
-        ? db
-            .select()
-            .from(safetyPasses)
-            .where(eq(safetyPasses.spNumber, spNumber))
+        ? selectSafetyPassBySp(spNumber).then((row) => (row ? [row] : []))
         : db
             .select({
               id: safetyPasses.id,
