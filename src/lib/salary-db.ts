@@ -10,7 +10,9 @@ import {
 import { getNowIST } from "@/lib/duty-utils";
 import {
   calculateSalaryFromAttendance,
+  countApprovedPresentDutyDays,
   DEFAULT_SALARY_CONFIG,
+  formatCurrentMonthCalculationPeriod,
   formatMonthYearDisplay,
   MISSING_SALARY_DATA_MESSAGE,
   normalizeSkillMatrix,
@@ -18,7 +20,7 @@ import {
   SalarySlipData,
   UNVERIFIED_SKILL_SALARY_MESSAGE,
 } from "@/lib/salary-calc";
-import { and, desc, eq, lte, ne } from "drizzle-orm";
+import { and, desc, eq, like, lte, ne } from "drizzle-orm";
 
 function mapConfigRow(row: typeof salaryConfigs.$inferSelect): SalaryRateConfig {
   return {
@@ -138,55 +140,97 @@ export async function resolveEmployeeSalaryForMonth(params: {
     };
   }
 
-  const [[emp], monthApproved, monthEntries, [adjustment], [excelRec]] =
-    await Promise.all([
-      db.select().from(employees).where(eq(employees.spNumber, spNumber)),
-      db
-        .select()
-        .from(approvedAttendance)
-        .where(
-          and(
-            eq(approvedAttendance.spNumber, spNumber),
-            eq(approvedAttendance.year, year),
-            eq(approvedAttendance.month, month)
-          )
-        ),
-      db
-        .select()
-        .from(dutyEntries)
-        .where(
-          and(
-            eq(dutyEntries.spNumber, spNumber),
-            ne(dutyEntries.approvalStatus, "REJECTED")
-          )
-        ),
-      db
-        .select()
-        .from(monthlySalaryAdjustments)
-        .where(
-          and(
-            eq(monthlySalaryAdjustments.spNumber, spNumber),
-            eq(monthlySalaryAdjustments.salaryYear, year),
-            eq(monthlySalaryAdjustments.salaryMonth, month)
-          )
-        ),
-      db
-        .select()
-        .from(monthlySalaryRecords)
-        .where(
-          and(
-            eq(monthlySalaryRecords.spNumber, spNumber),
-            eq(monthlySalaryRecords.salaryYear, year),
-            eq(monthlySalaryRecords.salaryMonth, month)
-          )
-        ),
-    ]);
-
-  // Filter duty entries belonging to the target month to detect incomplete/pending records
   const targetPrefix = `${year}-${String(month).padStart(2, "0")}-`;
-  const entriesInMonth = monthEntries.filter((e) =>
-    e.dutyDate.startsWith(targetPrefix)
-  );
+
+  // Fetch all required salary data in ONE parallel round-trip:
+  // - Omits multi-MB profile_photo_url blob from employees
+  // - Filters approved_attendance and duty_entries to the target month (and <= today IST for current month) directly in SQL
+  // - Fetches active/historical salary_configs in parallel (zero sequential waterfall, zero stale-cache risk)
+  const [
+    [emp],
+    monthApproved,
+    entriesInMonth,
+    [adjustment],
+    [excelRec],
+    effectiveSalaryConfig,
+  ] = await Promise.all([
+    db
+      .select({
+        spNumber: employees.spNumber,
+        fullName: employees.fullName,
+        skillMatrix: employees.skillMatrix,
+        uanNumber: employees.uanNumber,
+        esicNumber: employees.esicNumber,
+      })
+      .from(employees)
+      .where(eq(employees.spNumber, spNumber)),
+    db
+      .select({
+        dutyDate: approvedAttendance.dutyDate,
+        shiftCode: approvedAttendance.shiftCode,
+        attendanceStatus: approvedAttendance.attendanceStatus,
+      })
+      .from(approvedAttendance)
+      .where(
+        isCurrentMonth
+          ? and(
+              eq(approvedAttendance.spNumber, spNumber),
+              eq(approvedAttendance.year, year),
+              eq(approvedAttendance.month, month),
+              lte(approvedAttendance.dutyDate, nowIst.dateStr)
+            )
+          : and(
+              eq(approvedAttendance.spNumber, spNumber),
+              eq(approvedAttendance.year, year),
+              eq(approvedAttendance.month, month)
+            )
+      ),
+    db
+      .select({
+        dutyDate: dutyEntries.dutyDate,
+        dutyInTime: dutyEntries.dutyInTime,
+        dutyOutTime: dutyEntries.dutyOutTime,
+        approvalStatus: dutyEntries.approvalStatus,
+      })
+      .from(dutyEntries)
+      .where(
+        isCurrentMonth
+          ? and(
+              eq(dutyEntries.spNumber, spNumber),
+              like(dutyEntries.dutyDate, `${targetPrefix}%`),
+              lte(dutyEntries.dutyDate, nowIst.dateStr),
+              ne(dutyEntries.approvalStatus, "REJECTED")
+            )
+          : and(
+              eq(dutyEntries.spNumber, spNumber),
+              like(dutyEntries.dutyDate, `${targetPrefix}%`),
+              ne(dutyEntries.approvalStatus, "REJECTED")
+            )
+      ),
+    db
+      .select()
+      .from(monthlySalaryAdjustments)
+      .where(
+        and(
+          eq(monthlySalaryAdjustments.spNumber, spNumber),
+          eq(monthlySalaryAdjustments.salaryYear, year),
+          eq(monthlySalaryAdjustments.salaryMonth, month)
+        )
+      ),
+    db
+      .select()
+      .from(monthlySalaryRecords)
+      .where(
+        and(
+          eq(monthlySalaryRecords.spNumber, spNumber),
+          eq(monthlySalaryRecords.salaryYear, year),
+          eq(monthlySalaryRecords.salaryMonth, month)
+        )
+      ),
+    isCurrentMonth
+      ? getActiveSalaryConfig()
+      : getEffectiveSalaryConfigForMonth(year, month),
+  ]);
   const pendingOrIncomplete = entriesInMonth.filter(
     (e) =>
       e.approvalStatus === "PENDING" ||
@@ -200,11 +244,11 @@ export async function resolveEmployeeSalaryForMonth(params: {
         } found for ${formatMonthYearDisplay(year, month)}. Calculation includes approved duties only until remaining punches are completed and approved.`
       : null;
 
-  const approvedDutyDays = monthApproved.filter(
-    (r) =>
-      r.attendanceStatus === "Present" &&
-      ["A", "B", "C", "G"].includes(r.shiftCode.toUpperCase())
-  ).length;
+  // Deduplicated count of approved Present work-shift days (A/B/C/G).
+  // For current month, strictly excludes any future-dated attendance beyond today (IST).
+  const approvedDutyDays = countApprovedPresentDutyDays(monthApproved, {
+    maxDutyDate: isCurrentMonth ? nowIst.dateStr : undefined,
+  });
 
   // =========================================================================
   // CASE 3: CURRENT MONTH LIVE SALARY
@@ -229,7 +273,7 @@ export async function resolveEmployeeSalaryForMonth(params: {
       };
     }
 
-    const activeConfig = await getActiveSalaryConfig();
+    const activeConfig = effectiveSalaryConfig;
     const otHours = adjustment
       ? Number(adjustment.otHours)
       : Number(activeConfig.defaultOtHours || 0);
@@ -250,6 +294,13 @@ export async function resolveEmployeeSalaryForMonth(params: {
       extraAmount: adjustment ? Number(adjustment.extraAmount) : 0,
       advanceAmount: adjustment ? Number(adjustment.advanceAmount) : 0,
       config: activeConfig,
+      calculationPeriod: formatCurrentMonthCalculationPeriod(
+        year,
+        month,
+        nowIst.dateStr
+      ),
+      calculatedAtDate: nowIst.displayDate,
+      asOfDateIst: nowIst.dateStr,
       incompleteAttendanceWarning: incompleteWarning,
     });
 
@@ -274,10 +325,7 @@ export async function resolveEmployeeSalaryForMonth(params: {
       };
     }
 
-    const historicalConfig = await getEffectiveSalaryConfigForMonth(
-      year,
-      month
-    );
+    const historicalConfig = effectiveSalaryConfig;
 
     // Fetch historical OT from Admin monthly adjustment first; fallback to uploaded Excel OT if present; never assume 0 when historical OT exists
     const historicalOt = adjustment

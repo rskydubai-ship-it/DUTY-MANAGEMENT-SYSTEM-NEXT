@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useMemo, useRef, useEffect } from "react";
+import dynamic from "next/dynamic";
 import {
   Users,
   ClipboardCheck,
@@ -21,11 +22,36 @@ import {
   RotateCcw,
   Clock,
   Award,
+  CalendarClock,
 } from "lucide-react";
-import SafetyPassModal, { SafetyPassData } from "./SafetyPassModal";
-import AdminSalarySection from "./AdminSalarySection";
+import type { SafetyPassData } from "./SafetyPassModal";
 import LiquidGlassCard from "./LiquidGlassCard";
 import PasswordInput from "./PasswordInput";
+
+const SafetyPassModal = dynamic(() => import("./SafetyPassModal"), {
+  ssr: false,
+});
+
+const AdminSalarySection = dynamic(() => import("./AdminSalarySection"), {
+  ssr: false,
+  loading: () => (
+    <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+      Loading Salary Modification...
+    </LiquidGlassCard>
+  ),
+});
+
+const AdminDutyCalendarSection = dynamic(
+  () => import("./AdminDutyCalendarSection"),
+  {
+    ssr: false,
+    loading: () => (
+      <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+        Loading Duty Punch Modification...
+      </LiquidGlassCard>
+    ),
+  }
+);
 
 export interface AdminEmployee {
   id: number;
@@ -107,7 +133,8 @@ type AdminTab =
   | "OVERVIEW"
   | "APPROVALS"
   | "EMPLOYEES"
-  | "SALARY_MODIFICATION";
+  | "SALARY_MODIFICATION"
+  | "DUTY_PUNCH_MODIFICATION";
 
 type OverviewBoxKey =
   | "PENDING_REGISTRATION"
@@ -509,6 +536,11 @@ export default function AdminConsole({
       id: "SALARY_MODIFICATION",
       label: "SALARY MODIFICATION",
       icon: IndianRupee,
+    },
+    {
+      id: "DUTY_PUNCH_MODIFICATION",
+      label: "DUTY PUNCH MODIFICATION",
+      icon: CalendarClock,
     },
   ];
 
@@ -1585,6 +1617,17 @@ export default function AdminConsole({
         />
       )}
 
+      {/* ================================================================= */}
+      {/* TAB 5: DUTY PUNCH MODIFICATION                                    */}
+      {/* ================================================================= */}
+      {tab === "DUTY_PUNCH_MODIFICATION" && (
+        <AdminDutyCalendarSection
+          employeesList={data.employees}
+          onNotice={onNotice}
+          onDataChanged={onRefresh}
+        />
+      )}
+
       {/* EDIT EMPLOYEE LIQUID GLASS MODAL */}
       {editingEmp && (
         <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-4">
@@ -1779,17 +1822,19 @@ export default function AdminConsole({
         </div>
       )}
 
-      <SafetyPassModal
-        isOpen={Boolean(passViewer)}
-        onClose={() => {
-          passAbortRef.current?.abort();
-          setPassViewer(null);
-        }}
-        employeeName={passViewer?.employeeName || ""}
-        spNumber={passViewer?.spNumber || ""}
-        safetyPass={passViewer?.safetyPass || null}
-        loading={Boolean(passViewer?.loading)}
-      />
+      {Boolean(passViewer) && (
+        <SafetyPassModal
+          isOpen={Boolean(passViewer)}
+          onClose={() => {
+            passAbortRef.current?.abort();
+            setPassViewer(null);
+          }}
+          employeeName={passViewer?.employeeName || ""}
+          spNumber={passViewer?.spNumber || ""}
+          safetyPass={passViewer?.safetyPass || null}
+          loading={Boolean(passViewer?.loading)}
+        />
+      )}
     </div>
   );
 }

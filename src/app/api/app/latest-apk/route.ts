@@ -8,6 +8,8 @@ const RELEASE_TAG = "latest-apk";
 const PREFERRED_ASSET_NAME = "DutyManagementSystem-latest.apk";
 const PRODUCTION_WEB_URL = "https://duty-management-system-next.vercel.app";
 
+const DIRECT_RELEASE_APK_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/${RELEASE_TAG}/${PREFERRED_ASSET_NAME}`;
+
 interface GitHubReleaseAsset {
   name?: string;
   browser_download_url?: string;
@@ -20,6 +22,49 @@ interface GitHubReleaseResponse {
   name?: string;
   published_at?: string;
   assets?: GitHubReleaseAsset[];
+}
+
+async function probeDirectReleaseAsset(): Promise<{
+  available: boolean;
+  version: string | null;
+  fileName: string | null;
+  downloadUrl: string | null;
+  sizeBytes: number | null;
+  updatedAt: string | null;
+}> {
+  try {
+    // Direct GitHub Release asset URLs do not consume the 60 req/hr unauthenticated
+    // api.github.com IP quota on shared Vercel egress IPs.
+    const headRes = await fetch(DIRECT_RELEASE_APK_URL, {
+      method: "HEAD",
+      redirect: "follow",
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+      headers: { "User-Agent": "DutyManagementSystem-App" },
+    });
+    if (headRes.ok) {
+      const contentLen = Number(headRes.headers.get("content-length") || "0");
+      return {
+        available: true,
+        version: "latest",
+        fileName: PREFERRED_ASSET_NAME,
+        downloadUrl: DIRECT_RELEASE_APK_URL,
+        sizeBytes: Number.isFinite(contentLen) && contentLen > 0 ? contentLen : null,
+        updatedAt: headRes.headers.get("last-modified") || null,
+      };
+    }
+  } catch {
+    // Fall through cleanly
+  }
+
+  return {
+    available: false,
+    version: null,
+    fileName: null,
+    downloadUrl: null,
+    sizeBytes: null,
+    updatedAt: null,
+  };
 }
 
 async function fetchLatestApkAsset(): Promise<{
@@ -42,7 +87,11 @@ async function fetchLatestApkAsset(): Promise<{
 
   for (const endpoint of endpoints) {
     try {
-      const res = await fetch(endpoint, { headers, cache: "no-store" });
+      const res = await fetch(endpoint, {
+        headers,
+        cache: "no-store",
+        signal: AbortSignal.timeout(8000),
+      });
       if (!res.ok) continue;
       const release = (await res.json()) as GitHubReleaseResponse;
       const assets = Array.isArray(release.assets) ? release.assets : [];
@@ -65,14 +114,8 @@ async function fetchLatestApkAsset(): Promise<{
     }
   }
 
-  return {
-    available: false,
-    version: null,
-    fileName: null,
-    downloadUrl: null,
-    sizeBytes: null,
-    updatedAt: null,
-  };
+  // Fallback when api.github.com hits unauthenticated 60 req/hr IP rate limits
+  return probeDirectReleaseAsset();
 }
 
 /**

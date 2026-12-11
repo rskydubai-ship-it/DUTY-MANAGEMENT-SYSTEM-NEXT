@@ -1,5 +1,5 @@
 import { jsPDF } from "jspdf";
-import { COMPANY_HEADER, SalarySlipData } from "./salary-calc";
+import { COMPANY_HEADER, SalarySlipData } from "./salary-constants";
 
 function fmtAmt(value: number): string {
   const num = Number(value) || 0;
@@ -24,16 +24,57 @@ function pdfSafeText(value: unknown, fallback = ""): string {
     .trim();
 }
 
+const MONTH_NAMES_TITLE = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
+
 export function buildSalarySlipFileName(slip: SalarySlipData): string {
-  const safeSp = String(slip.employeeId || "EMPLOYEE").replace(
-    /[^A-Z0-9_-]/gi,
-    ""
-  );
-  const safeMonth = String(slip.monthDisplay || "PAYSLIP").replace(
-    /[^A-Z0-9_-]/gi,
-    ""
-  );
-  return `KHAN-ENTERPRISE-PaySlip-${safeSp}-${safeMonth}.pdf`;
+  const mIdx = Number(slip.salaryMonth) - 1;
+  const monthName =
+    Number.isInteger(mIdx) && mIdx >= 0 && mIdx < 12
+      ? MONTH_NAMES_TITLE[mIdx]
+      : String(slip.monthDisplay || "PaySlip").replace(/[^A-Za-z0-9_-]/g, "_");
+  const year =
+    Number.isInteger(slip.salaryYear) && slip.salaryYear >= 2000
+      ? String(slip.salaryYear)
+      : "";
+  return year
+    ? `Salary_Slip_${monthName}_${year}.pdf`
+    : `Salary_Slip_${monthName}.pdf`;
+}
+
+/**
+ * Pure, stack-safe Uint8Array -> Base64 encoder working identically in
+ * Node.js, desktop browsers, and Android Capacitor WebView.
+ */
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+      "base64"
+    );
+  }
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    let chunkStr = "";
+    for (let j = 0; j < slice.length; j++) {
+      chunkStr += String.fromCharCode(slice[j]);
+    }
+    binary += chunkStr;
+  }
+  return btoa(binary);
 }
 
 export function buildSalarySlipSummaryText(slip: SalarySlipData): string {
@@ -371,9 +412,13 @@ export function generateSalarySlipPdf(slip: SalarySlipData): jsPDF {
   doc.setFont("helvetica", "normal");
   doc.setFontSize(8);
   doc.setTextColor(100, 116, 139);
+  const periodMeta =
+    slip.calculationPeriod && slip.calculatedAtDate
+      ? ` | Period: ${slip.calculationPeriod} (As of ${slip.calculatedAtDate})`
+      : "";
   doc.text(
     pdfSafeText(
-      `Source: ${slip.sourceLabel}${slip.sheetName ? ` (${slip.sheetName})` : ""} - Computer-generated pay slip`
+      `Source: ${slip.sourceLabel}${slip.sheetName ? ` (${slip.sheetName})` : ""}${periodMeta} - Computer-generated pay slip`
     ),
     pageW / 2,
     y + 8,
@@ -434,34 +479,253 @@ function triggerBrowserBlobDownload(blob: Blob, fileName: string): void {
 }
 
 export interface SalaryPdfActionOptions {
-  /** Authenticated HTTPS PDF endpoint for Android WebView and fallback downloads */
+  /** Authenticated HTTPS PDF endpoint for fallback downloads */
   serverPdfUrl?: string;
 }
 
-export function downloadSalarySlipPdf(
+export interface SalaryPdfDownloadResult {
+  status: "downloaded";
+  fileName: string;
+  savedLocation?: string;
+  nativeUri?: string;
+  usedNativeFilesystem: boolean;
+}
+
+const SHARE_CACHE_SUBDIR = "share-pdfs";
+const SHARE_CACHE_MAX_AGE_MS = 10 * 60 * 1000; // 10 minutes
+
+function isShareCancelError(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /cancel/i.test(msg);
+}
+
+/**
+ * Removes ONLY stale cached share PDFs older than 10 minutes BEFORE creating a new share file.
+ * Never deletes a freshly shared PDF immediately after Share.share() returns, because
+ * Android target apps (WhatsApp, Gmail, Bluetooth, Nearby Share) read the FileProvider
+ * content:// URI asynchronously.
+ */
+async function cleanupStaleCachedSharePdfs(): Promise<void> {
+  try {
+    const { Directory, Filesystem } = await import("@capacitor/filesystem");
+    const listing = await Filesystem.readdir({
+      path: SHARE_CACHE_SUBDIR,
+      directory: Directory.Cache,
+    });
+    const cutoff = Date.now() - SHARE_CACHE_MAX_AGE_MS;
+    for (const entry of listing.files) {
+      if (!entry.name.toLowerCase().endsWith(".pdf")) continue;
+      const mtime = Number(entry.mtime || 0);
+      if (mtime > 0 && mtime < cutoff) {
+        try {
+          await Filesystem.deleteFile({
+            path: `${SHARE_CACHE_SUBDIR}/${entry.name}`,
+            directory: Directory.Cache,
+          });
+        } catch {
+          // Ignore individual cleanup errors
+        }
+      }
+    }
+  } catch {
+    // Cache subfolder may not exist yet — safe to ignore
+  }
+}
+
+async function saveNativeAndroidPdf(
+  bytes: Uint8Array,
+  fileName: string
+): Promise<SalaryPdfDownloadResult | null> {
+  try {
+    const [{ Capacitor }, { Directory, Filesystem }] = await Promise.all([
+      import("@capacitor/core"),
+      import("@capacitor/filesystem"),
+    ]);
+
+    if (
+      !Capacitor.isNativePlatform() ||
+      !Capacitor.isPluginAvailable("Filesystem")
+    ) {
+      return null;
+    }
+
+    const base64Data = uint8ArrayToBase64(bytes);
+
+    // Try Android public Documents/DutyManagementSystem first (accessible in Files app),
+    // with automatic permission request & scoped-storage fallbacks for Android 9–15.
+    const targets = [
+      {
+        directory: Directory.Documents,
+        path: `DutyManagementSystem/${fileName}`,
+        label: `Documents/DutyManagementSystem/${fileName}`,
+      },
+      {
+        directory: Directory.Documents,
+        path: fileName,
+        label: `Documents/${fileName}`,
+      },
+      {
+        directory: Directory.External,
+        path: `DutyManagementSystem/${fileName}`,
+        label: `App Storage/DutyManagementSystem/${fileName}`,
+      },
+      {
+        directory: Directory.Data,
+        path: `salary-slips/${fileName}`,
+        label: `App Documents/${fileName}`,
+      },
+    ];
+
+    let requestedPerm = false;
+    for (const target of targets) {
+      try {
+        const res = await Filesystem.writeFile({
+          path: target.path,
+          directory: target.directory,
+          data: base64Data,
+          recursive: true,
+        });
+        return {
+          status: "downloaded",
+          fileName,
+          savedLocation: target.label,
+          nativeUri: res.uri,
+          usedNativeFilesystem: true,
+        };
+      } catch {
+        if (!requestedPerm && target.directory === Directory.Documents) {
+          requestedPerm = true;
+          try {
+            const perm = await Filesystem.requestPermissions();
+            if (perm.publicStorage === "granted") {
+              const retryRes = await Filesystem.writeFile({
+                path: target.path,
+                directory: target.directory,
+                data: base64Data,
+                recursive: true,
+              });
+              return {
+                status: "downloaded",
+                fileName,
+                savedLocation: target.label,
+                nativeUri: retryRes.uri,
+                usedNativeFilesystem: true,
+              };
+            }
+          } catch {
+            // Continue to next target
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through to web/server fallback if Capacitor plugins are unavailable
+  }
+  return null;
+}
+
+async function shareNativeAndroidPdf(
+  bytes: Uint8Array,
+  fileName: string,
+  title: string,
+  shortText: string
+): Promise<"shared_file" | "cancelled" | null> {
+  try {
+    const [{ Capacitor }, { Directory, Filesystem }, { Share }] =
+      await Promise.all([
+        import("@capacitor/core"),
+        import("@capacitor/filesystem"),
+        import("@capacitor/share"),
+      ]);
+
+    if (
+      !Capacitor.isNativePlatform() ||
+      !Capacitor.isPluginAvailable("Filesystem") ||
+      !Capacitor.isPluginAvailable("Share")
+    ) {
+      return null;
+    }
+
+    // Prune stale temp files (> 10 min old) before writing the fresh PDF attachment
+    await cleanupStaleCachedSharePdfs();
+
+    const cachePath = `${SHARE_CACHE_SUBDIR}/${fileName}`;
+    const base64Data = uint8ArrayToBase64(bytes);
+
+    await Filesystem.writeFile({
+      path: cachePath,
+      directory: Directory.Cache,
+      data: base64Data,
+      recursive: true,
+    });
+
+    const { uri } = await Filesystem.getUri({
+      path: cachePath,
+      directory: Directory.Cache,
+    });
+
+    // Capacitor Android SharePlugin automatically converts this file://...pdf URI
+    // into a FileProvider content:// URI with MIME application/pdf, ClipData, and
+    // FLAG_GRANT_READ_URI_PERMISSION for WhatsApp, Gmail, Bluetooth & Nearby Share.
+    await Share.share({
+      title,
+      text: shortText,
+      files: [uri],
+      dialogTitle: "Share Salary Slip PDF",
+    });
+
+    return "shared_file";
+  } catch (err) {
+    if (isShareCancelError(err)) {
+      return "cancelled";
+    }
+    return null;
+  }
+}
+
+export async function downloadSalarySlipPdf(
   slip: SalarySlipData,
   options?: SalaryPdfActionOptions
-): "downloaded" {
+): Promise<SalaryPdfDownloadResult> {
   const fileName = buildSalarySlipFileName(slip);
   const bytes = generateSalarySlipPdfBuffer(slip);
 
-  // Android Capacitor WebView silently ignores blob: <a download> links;
-  // route through our authenticated HTTPS application/pdf endpoint instead.
-  if (isAndroidWebViewClient() && options?.serverPdfUrl) {
-    window.location.assign(options.serverPdfUrl);
-    return "downloaded";
+  // 1. Installed Android APK (Capacitor 7): save PDF natively via @capacitor/filesystem
+  const nativeSaved = await saveNativeAndroidPdf(bytes, fileName);
+  if (nativeSaved) {
+    return nativeSaved;
   }
 
+  // 2. Non-Capacitor Android WebView fallback: use authenticated HTTPS attachment endpoint
+  if (isAndroidWebViewClient() && options?.serverPdfUrl) {
+    window.location.assign(options.serverPdfUrl);
+    return {
+      status: "downloaded",
+      fileName,
+      usedNativeFilesystem: false,
+    };
+  }
+
+  // 3. Desktop & mobile web browsers: preserve existing working Blob download
   try {
     const blob = new Blob([bytes.buffer as ArrayBuffer], {
       type: "application/pdf",
     });
     triggerBrowserBlobDownload(blob, fileName);
-    return "downloaded";
+    return {
+      status: "downloaded",
+      fileName,
+      usedNativeFilesystem: false,
+    };
   } catch (err) {
     if (options?.serverPdfUrl) {
       window.location.assign(options.serverPdfUrl);
-      return "downloaded";
+      return {
+        status: "downloaded",
+        fileName,
+        usedNativeFilesystem: false,
+      };
     }
     throw err;
   }
@@ -479,14 +743,27 @@ export async function shareSalarySlipPdf(
 ): Promise<SalaryPdfShareOutcome> {
   const fileName = buildSalarySlipFileName(slip);
   const bytes = generateSalarySlipPdfBuffer(slip);
-  const blob = new Blob([bytes.buffer as ArrayBuffer], {
-    type: "application/pdf",
-  });
   const title = `${COMPANY_HEADER.name} Pay Slip - ${slip.monthDisplay}`;
   const shortText = `Monthly Pay Slip for ${slip.employeeName} (${slip.employeeId}) - ${slip.monthDisplay}`;
 
+  // 0. Installed Android APK (Capacitor 7): attach actual PDF via FileProvider content:// URI
+  //    (application/pdf + FLAG_GRANT_READ_URI_PERMISSION) for WhatsApp, Gmail, Bluetooth, etc.
+  const nativeShareResult = await shareNativeAndroidPdf(
+    bytes,
+    fileName,
+    title,
+    shortText
+  );
+  if (nativeShareResult === "shared_file" || nativeShareResult === "cancelled") {
+    return nativeShareResult;
+  }
+
+  const blob = new Blob([bytes.buffer as ArrayBuffer], {
+    type: "application/pdf",
+  });
+
   if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
-    // Tier 1: Native OS file share with actual PDF attachment
+    // Tier 1: Native OS / Mobile Browser Web Share API with actual PDF file attachment
     if (typeof File !== "undefined") {
       try {
         const file = new File([blob], fileName, { type: "application/pdf" });
@@ -504,14 +781,14 @@ export async function shareSalarySlipPdf(
           return "shared_file";
         }
       } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") {
+        if (isShareCancelError(err)) {
           return "cancelled";
         }
-        // Fall through cleanly if the browser/WebView rejects PDF file sharing
+        // Fall through cleanly if the browser rejects PDF file sharing
       }
     }
 
-    // Tier 2: Native OS share sheet with full pay slip summary (when file attach isn't supported)
+    // Tier 2: Web Share API summary when browser does not support file attachments
     try {
       await navigator.share({
         title,
@@ -519,14 +796,14 @@ export async function shareSalarySlipPdf(
       });
       return "shared_summary";
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
+      if (isShareCancelError(err)) {
         return "cancelled";
       }
       // Fall through cleanly to reliable PDF download fallback
     }
   }
 
-  // Tier 3: Reliable download fallback on browsers/WebViews without Web Share API
-  downloadSalarySlipPdf(slip, options);
+  // Tier 3: Reliable download fallback on browsers without Web Share API
+  await downloadSalarySlipPdf(slip, options);
   return "downloaded";
 }

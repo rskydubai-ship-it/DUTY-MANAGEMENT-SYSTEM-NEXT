@@ -42,7 +42,6 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    await ensureAdminBootstrapped();
     const { searchParams } = new URL(req.url);
     const nowIst = getNowIST();
     const adjYear = parseInt(

@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { memo } from "react";
 import {
   LayoutDashboard,
   Fingerprint,
@@ -26,7 +26,7 @@ interface FloatingNavProps {
   pendingApprovals?: number;
 }
 
-export default function FloatingNav({
+function FloatingNav({
   role,
   activeScreen,
   onNavigate,
@@ -115,3 +115,5 @@ export default function FloatingNav({
     </div>
   );
 }
+
+export default memo(FloatingNav);
