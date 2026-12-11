@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import {
   ArrowLeft,
   Download,
@@ -10,7 +10,8 @@ import {
   Loader2,
   FileText,
   Calendar,
-  RefreshCw,
+  Calculator,
+  ChevronRight,
 } from "lucide-react";
 import LiquidGlassCard from "./LiquidGlassCard";
 import { COMPANY_HEADER, SalarySlipData } from "@/lib/salary-calc";
@@ -62,15 +63,16 @@ export default function SalarySlipScreen({
   onNotice,
 }: SalarySlipScreenProps) {
   const now = new Date();
-  const [mode, setMode] = useState<"current" | "history">("current");
-  const [showPreviousPicker, setShowPreviousPicker] = useState(false);
+  const [activeTab, setActiveTab] = useState<"menu" | "current" | "previous">(
+    "menu"
+  );
 
   // Default previous month selector to last month
   const defaultPrevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   const [selYear, setSelYear] = useState(defaultPrevDate.getFullYear());
   const [selMonth, setSelMonth] = useState(defaultPrevDate.getMonth() + 1);
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [data, setData] = useState<SalaryApiResponse | null>(null);
@@ -103,42 +105,44 @@ export default function SalarySlipScreen({
     [onNotice]
   );
 
-  useEffect(() => {
-    const id = setTimeout(() => {
-      void fetchSalary("current");
-    }, 0);
-    return () => clearTimeout(id);
-  }, [fetchSalary]);
-
-  const handleLoadPrevious = (e: React.FormEvent) => {
-    e.preventDefault();
-    setMode("history");
-    void fetchSalary("history", selYear, selMonth);
-  };
-
-  const handleBackToCurrent = () => {
-    setMode("current");
-    setShowPreviousPicker(false);
+  const handleOpenCurrentSalary = () => {
+    setActiveTab("current");
     void fetchSalary("current");
   };
 
+  const handleOpenPreviousSalary = () => {
+    setActiveTab("previous");
+    setData(null);
+  };
+
+  const handleLoadPrevious = (e: React.FormEvent) => {
+    e.preventDefault();
+    setActiveTab("previous");
+    void fetchSalary("history", selYear, selMonth);
+  };
+
   const buildServerPdfUrl = (targetSlip: SalarySlipData): string => {
-    const qs = new URLSearchParams({ mode });
-    if (mode === "history") {
+    const modeParam = activeTab === "previous" ? "history" : "current";
+    const qs = new URLSearchParams({ mode: modeParam });
+    if (modeParam === "history") {
       qs.set("year", String(targetSlip.salaryYear));
       qs.set("month", String(targetSlip.salaryMonth));
     }
     return `/api/salary/pdf?${qs.toString()}`;
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     if (!data?.slip || downloading) return;
     setDownloading(true);
     try {
-      downloadSalarySlipPdf(data.slip, {
+      const result = await downloadSalarySlipPdf(data.slip, {
         serverPdfUrl: buildServerPdfUrl(data.slip),
       });
-      onNotice("success", `Downloaded ${data.slip.monthDisplay} Pay Slip PDF.`);
+      if (result.usedNativeFilesystem && result.savedLocation) {
+        onNotice("success", `Saved PDF to ${result.savedLocation}`);
+      } else {
+        onNotice("success", `Downloaded ${result.fileName}`);
+      }
     } catch (err) {
       console.error("[Salary PDF Download] Error:", err);
       onNotice("error", "Could not generate PDF file. Please try again.");
@@ -167,7 +171,7 @@ export default function SalarySlipScreen({
       } else {
         onNotice(
           "success",
-          "Direct sharing is not supported on this device — Pay Slip PDF has been downloaded so you can share it from your Downloads."
+          "Direct sharing is not supported on this device — Pay Slip PDF has been saved so you can share it from your device."
         );
       }
     } catch (err) {
@@ -186,7 +190,7 @@ export default function SalarySlipScreen({
   return (
     <div className="lg-page-enter max-w-2xl mx-auto space-y-3.5">
       {/* Top Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={onBack}
@@ -194,35 +198,90 @@ export default function SalarySlipScreen({
         >
           <ArrowLeft className="w-3.5 h-3.5" /> Back to Dashboard
         </button>
-
-        <div className="flex items-center gap-2">
-          {mode === "history" && (
-            <button
-              type="button"
-              onClick={handleBackToCurrent}
-              className="px-3 py-1.5 rounded-full lg-btn-glass text-xs font-bold text-blue-700 dark:text-cyan-300 flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Current Month</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setShowPreviousPicker((v) => !v)}
-            className={`px-3.5 py-1.5 rounded-full text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition ${
-              showPreviousPicker || mode === "history"
-                ? "lg-btn lg-btn-electric text-white"
-                : "lg-btn-glass text-slate-800 dark:text-white"
-            }`}
-          >
-            <History className="w-3.5 h-3.5" />
-            <span>PREVIOUS SALARY SLIPS</span>
-          </button>
-        </div>
       </div>
 
-      {/* Previous Month / Year Selector */}
-      {showPreviousPicker && (
+      {/* Two Vertical Row-by-Row Salary Section Buttons (NEVER side-by-side) */}
+      <LiquidGlassCard className="rounded-3xl p-4 space-y-2.5">
+        <div className="flex flex-col gap-2.5 w-full">
+          <button
+            type="button"
+            onClick={handleOpenCurrentSalary}
+            disabled={loading && activeTab === "current"}
+            className={`w-full px-4 py-3.5 rounded-2xl text-left flex items-center justify-between gap-3 cursor-pointer transition disabled:opacity-60 ${
+              activeTab === "current"
+                ? "lg-btn lg-btn-electric text-white shadow-lg"
+                : "lg-btn-glass text-slate-900 dark:text-white hover:border-cyan-400/50"
+            }`}
+          >
+            <span className="flex items-center gap-3 min-w-0">
+              <span
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  activeTab === "current"
+                    ? "bg-white/20 text-white"
+                    : "bg-blue-500/15 text-blue-600 dark:text-cyan-300"
+                }`}
+              >
+                <Calculator className="w-4 h-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs sm:text-sm font-black tracking-wide uppercase">
+                  CURRENT SALARY
+                </span>
+                <span
+                  className={`block text-[10px] sm:text-[11px] font-semibold truncate ${
+                    activeTab === "current"
+                      ? "text-white/85"
+                      : "text-slate-500 dark:text-slate-400"
+                  }`}
+                >
+                  Live calculation up to today from approved attendance
+                </span>
+              </span>
+            </span>
+            <ChevronRight className="w-4 h-4 shrink-0 opacity-80" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenPreviousSalary}
+            className={`w-full px-4 py-3.5 rounded-2xl text-left flex items-center justify-between gap-3 cursor-pointer transition ${
+              activeTab === "previous"
+                ? "lg-btn lg-btn-electric text-white shadow-lg"
+                : "lg-btn-glass text-slate-900 dark:text-white hover:border-cyan-400/50"
+            }`}
+          >
+            <span className="flex items-center gap-3 min-w-0">
+              <span
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  activeTab === "previous"
+                    ? "bg-white/20 text-white"
+                    : "bg-violet-500/15 text-violet-600 dark:text-violet-300"
+                }`}
+              >
+                <History className="w-4 h-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs sm:text-sm font-black tracking-wide uppercase">
+                  PREVIOUS SALARY
+                </span>
+                <span
+                  className={`block text-[10px] sm:text-[11px] font-semibold truncate ${
+                    activeTab === "previous"
+                      ? "text-white/85"
+                      : "text-slate-500 dark:text-slate-400"
+                  }`}
+                >
+                  View historical salary slips by month and year
+                </span>
+              </span>
+            </span>
+            <ChevronRight className="w-4 h-4 shrink-0 opacity-80" />
+          </button>
+        </div>
+      </LiquidGlassCard>
+
+      {/* Previous Month / Year Selector (Preserved Previous Salary Flow) */}
+      {activeTab === "previous" && (
         <LiquidGlassCard className="rounded-3xl p-4">
           <form
             onSubmit={handleLoadPrevious}
@@ -285,7 +344,7 @@ export default function SalarySlipScreen({
             Calculating Monthly Pay Slip...
           </p>
         </LiquidGlassCard>
-      ) : !data?.found || !slip ? (
+      ) : activeTab === "menu" ? null : !data ? null : !data.found || !slip ? (
         /* Missing Data or UNVERIFIED Skill Matrix Notice */
         <LiquidGlassCard className="rounded-[2rem] p-7 text-center space-y-3">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/45 flex items-center justify-center">
@@ -304,14 +363,14 @@ export default function SalarySlipScreen({
             {data?.message ||
               "Salary data has not been uploaded by Admin for the selected month. Please contact Admin."}
           </p>
-          {mode === "history" && (
+          {activeTab === "previous" && (
             <div className="pt-2">
               <button
                 type="button"
-                onClick={handleBackToCurrent}
+                onClick={handleOpenCurrentSalary}
                 className="px-5 py-2.5 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer"
               >
-                Return to Current Month Live Salary
+                Open Current Salary
               </button>
             </div>
           )}
@@ -319,6 +378,20 @@ export default function SalarySlipScreen({
       ) : (
         /* Exact KHAN ENTERPRISE Pay Slip View */
         <LiquidGlassCard className="rounded-[2rem] p-3.5 sm:p-6 space-y-3.5">
+          {/* Dynamic Calculation Period & Calculation Date Banner (Current Salary) */}
+          {slip.calculationPeriod && slip.calculatedAtDate && (
+            <div className="p-3 rounded-2xl bg-cyan-500/12 border border-cyan-400/40 text-slate-800 dark:text-cyan-100 text-[11px] font-semibold flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <strong className="font-black">Calculation Period:</strong>{" "}
+                {slip.calculationPeriod}
+              </span>
+              <span>
+                <strong className="font-black">Calculated On:</strong>{" "}
+                {slip.calculatedAtDate} (IST)
+              </span>
+            </div>
+          )}
+
           {/* Incomplete attendance / verification warning */}
           {slip.incompleteAttendanceWarning && (
             <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-400/50 text-amber-900 dark:text-amber-200 text-[11px] font-semibold flex items-start gap-2">
@@ -642,16 +715,16 @@ export default function SalarySlipScreen({
               <button
                 type="button"
                 disabled={downloading}
-                onClick={handleDownloadPdf}
+                onClick={() => void handleDownloadPdf()}
                 className="px-4 py-2 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>{downloading ? "Generating..." : "Download PDF"}</span>
+                <span>{downloading ? "Saving PDF..." : "Download PDF"}</span>
               </button>
               <button
                 type="button"
                 disabled={sharing}
-                onClick={handleSharePdf}
+                onClick={() => void handleSharePdf()}
                 className="px-4 py-2 rounded-2xl lg-btn lg-btn-teal text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Share2 className="w-3.5 h-3.5" />
