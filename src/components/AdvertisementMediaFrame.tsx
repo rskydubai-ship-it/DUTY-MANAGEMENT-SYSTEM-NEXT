@@ -35,14 +35,14 @@ interface AdvertisementMediaFrameProps {
 /**
  * Universal Image + Video Advertisement Display Frame shared across:
  *   - Flipkart-style Login/Landing Advertisement Media Box (`LoginAdvertisementCarousel`)
- *   - Admin Create/Edit Live Image & Video Preview (`AdminAdsSection`)
- *   - Admin Preview Modal (`AdminAdsSection`)
+ *   - Admin Create/Edit Live Crop & Video Preview (`AdminAdsSection`)
+ *   - Admin Preview Ad Modal (`AdminAdsSection`)
  *   - Admin Directory Thumbnails (`AdminAdsSection`)
  *
  * Guarantees:
- *   - Identical fixed responsive dimensions across every image & video slide (zero layout shift)
- *   - Original aspect ratio preserved via `object-contain` (never stretched, distorted, or cropped)
- *   - Images: color-matched blurred ambient backdrop fills empty letterbox/pillarbox spaces
+ *   - Identical fixed responsive outer dimensions across every advertisement (zero layout shift)
+ *   - Promotional banner images fill 100% width & height centered (`object-cover object-center`)
+ *     with zero side gaps and zero stretching/distortion
  *   - Videos: `autoPlay muted playsInline` for desktop & Android WebView with graceful fallback
  */
 export default function AdvertisementMediaFrame({
@@ -62,7 +62,7 @@ export default function AdvertisementMediaFrame({
   onVideoProgress,
   onVideoPlaybackFallback,
   emptyTitle = "No image or video selected yet",
-  emptySubtitle = "Supports Images (JPG, JPEG, PNG, WebP) and Videos (MP4, WebM) — auto-fitted without cropping",
+  emptySubtitle = "Supports Images (JPG, JPEG, PNG, WebP) and Videos (MP4, WebM) — banner images fill 100% frame centered",
   badge,
   onMediaClick,
   className = "",
@@ -79,10 +79,10 @@ export default function AdvertisementMediaFrame({
 
   const sizeClass =
     variant === "banner"
-      ? "w-full h-[205px] sm:h-[260px] md:h-[290px] rounded-[1.5rem] sm:rounded-[1.75rem]"
+      ? "w-full h-[205px] sm:h-[260px] md:h-[290px]"
       : variant === "stage"
-        ? "w-full h-[205px] sm:h-[245px] rounded-2xl"
-        : "w-full md:w-44 h-32 md:h-28 rounded-xl shrink-0";
+        ? "w-full h-[205px] sm:h-[245px]"
+        : "w-full md:w-44 h-32 md:h-28 rounded-xl border border-white/25 shrink-0";
 
   // Synchronize video playback strictly with active slide visibility & pause state
   useEffect(() => {
@@ -159,7 +159,7 @@ export default function AdvertisementMediaFrame({
       }
       data-media-type={isVideo ? "VIDEO" : "IMAGE"}
       onClick={onMediaClick}
-      className={`relative overflow-hidden border border-white/25 ${
+      className={`relative overflow-hidden ${
         isVideo
           ? "bg-gradient-to-br from-[#060d1f] via-[#0d1c3d] to-[#0a2540]"
           : "bg-gradient-to-br from-slate-200/75 via-blue-100/55 to-cyan-100/55 dark:from-[#071127] dark:via-[#0d1c3d] dark:to-[#0a223a]"
@@ -227,37 +227,18 @@ export default function AdvertisementMediaFrame({
             )}
           </>
         ) : (
-          <>
-            {/* Matching Ambient Backdrop — fills empty letterbox/pillarbox space harmoniously */}
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={src}
-              alt=""
-              aria-hidden="true"
-              draggable={false}
-              loading="eager"
-              decoding="async"
-              className="absolute inset-0 w-full h-full object-cover scale-125 blur-2xl opacity-45 dark:opacity-50 saturate-150 pointer-events-none select-none"
-            />
-            <div
-              aria-hidden="true"
-              className="absolute inset-0 bg-white/20 dark:bg-[#060d1f]/38 pointer-events-none"
-            />
-
-            {/* Primary Foreground Image — strict object-contain, zero stretch, zero crop */}
-            <div className="relative z-[1] w-full h-full p-1.5 sm:p-2 flex items-center justify-center">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={src}
-                alt={alt}
-                draggable={false}
-                loading="eager"
-                decoding="async"
-                onError={() => setFailedUrl(src)}
-                className="max-w-full max-h-full w-auto h-auto object-contain rounded-xl shadow-[0_8px_24px_-8px_rgba(6,13,31,0.38)] select-none pointer-events-none"
-              />
-            </div>
-          </>
+          /* Promotional Banner Image — fills 100% width & height, centered, zero side gaps, zero stretch */
+          /* eslint-disable-next-line @next/next/no-img-element */
+          <img
+            src={src}
+            alt={alt}
+            draggable={false}
+            loading="eager"
+            decoding="async"
+            onError={() => setFailedUrl(src)}
+            data-testid="ad-banner-image"
+            className="block w-full h-full min-w-full min-h-full object-cover object-center select-none pointer-events-none"
+          />
         )
       ) : src && failedUrl === src ? (
         <div className="relative z-[1] flex flex-col items-center justify-center gap-1.5 text-slate-600 dark:text-slate-200 p-4 text-center">

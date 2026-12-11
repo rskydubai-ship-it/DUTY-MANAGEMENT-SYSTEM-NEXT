@@ -1088,17 +1088,53 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                 </div>
 
                 <div className="rounded-2xl lg-subpanel p-3 space-y-3">
-                  <AdvertisementMediaFrame
-                    mediaUrl={activePreviewMediaUrl}
-                    mediaType={activePreviewMediaType}
-                    mimeType={activePreviewMimeType}
-                    alt={form.title.trim() || "Advertisement preview"}
-                    variant="stage"
-                    showVideoControls={activePreviewMediaType === "VIDEO"}
-                    videoLoop={activePreviewMediaType === "VIDEO"}
-                    emptyTitle="No image or video selected yet"
-                    emptySubtitle="Auto-detects Images (JPG, JPEG, PNG, WebP) and Videos (MP4, WebM) — zero stretching or cropping"
-                  />
+                  {/* Live Display & Crop Preview matching the Login Advertisement Box */}
+                  <div className="flex items-center justify-between gap-2 px-0.5">
+                    <span className="text-[10px] font-black uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                      {activePreviewMediaType === "VIDEO"
+                        ? "Live Video Frame Preview"
+                        : "Live Login Frame Preview (100% Full-Bleed · Centered)"}
+                    </span>
+                    {activePreviewMediaUrl && (
+                      <button
+                        type="button"
+                        onClick={openDraftPreview}
+                        data-testid="ad-live-check-crop-btn"
+                        className="text-[10px] font-extrabold text-blue-600 dark:text-cyan-300 hover:underline cursor-pointer"
+                      >
+                        Full Preview
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="relative glass-card lg-holographic-rim rounded-[1.5rem] overflow-hidden border border-cyan-400/35 shadow-[0_12px_32px_-14px_rgba(11,22,48,0.28)]">
+                    <AdvertisementMediaFrame
+                      mediaUrl={activePreviewMediaUrl}
+                      mediaType={activePreviewMediaType}
+                      mimeType={activePreviewMimeType}
+                      alt={form.title.trim() || "Advertisement preview"}
+                      variant="stage"
+                      showVideoControls={activePreviewMediaType === "VIDEO"}
+                      videoLoop={activePreviewMediaType === "VIDEO"}
+                      emptyTitle="No image or video selected yet"
+                      emptySubtitle="Auto-detects Images (JPG, JPEG, PNG, WebP) and Videos (MP4, WebM) — banner images fill 100% frame centered"
+                      className="border-0 rounded-none"
+                    />
+                    {(form.title.trim() || form.description.trim()) && (
+                      <div className="px-3.5 py-2 min-h-[2.75rem] bg-white/65 dark:bg-[#071127]/75 backdrop-blur-md border-t border-white/25 flex flex-col justify-center">
+                        {form.title.trim() && (
+                          <div className="text-xs font-black tracking-tight text-slate-900 dark:text-white leading-snug line-clamp-1">
+                            {form.title.trim()}
+                          </div>
+                        )}
+                        {form.description.trim() && (
+                          <div className="text-[10px] text-slate-600 dark:text-slate-300/85 leading-snug mt-0.5 line-clamp-1">
+                            {form.description.trim()}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   {selectedMediaMeta && (
                     <div className="text-[10px] font-mono font-bold text-center text-blue-700 dark:text-cyan-300">
@@ -1109,8 +1145,10 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                       {selectedMediaMeta.width && selectedMediaMeta.height
                         ? `${selectedMediaMeta.width}×${selectedMediaMeta.height} · `
                         : ""}
-                      {formatBytes(selectedMediaMeta.sizeBytes)} · Aspect ratio
-                      preserved
+                      {formatBytes(selectedMediaMeta.sizeBytes)}
+                      {selectedMediaMeta.mediaType === "IMAGE"
+                        ? " · Fills 100% frame (centered cover — inspect crop above before saving)"
+                        : " · Aspect ratio preserved"}
                     </div>
                   )}
 
@@ -1695,7 +1733,8 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
             onClick={() => setPreviewAd(null)}
           >
             <LiquidGlassCard
-              className="lg-modal-enter w-full max-w-lg rounded-[2rem] p-5 sm:p-6 space-y-4"
+              data-testid="ad-preview-modal"
+              className="lg-modal-enter w-full max-w-2xl rounded-[2rem] p-5 sm:p-6 space-y-4"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between gap-2">
@@ -1709,8 +1748,8 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                   </span>
                   <span className="text-xs font-extrabold text-slate-600 dark:text-slate-300 truncate">
                     {previewAd.mediaType === "VIDEO"
-                      ? "Advertisement Video Preview · Plays full video"
-                      : `Advertisement Preview · ${previewAd.displayDurationSeconds}s slide`}
+                      ? "Actual Login Display Preview · Plays full video"
+                      : `Actual Login Display Preview · ${previewAd.displayDurationSeconds}s slide`}
                   </span>
                 </div>
                 <button
@@ -1723,32 +1762,42 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                 </button>
               </div>
 
-              <AdvertisementMediaFrame
-                mediaUrl={previewAd.mediaUrl}
-                mediaType={previewAd.mediaType}
-                mimeType={previewAd.mimeType}
-                alt={previewAd.title}
-                variant="stage"
-                showVideoControls={previewAd.mediaType === "VIDEO"}
-                videoLoop={previewAd.mediaType === "VIDEO"}
-                onMediaClick={
-                  previewAd.mediaType === "IMAGE" && previewAd.destinationUrl
-                    ? () =>
-                        window.open(
-                          previewAd.destinationUrl!,
-                          "_blank",
-                          "noopener,noreferrer"
-                        )
-                    : undefined
-                }
-              />
+              {/* 1:1 Match of the Flipkart-Style Login Advertisement Media Box */}
+              <div className="relative glass-card lg-holographic-rim rounded-[1.5rem] sm:rounded-[1.75rem] overflow-hidden border border-cyan-400/35 shadow-[0_18px_46px_-16px_rgba(11,22,48,0.28)]">
+                <AdvertisementMediaFrame
+                  mediaUrl={previewAd.mediaUrl}
+                  mediaType={previewAd.mediaType}
+                  mimeType={previewAd.mimeType}
+                  alt={previewAd.title}
+                  variant="banner"
+                  showVideoControls={previewAd.mediaType === "VIDEO"}
+                  videoLoop={previewAd.mediaType === "VIDEO"}
+                  onMediaClick={
+                    previewAd.mediaType === "IMAGE" && previewAd.destinationUrl
+                      ? () =>
+                          window.open(
+                            previewAd.destinationUrl!,
+                            "_blank",
+                            "noopener,noreferrer"
+                          )
+                      : undefined
+                  }
+                  className="border-0 rounded-none"
+                />
 
-              <div className="space-y-1.5">
-                <h4 className="text-base font-black">{previewAd.title}</h4>
-                {previewAd.description && (
-                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    {previewAd.description}
-                  </p>
+                {(previewAd.title || previewAd.description) && (
+                  <div className="px-4 py-2.5 min-h-[3rem] bg-white/65 dark:bg-[#071127]/75 backdrop-blur-md border-t border-white/25 flex flex-col justify-center">
+                    {previewAd.title && (
+                      <h4 className="text-xs sm:text-sm font-black tracking-tight text-slate-900 dark:text-white leading-snug line-clamp-1">
+                        {previewAd.title}
+                      </h4>
+                    )}
+                    {previewAd.description && (
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300/85 leading-snug mt-0.5 line-clamp-1">
+                        {previewAd.description}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -1758,6 +1807,11 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                   {formatIstDateHuman(previewAd.lastActiveDate)} (Expires{" "}
                   {formatIstDateHuman(previewAd.expiryDate)} 12:00 AM IST)
                 </span>
+                {previewAd.mediaType === "IMAGE" && (
+                  <span className="text-[10px] font-bold text-blue-700 dark:text-cyan-300">
+                    Full-bleed centered cover · Check cropping before saving
+                  </span>
+                )}
               </div>
             </LiquidGlassCard>
           </div>,
