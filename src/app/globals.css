@@ -566,6 +566,53 @@ body {
   }
 }
 
+/* Login Screen Advertisement Popup Slide-Down / Slide-Up & Per-Slide Timer */
+.lg-ad-slide-down {
+  animation: lg-ad-enter-down 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.lg-ad-slide-up {
+  animation: lg-ad-exit-up 320ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.lg-ad-timer-bar {
+  transform-origin: left center;
+  animation-name: lg-ad-progress-fill;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+@keyframes lg-ad-enter-down {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -28px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes lg-ad-exit-up {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -28px, 0) scale(0.97);
+  }
+}
+
+@keyframes lg-ad-progress-fill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
 /* Fallback when backdrop-filter is unsupported (older Android WebViews) */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .glass-card,
@@ -583,7 +630,9 @@ body {
   .lg-page-enter,
   .lg-modal-enter,
   .lg-fab-menu-enter,
-  .lg-check-ring {
+  .lg-check-ring,
+  .lg-ad-slide-down,
+  .lg-ad-slide-up {
     animation: none !important;
   }
   .lg-check-circle,

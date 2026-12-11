@@ -41,6 +41,12 @@ import LiquidGlassCard from "./LiquidGlassCard";
 import type { CalendarAttendanceItem } from "./AttendanceCalendar";
 import type { SafetyPassData } from "./SafetyPassModal";
 import type { AdminDashboardPayload } from "./AdminConsole";
+import {
+  AD_DEFAULT_PLAYBACK_MODE,
+  normalizeAdvertisementPlaybackMode,
+  type AdvertisementPlaybackMode,
+  type PublicAdvertisementItem,
+} from "@/lib/advertisements";
 import PasswordInput from "./PasswordInput";
 
 // Lazy-load heavy non-initial views & modals so Login / Landing loads minimal JS
@@ -60,6 +66,13 @@ const AttendanceCalendar = dynamic(() => import("./AttendanceCalendar"), {
 const SafetyPassModal = dynamic(() => import("./SafetyPassModal"), {
   ssr: false,
 });
+
+const LoginAdvertisementCarousel = dynamic(
+  () => import("./LoginAdvertisementCarousel"),
+  {
+    ssr: false,
+  }
+);
 
 const SalarySlipScreen = dynamic(() => import("./SalarySlipScreen"), {
   ssr: false,
@@ -216,8 +229,16 @@ export default function DutyManagementSystem() {
 
   // Session state
   const [session, setSession] = useState<AuthSession | null>(null);
+  const [authResolved, setAuthResolved] = useState(false);
   const [adminData, setAdminData] = useState<AdminDashboardPayload | null>(null);
   const [adminLoading, setAdminLoading] = useState(false);
+
+  // Login Screen Advertisement Carousel state (loaded once per unauthenticated session)
+  const [loginAds, setLoginAds] = useState<PublicAdvertisementItem[]>([]);
+  const [loginAdsPlaybackMode, setLoginAdsPlaybackMode] =
+    useState<AdvertisementPlaybackMode>(AD_DEFAULT_PLAYBACK_MODE);
+  const [adsDismissed, setAdsDismissed] = useState(false);
+  const loginAdsLoadedRef = useRef(false);
 
   // Employee Portal / Personal Dashboard state
   const now = new Date();
@@ -596,8 +617,54 @@ export default function DutyManagementSystem() {
       }
     } catch {
       // offline or DB not yet ready
+    } finally {
+      setAuthResolved(true);
     }
   }, []);
+
+  // Load active Login Screen advertisements ONCE per unauthenticated session
+  useEffect(() => {
+    const isLoginSurface =
+      screen === "LANDING" ||
+      screen === "EMPLOYEE_LOGIN" ||
+      screen === "ADMIN_LOGIN";
+
+    if (
+      !authResolved ||
+      session ||
+      !isLoginSurface ||
+      adsDismissed ||
+      loginAdsLoadedRef.current
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    loginAdsLoadedRef.current = true;
+
+    fetch("/api/advertisements", {
+      signal: controller.signal,
+      cache: "no-store",
+    })
+      .then((res) => (res.ok ? res.json() : { advertisements: [] }))
+      .then((json) => {
+        if (!controller.signal.aborted && Array.isArray(json.advertisements)) {
+          setLoginAds(json.advertisements);
+          setLoginAdsPlaybackMode(
+            normalizeAdvertisementPlaybackMode(json.playbackMode)
+          );
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          loginAdsLoadedRef.current = false;
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [authResolved, session, screen, adsDismissed]);
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -793,6 +860,9 @@ export default function DutyManagementSystem() {
     setSession(null);
     setAdminData(null);
     adminDataLoadedRef.current = false;
+    loginAdsLoadedRef.current = false;
+    setAdsDismissed(false);
+    setLoginAds([]);
     invalidatePortalCache();
     setPortalData(null);
     setScreen("LANDING");
@@ -1533,8 +1603,33 @@ export default function DutyManagementSystem() {
         {/* 1. LANDING PAGE (3D Liquid Glass Spatial Hub — 4 Cards Visible)   */}
         {/* ----------------------------------------------------------------- */}
         {screen === "LANDING" && (
-          <div className="lg-page-enter min-h-[calc(100dvh-120px)] flex flex-col justify-center max-w-2xl mx-auto py-1 sm:py-4">
-            <div className="text-center space-y-2.5 mb-5 sm:mb-7">
+          <div
+            className={`lg-page-enter max-w-2xl mx-auto py-1 sm:py-3 ${
+              !session && !adsDismissed && loginAds.length > 0
+                ? "space-y-3"
+                : "min-h-[calc(100dvh-120px)] flex flex-col justify-center sm:py-4"
+            }`}
+          >
+            {/* Flipkart-Style Large Advertisement Media Box (Duty Punch stays visible below) */}
+            {authResolved &&
+              !session &&
+              !adsDismissed &&
+              loginAds.length > 0 && (
+                <LoginAdvertisementCarousel
+                  ads={loginAds}
+                  playbackMode={loginAdsPlaybackMode}
+                  onDismiss={() => setAdsDismissed(true)}
+                  maxWidthClass="max-w-2xl"
+                />
+              )}
+
+            <div
+              className={`text-center ${
+                !session && !adsDismissed && loginAds.length > 0
+                  ? "space-y-1 mb-3"
+                  : "space-y-2.5 mb-5 sm:mb-7"
+              }`}
+            >
               <span className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-[11px] font-bold glass-card text-blue-700 dark:text-cyan-300 border border-cyan-400/35">
                 <Clock className="w-3.5 h-3.5 text-cyan-500 dark:text-cyan-300" />
                 <span>IST Synchronized · Enterprise Spatial Portal</span>
@@ -2114,6 +2209,18 @@ export default function DutyManagementSystem() {
               <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
             </button>
 
+            {authResolved &&
+              !session &&
+              !adsDismissed &&
+              loginAds.length > 0 && (
+                <LoginAdvertisementCarousel
+                  ads={loginAds}
+                  playbackMode={loginAdsPlaybackMode}
+                  onDismiss={() => setAdsDismissed(true)}
+                  maxWidthClass="max-w-md"
+                />
+              )}
+
             <LiquidGlassCard className="rounded-[2rem] p-6 sm:p-7 space-y-5">
               <div className="flex items-center gap-3.5">
                 <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-violet-600 via-indigo-500 to-blue-500 text-white flex items-center justify-center shadow-lg border border-white/30">
@@ -2257,6 +2364,18 @@ export default function DutyManagementSystem() {
             >
               <ArrowLeft className="w-3.5 h-3.5" /> Back to Home
             </button>
+
+            {authResolved &&
+              !session &&
+              !adsDismissed &&
+              loginAds.length > 0 && (
+                <LoginAdvertisementCarousel
+                  ads={loginAds}
+                  playbackMode={loginAdsPlaybackMode}
+                  onDismiss={() => setAdsDismissed(true)}
+                  maxWidthClass="max-w-md"
+                />
+              )}
 
             <LiquidGlassCard className="rounded-[2rem] p-6 sm:p-7 space-y-5">
               <div className="flex items-center gap-3.5">

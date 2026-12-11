@@ -23,6 +23,7 @@ import {
   Clock,
   Award,
   CalendarClock,
+  Megaphone,
 } from "lucide-react";
 import type { SafetyPassData } from "./SafetyPassModal";
 import LiquidGlassCard from "./LiquidGlassCard";
@@ -55,6 +56,15 @@ const AdminDutyCalendarSection = dynamic(
     ),
   }
 );
+
+const AdminAdsSection = dynamic(() => import("./AdminAdsSection"), {
+  ssr: false,
+  loading: () => (
+    <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+      Loading Advertisement Manager...
+    </LiquidGlassCard>
+  ),
+});
 
 export interface AdminEmployee {
   id: number;
@@ -137,7 +147,8 @@ type AdminTab =
   | "APPROVALS"
   | "EMPLOYEES"
   | "SALARY_MODIFICATION"
-  | "DUTY_PUNCH_MODIFICATION";
+  | "DUTY_PUNCH_MODIFICATION"
+  | "ADS";
 
 type OverviewBoxKey =
   | "PENDING_REGISTRATION"
@@ -527,6 +538,11 @@ export default function AdminConsole({
       id: "DUTY_PUNCH_MODIFICATION",
       label: "DUTY PUNCH MODIFICATION",
       icon: CalendarClock,
+    },
+    {
+      id: "ADS",
+      label: "ADS",
+      icon: Megaphone,
     },
   ];
 
@@ -1618,6 +1634,11 @@ export default function AdminConsole({
           onDataChanged={onRefresh}
         />
       )}
+
+      {/* ================================================================= */}
+      {/* TAB 6: ADS (LOGIN SCREEN ADVERTISEMENT MANAGER)                   */}
+      {/* ================================================================= */}
+      {tab === "ADS" && <AdminAdsSection onNotice={onNotice} />}
 
       {/* EDIT EMPLOYEE LIQUID GLASS MODAL */}
       {editingEmp && (

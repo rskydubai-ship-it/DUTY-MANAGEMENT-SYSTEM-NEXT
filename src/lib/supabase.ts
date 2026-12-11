@@ -5,9 +5,15 @@ import {
   type SafetyPassExtension,
   type SafetyPassMimeType,
 } from "./safety-pass-validation";
+import type {
+  AdvertisementExtension,
+  AdvertisementMimeType,
+} from "./advertisements";
 
 export const SAFETY_PASS_BUCKET = "safety-passes" as const;
 export const SAFETY_PASS_SIGNED_URL_TTL_SECONDS = 120; // Short-lived 2-minute signed URL
+export const ADVERTISEMENTS_BUCKET = "advertisements" as const;
+export const ADVERTISEMENTS_SIGNED_URL_TTL_SECONDS = 900; // 15-minute signed URL for active login ads
 
 /**
  * Server-only Supabase client using the Service Role key for private Storage
@@ -208,6 +214,211 @@ export async function deleteSafetyPassFromPrivateStorage(
   if (error) {
     console.warn(
       `[Supabase Storage] Cleanup skipped (${bucket}/${storagePath}):`,
+      error.message
+    );
+  }
+}
+
+/**
+ * Builds a collision-free versioned storage path for an advertisement image
+ * inside the private `advertisements` bucket.
+ */
+export function buildAdvertisementStoragePath(
+  ext: AdvertisementExtension
+): string {
+  const stamp = `${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
+  return `campaigns/ad-${stamp}.${ext}`;
+}
+
+/**
+ * Uploads a validated advertisement image directly to the private `advertisements`
+ * Supabase Storage bucket using the server-only Service Role key.
+ */
+export async function uploadAdvertisementImageToPrivateStorage(params: {
+  bytes: Uint8Array;
+  mimeType: AdvertisementMimeType;
+  ext: AdvertisementExtension;
+}): Promise<{
+  bucket: string;
+  path: string;
+  mimeType: AdvertisementMimeType;
+  sizeBytes: number;
+}> {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    throw new Error(
+      "Supabase private Storage is not configured (NEXT_PUBLIC_SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing)."
+    );
+  }
+
+  const storagePath = buildAdvertisementStoragePath(params.ext);
+  const buffer = Buffer.from(
+    params.bytes.buffer,
+    params.bytes.byteOffset,
+    params.bytes.byteLength
+  );
+
+  const { error } = await client.storage
+    .from(ADVERTISEMENTS_BUCKET)
+    .upload(storagePath, buffer, {
+      contentType: params.mimeType,
+      cacheControl: "3600",
+      upsert: false,
+    });
+
+  if (error) {
+    throw new Error(`Advertisement Storage upload failed: ${error.message}`);
+  }
+
+  return {
+    bucket: ADVERTISEMENTS_BUCKET,
+    path: storagePath,
+    mimeType: params.mimeType,
+    sizeBytes: buffer.length,
+  };
+}
+
+/**
+ * Mints a signed URL for viewing a stored advertisement image without exposing
+ * service credentials or making the Storage bucket public.
+ */
+export async function createAdvertisementSignedUrl(
+  storagePath: string,
+  bucket: string = ADVERTISEMENTS_BUCKET,
+  expiresInSeconds: number = ADVERTISEMENTS_SIGNED_URL_TTL_SECONDS
+): Promise<string | null> {
+  const client = getSupabaseAdminClient();
+  if (!client || !storagePath) return null;
+
+  const { data, error } = await client.storage
+    .from(bucket || ADVERTISEMENTS_BUCKET)
+    .createSignedUrl(storagePath, expiresInSeconds);
+
+  if (error || !data?.signedUrl) {
+    console.error(
+      `[Supabase Storage] Advertisement signed URL failed (${bucket}/${storagePath}):`,
+      error?.message || "No signed URL returned"
+    );
+    return null;
+  }
+
+  return data.signedUrl;
+}
+
+/**
+ * Mints a signed single-use upload URL for direct browser-to-Supabase upload
+ * into the private `advertisements` bucket (allows videos up to 25 MB without
+ * hitting Vercel's 4.5 MB serverless body limit, while keeping the bucket private
+ * and never exposing SUPABASE_SERVICE_ROLE_KEY to the browser).
+ */
+export async function createAdvertisementSignedUploadUrl(
+  ext: AdvertisementExtension
+): Promise<{
+  bucket: string;
+  path: string;
+  signedUrl: string;
+  token: string;
+}> {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    throw new Error(
+      "Supabase private Storage is not configured (NEXT_PUBLIC_SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing)."
+    );
+  }
+
+  const storagePath = buildAdvertisementStoragePath(ext);
+  const { data, error } = await client.storage
+    .from(ADVERTISEMENTS_BUCKET)
+    .createSignedUploadUrl(storagePath);
+
+  if (error || !data?.signedUrl) {
+    throw new Error(
+      `Failed to prepare secure upload URL: ${error?.message || "Unknown error"}`
+    );
+  }
+
+  return {
+    bucket: ADVERTISEMENTS_BUCKET,
+    path: data.path || storagePath,
+    signedUrl: data.signedUrl,
+    token: data.token,
+  };
+}
+
+/**
+ * Inspects an already-uploaded object in the private `advertisements` bucket
+ * using a bounded HTTP Range fetch (first 64 KB for videos, or full object for images <= 5 MB)
+ * so the server can cryptographically verify real binary signatures & exact byte size
+ * before committing any database row.
+ */
+export async function fetchStoredAdvertisementMediaForVerification(params: {
+  storagePath: string;
+  bucket?: string;
+  rangeMaxBytes?: number;
+}): Promise<{
+  bytes: Uint8Array;
+  totalSizeBytes: number;
+  contentType: string;
+}> {
+  const bucket = params.bucket || ADVERTISEMENTS_BUCKET;
+  const signedUrl = await createAdvertisementSignedUrl(
+    params.storagePath,
+    bucket,
+    120
+  );
+  if (!signedUrl) {
+    throw new Error("Uploaded advertisement media could not be located in private Storage.");
+  }
+
+  const headers: Record<string, string> = {};
+  if (params.rangeMaxBytes && params.rangeMaxBytes > 0) {
+    headers.Range = `bytes=0-${params.rangeMaxBytes - 1}`;
+  }
+
+  const res = await fetch(signedUrl, { headers, cache: "no-store" });
+  if (!res.ok && res.status !== 206) {
+    throw new Error(
+      `Uploaded advertisement media verification failed (HTTP ${res.status}).`
+    );
+  }
+
+  const buf = new Uint8Array(await res.arrayBuffer());
+  let totalSizeBytes = buf.length;
+  const contentRange = res.headers.get("content-range") || "";
+  const rangeMatch = contentRange.match(/\/(\d+)$/);
+  if (rangeMatch) {
+    totalSizeBytes = Number(rangeMatch[1]);
+  } else {
+    const cl = Number(res.headers.get("content-length") || 0);
+    if (Number.isFinite(cl) && cl > 0) {
+      totalSizeBytes = cl;
+    }
+  }
+
+  return {
+    bytes: buf,
+    totalSizeBytes,
+    contentType: res.headers.get("content-type") || "",
+  };
+}
+
+/**
+ * Best-effort deletion of a replaced or deleted advertisement Storage object.
+ */
+export async function deleteAdvertisementFromPrivateStorage(
+  storagePath: string,
+  bucket: string = ADVERTISEMENTS_BUCKET
+): Promise<void> {
+  const client = getSupabaseAdminClient();
+  if (!client || !storagePath) return;
+
+  const { error } = await client.storage
+    .from(bucket || ADVERTISEMENTS_BUCKET)
+    .remove([storagePath]);
+
+  if (error) {
+    console.warn(
+      `[Supabase Storage] Advertisement cleanup skipped (${bucket}/${storagePath}):`,
       error.message
     );
   }
