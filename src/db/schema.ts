@@ -652,3 +652,50 @@ export const apiRateLimits = pgTable(
     ),
   ]
 );
+
+// 20. Advertisements (Admin-Managed Login Screen Sliding Carousel Campaigns)
+export const advertisements = pgTable(
+  "advertisements",
+  {
+    id: serial("id").primaryKey(),
+    title: text("title").notNull(),
+    description: text("description").notNull().default(""),
+    storageBucket: text("storage_bucket").notNull().default("advertisements"),
+    storagePath: text("storage_path").notNull(),
+    mimeType: text("mime_type").notNull(),
+    fileSizeBytes: integer("file_size_bytes").notNull(),
+    originalFilename: text("original_filename"),
+    imageWidth: integer("image_width"),
+    imageHeight: integer("image_height"),
+    destinationUrl: text("destination_url"),
+    displayDurationSeconds: integer("display_duration_seconds")
+      .notNull()
+      .default(2),
+    campaignStartDate: text("campaign_start_date").notNull(), // YYYY-MM-DD (Asia/Kolkata)
+    campaignDurationDays: integer("campaign_duration_days")
+      .notNull()
+      .default(7),
+    expiryDate: text("expiry_date").notNull(), // YYYY-MM-DD (Asia/Kolkata, exclusive midnight boundary)
+    expiryAt: timestamp("expiry_at", { withTimezone: true }).notNull(),
+    displayOrder: integer("display_order").notNull().default(1),
+    isActive: boolean("is_active").notNull().default(true),
+    createdBy: text("created_by").notNull(),
+    updatedBy: text("updated_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index("advertisements_active_schedule_idx").on(
+      table.isActive,
+      table.campaignStartDate,
+      table.expiryDate,
+      table.displayOrder,
+      table.id
+    ),
+    index("advertisements_order_idx").on(table.displayOrder, table.id),
+  ]
+);
