@@ -4,10 +4,13 @@ import { db } from "@/db";
 import { advertisements, auditLogs } from "@/db/schema";
 import {
   AD_DEFAULT_DISPLAY_DURATION_SECONDS,
+  AD_DEFAULT_PLAYBACK_MODE,
   buildIstMidnightDate,
   computeCampaignSchedule,
   getTodayIstDateString,
+  isValidAdvertisementPlaybackMode,
   isValidIstDateString,
+  normalizeAdvertisementPlaybackMode,
   validateAdvertisementImageBytes,
   validateCampaignDurationDays,
   validateDestinationUrl,
@@ -16,7 +19,9 @@ import {
 } from "@/lib/advertisements";
 import {
   extractSafeAdDbError,
+  getAdvertisementPlaybackMode,
   hasAdvertisementsTable,
+  saveAdvertisementPlaybackMode,
 } from "@/lib/advertisements-db";
 import {
   getNowIST,
@@ -137,6 +142,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(
         {
           advertisements: [],
+          playbackMode: AD_DEFAULT_PLAYBACK_MODE,
           counts: { total: 0, active: 0, scheduled: 0, expired: 0, inactive: 0 },
           todayIst,
           migration0008Applied: false,
@@ -147,10 +153,13 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const rows = await db
-      .select()
-      .from(advertisements)
-      .orderBy(asc(advertisements.displayOrder), asc(advertisements.id));
+    const [rows, playbackMode] = await Promise.all([
+      db
+        .select()
+        .from(advertisements)
+        .orderBy(asc(advertisements.displayOrder), asc(advertisements.id)),
+      getAdvertisementPlaybackMode(),
+    ]);
 
     const items = await Promise.all(
       rows.map((r) => serializeAdminAdRow(r, todayIst))
@@ -167,6 +176,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         advertisements: items,
+        playbackMode,
         counts,
         todayIst,
         migration0008Applied: true,
@@ -430,6 +440,44 @@ export async function PATCH(req: NextRequest) {
     try {
       const body = await req.json();
       const action = String(body.action || "").toUpperCase();
+
+      if (action === "UPDATE_PLAYBACK_MODE") {
+        if (!isValidAdvertisementPlaybackMode(body.playbackMode)) {
+          return NextResponse.json(
+            {
+              error:
+                "Invalid Advertisement Playback Mode. Allowed values are LOOP or NO_LOOP.",
+            },
+            { status: 400 }
+          );
+        }
+        const previousMode = await getAdvertisementPlaybackMode();
+        const nextMode = normalizeAdvertisementPlaybackMode(body.playbackMode);
+        const savedMode = await saveAdvertisementPlaybackMode(
+          nextMode,
+          admin.identifier
+        );
+
+        await db.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: admin.identifier,
+          actionType: "ADVERTISEMENT_PLAYBACK_MODE_UPDATED",
+          targetEntity: "advertisement_settings",
+          targetIdentifier: "1",
+          beforeSnapshot: JSON.stringify({ playbackMode: previousMode }),
+          afterSnapshot: JSON.stringify({ playbackMode: savedMode }),
+          timestampIst: nowIst.isoIst,
+        });
+
+        return NextResponse.json({
+          success: true,
+          playbackMode: savedMode,
+          message:
+            savedMode === "LOOP"
+              ? "Advertisement Playback Mode saved: LOOP (repeats continuously until manually closed)."
+              : "Advertisement Playback Mode saved: NO LOOP (plays once and auto-closes after final ad).",
+        });
+      }
 
       if (action === "TOGGLE_ACTIVE") {
         const id = parsePositiveInt(body.id);

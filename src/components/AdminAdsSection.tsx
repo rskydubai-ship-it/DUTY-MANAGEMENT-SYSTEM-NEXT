@@ -15,7 +15,6 @@ import {
   CheckCircle2,
   Clock,
   Edit3,
-  ExternalLink,
   Eye,
   Link2,
   Loader2,
@@ -24,6 +23,7 @@ import {
   PlayCircle,
   Plus,
   RefreshCw,
+  Repeat,
   ShieldAlert,
   Sparkles,
   Trash2,
@@ -35,6 +35,7 @@ import AdvertisementMediaFrame from "@/components/AdvertisementMediaFrame";
 import {
   AD_DEFAULT_CAMPAIGN_DURATION_DAYS,
   AD_DEFAULT_DISPLAY_DURATION_SECONDS,
+  AD_DEFAULT_PLAYBACK_MODE,
   AD_DISPLAY_DURATION_PRESETS,
   AD_MAX_CAMPAIGN_DURATION_DAYS,
   AD_MAX_DISPLAY_DURATION_SECONDS,
@@ -43,9 +44,11 @@ import {
   computeCampaignSchedule,
   formatIstDateHuman,
   getTodayIstDateString,
+  normalizeAdvertisementPlaybackMode,
   validateAdvertisementImageBytes,
   type AdminAdvertisementItem,
   type AdvertisementCampaignStatus,
+  type AdvertisementPlaybackMode,
 } from "@/lib/advertisements";
 
 interface AdminAdsSectionProps {
@@ -129,6 +132,11 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   const [statusFilter, setStatusFilter] = useState<
     "ALL" | AdvertisementCampaignStatus
   >("ALL");
+  const [savedPlaybackMode, setSavedPlaybackMode] =
+    useState<AdvertisementPlaybackMode>(AD_DEFAULT_PLAYBACK_MODE);
+  const [playbackModeDraft, setPlaybackModeDraft] =
+    useState<AdvertisementPlaybackMode>(AD_DEFAULT_PLAYBACK_MODE);
+  const [savingPlaybackMode, setSavingPlaybackMode] = useState(false);
 
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState<AdFormState>(() =>
@@ -178,6 +186,11 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
       }
       setAds(json.advertisements || []);
       if (json.todayIst) setTodayIst(json.todayIst);
+      if (json.playbackMode) {
+        const mode = normalizeAdvertisementPlaybackMode(json.playbackMode);
+        setSavedPlaybackMode(mode);
+        setPlaybackModeDraft(mode);
+      }
       setMigration0008Applied(json.migration0008Applied !== false);
       setStorageConfigured(json.storageConfigured !== false);
     } catch {
@@ -370,6 +383,41 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
       setFormError("Network error while saving advertisement.");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSavePlaybackMode = async () => {
+    setSavingPlaybackMode(true);
+    try {
+      const res = await fetch("/api/admin/advertisements", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "UPDATE_PLAYBACK_MODE",
+          playbackMode: playbackModeDraft,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onNotice("error", json.error || "Unable to save playback mode.");
+        return;
+      }
+      const saved = normalizeAdvertisementPlaybackMode(
+        json.playbackMode ?? playbackModeDraft
+      );
+      setSavedPlaybackMode(saved);
+      setPlaybackModeDraft(saved);
+      onNotice(
+        "success",
+        json.message ||
+          `Advertisement Playback Mode saved (${
+            saved === "LOOP" ? "LOOP" : "NO LOOP"
+          }).`
+      );
+    } catch {
+      onNotice("error", "Network error saving Advertisement Playback Mode.");
+    } finally {
+      setSavingPlaybackMode(false);
     }
   };
 
@@ -639,6 +687,114 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
               </button>
             );
           })}
+        </div>
+
+        {/* Advertisement Playback Mode Setting (LOOP / NO LOOP) */}
+        <div className="p-4 rounded-2xl lg-subpanel border border-violet-400/30 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs sm:text-sm font-black flex items-center gap-1.5 text-slate-900 dark:text-white">
+                <Repeat className="w-4 h-4 text-violet-500 dark:text-cyan-300" />
+                <span>Advertisement Playback Mode</span>
+              </h4>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300/80 mt-0.5">
+                Controls whether the full-screen Login Carousel repeats
+                indefinitely or auto-closes after playing all active ads once.
+              </p>
+            </div>
+            <span
+              data-testid="ad-playback-mode-saved"
+              className={`px-2.5 py-1 rounded-full text-[10px] font-black border uppercase tracking-wide ${
+                savedPlaybackMode === "LOOP"
+                  ? "bg-violet-500/18 border-violet-400/50 text-violet-800 dark:text-violet-200"
+                  : "bg-cyan-500/18 border-cyan-400/50 text-blue-800 dark:text-cyan-200"
+              }`}
+            >
+              Active Mode: {savedPlaybackMode === "LOOP" ? "LOOP" : "NO LOOP"}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              data-testid="ad-mode-no-loop"
+              disabled={savingPlaybackMode || !migration0008Applied}
+              onClick={() => setPlaybackModeDraft("NO_LOOP")}
+              className={`p-3 rounded-2xl text-left transition cursor-pointer border disabled:opacity-50 ${
+                playbackModeDraft === "NO_LOOP"
+                  ? "bg-cyan-500/16 border-cyan-400/70 ring-2 ring-cyan-400/60 shadow"
+                  : "lg-btn-glass border-white/25"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-black text-slate-900 dark:text-white">
+                  NO LOOP (Default)
+                </span>
+                {playbackModeDraft === "NO_LOOP" && (
+                  <CheckCircle2 className="w-4 h-4 text-cyan-500 shrink-0" />
+                )}
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300/85 mt-1">
+                Play all active advertisements once in order, then automatically
+                close after the final ad finishes.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              data-testid="ad-mode-loop"
+              disabled={savingPlaybackMode || !migration0008Applied}
+              onClick={() => setPlaybackModeDraft("LOOP")}
+              className={`p-3 rounded-2xl text-left transition cursor-pointer border disabled:opacity-50 ${
+                playbackModeDraft === "LOOP"
+                  ? "bg-violet-500/16 border-violet-400/70 ring-2 ring-violet-400/60 shadow"
+                  : "lg-btn-glass border-white/25"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-black text-slate-900 dark:text-white">
+                  LOOP
+                </span>
+                {playbackModeDraft === "LOOP" && (
+                  <CheckCircle2 className="w-4 h-4 text-violet-500 dark:text-violet-300 shrink-0" />
+                )}
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300/85 mt-1">
+                Slide smoothly back to the first advertisement after the last
+                one and repeat continuously until manually closed.
+              </p>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Applies to desktop &amp; mobile without changing slide durations
+              or campaign expiry dates.
+            </span>
+            <button
+              type="button"
+              data-testid="ad-mode-save"
+              disabled={
+                savingPlaybackMode ||
+                !migration0008Applied ||
+                playbackModeDraft === savedPlaybackMode
+              }
+              onClick={() => void handleSavePlaybackMode()}
+              className="px-4 py-2 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              {savingPlaybackMode ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Saving...</span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Save Playback Mode</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </LiquidGlassCard>
 
@@ -1146,15 +1302,13 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                       </span>
 
                       {ad.destinationUrl && (
-                        <a
-                          href={ad.destinationUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl lg-btn-glass text-blue-700 dark:text-cyan-300 font-bold hover:underline"
+                        <span
+                          title={ad.destinationUrl}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-blue-500/10 border border-blue-400/25 text-blue-700 dark:text-cyan-300 font-bold"
                         >
-                          <ExternalLink className="w-3 h-3" />
-                          <span>Link</span>
-                        </a>
+                          <Link2 className="w-3 h-3" />
+                          <span>URL Configured</span>
+                        </span>
                       )}
 
                       <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
@@ -1290,6 +1444,16 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                 imageUrl={previewAd.imageUrl}
                 alt={previewAd.title}
                 variant="stage"
+                onMediaClick={
+                  previewAd.destinationUrl
+                    ? () =>
+                        window.open(
+                          previewAd.destinationUrl!,
+                          "_blank",
+                          "noopener,noreferrer"
+                        )
+                    : undefined
+                }
               />
 
               <div className="space-y-1.5">
@@ -1307,17 +1471,6 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                   {formatIstDateHuman(previewAd.lastActiveDate)} (Expires{" "}
                   {formatIstDateHuman(previewAd.expiryDate)} 12:00 AM IST)
                 </span>
-                {previewAd.destinationUrl && (
-                  <a
-                    href={previewAd.destinationUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold"
-                  >
-                    <span>Open Link</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                )}
               </div>
             </LiquidGlassCard>
           </div>,

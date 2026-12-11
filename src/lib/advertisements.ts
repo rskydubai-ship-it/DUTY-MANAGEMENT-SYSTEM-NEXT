@@ -27,6 +27,29 @@ export type AdvertisementCampaignStatus =
   | "SCHEDULED"
   | "EXPIRED"
   | "INACTIVE";
+export type AdvertisementPlaybackMode = "LOOP" | "NO_LOOP";
+
+export const AD_DEFAULT_PLAYBACK_MODE: AdvertisementPlaybackMode = "NO_LOOP";
+
+export function normalizeAdvertisementPlaybackMode(
+  raw: unknown
+): AdvertisementPlaybackMode {
+  const normalized = String(raw ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+  return normalized === "LOOP" ? "LOOP" : "NO_LOOP";
+}
+
+export function isValidAdvertisementPlaybackMode(
+  raw: unknown
+): raw is AdvertisementPlaybackMode {
+  const normalized = String(raw ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+  return normalized === "LOOP" || normalized === "NO_LOOP";
+}
 
 export interface AdvertisementImageValidationResult {
   valid: boolean;

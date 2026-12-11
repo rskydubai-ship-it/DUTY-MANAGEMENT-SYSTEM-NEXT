@@ -699,3 +699,13 @@ export const advertisements = pgTable(
     index("advertisements_order_idx").on(table.displayOrder, table.id),
   ]
 );
+
+// 21. AdvertisementSettings (Singleton Global Playback Mode: LOOP | NO_LOOP)
+export const advertisementSettings = pgTable("advertisement_settings", {
+  id: integer("id").primaryKey(),
+  playbackMode: text("playback_mode").notNull().default("NO_LOOP"), // LOOP | NO_LOOP
+  updatedBy: text("updated_by").notNull().default("SYSTEM"),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+});

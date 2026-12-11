@@ -80,4 +80,24 @@ ON CONFLICT (id) DO UPDATE SET
   file_size_limit = EXCLUDED.file_size_limit,
   allowed_mime_types = EXCLUDED.allowed_mime_types;
 
+-- Global Advertisement Playback Mode setting (singleton row id = 1, defaults to NO_LOOP)
+CREATE TABLE IF NOT EXISTS public.advertisement_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  playback_mode TEXT NOT NULL DEFAULT 'NO_LOOP',
+  updated_by TEXT NOT NULL DEFAULT 'SYSTEM',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT advertisement_settings_playback_mode_chk
+    CHECK (playback_mode IN ('LOOP', 'NO_LOOP'))
+);
+
+INSERT INTO public.advertisement_settings (id, playback_mode, updated_by)
+VALUES (1, 'NO_LOOP', 'SYSTEM')
+ON CONFLICT (id) DO NOTHING;
+
+ALTER TABLE public.advertisement_settings ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE public.advertisement_settings FROM PUBLIC;
+REVOKE ALL ON TABLE public.advertisement_settings FROM anon;
+REVOKE ALL ON TABLE public.advertisement_settings FROM authenticated;
+
 COMMIT;

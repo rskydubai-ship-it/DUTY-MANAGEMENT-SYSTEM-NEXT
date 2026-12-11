@@ -3,11 +3,15 @@ import { and, asc, eq, gt, lte } from "drizzle-orm";
 import { db } from "@/db";
 import { advertisements } from "@/db/schema";
 import {
+  AD_DEFAULT_PLAYBACK_MODE,
   computeCampaignSchedule,
   getTodayIstDateString,
   type PublicAdvertisementItem,
 } from "@/lib/advertisements";
-import { hasAdvertisementsTable } from "@/lib/advertisements-db";
+import {
+  getAdvertisementPlaybackMode,
+  hasAdvertisementsTable,
+} from "@/lib/advertisements-db";
 import {
   ADVERTISEMENTS_BUCKET,
   ADVERTISEMENTS_SIGNED_URL_TTL_SECONDS,
@@ -36,6 +40,7 @@ export async function GET() {
       return NextResponse.json(
         {
           advertisements: [],
+          playbackMode: AD_DEFAULT_PLAYBACK_MODE,
           serverDateIst: todayIst,
         },
         { headers: { "Cache-Control": "no-store" } }
@@ -43,18 +48,21 @@ export async function GET() {
     }
 
     const now = new Date();
-    const rows = await db
-      .select()
-      .from(advertisements)
-      .where(
-        and(
-          eq(advertisements.isActive, true),
-          lte(advertisements.campaignStartDate, todayIst),
-          gt(advertisements.expiryDate, todayIst),
-          gt(advertisements.expiryAt, now)
+    const [rows, playbackMode] = await Promise.all([
+      db
+        .select()
+        .from(advertisements)
+        .where(
+          and(
+            eq(advertisements.isActive, true),
+            lte(advertisements.campaignStartDate, todayIst),
+            gt(advertisements.expiryDate, todayIst),
+            gt(advertisements.expiryAt, now)
+          )
         )
-      )
-      .orderBy(asc(advertisements.displayOrder), asc(advertisements.id));
+        .orderBy(asc(advertisements.displayOrder), asc(advertisements.id)),
+      getAdvertisementPlaybackMode(),
+    ]);
 
     const resolved = await Promise.all(
       rows.map(async (row): Promise<PublicAdvertisementItem | null> => {
@@ -105,6 +113,7 @@ export async function GET() {
     return NextResponse.json(
       {
         advertisements: activeAds,
+        playbackMode,
         serverDateIst: todayIst,
       },
       { headers: { "Cache-Control": "no-store" } }
@@ -114,6 +123,7 @@ export async function GET() {
     return NextResponse.json(
       {
         advertisements: [],
+        playbackMode: AD_DEFAULT_PLAYBACK_MODE,
         serverDateIst: getTodayIstDateString(),
       },
       { headers: { "Cache-Control": "no-store" } }
