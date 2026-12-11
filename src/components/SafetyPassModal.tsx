@@ -9,6 +9,8 @@ import {
   RotateCcw,
   X,
   Lock,
+  Download,
+  RefreshCw,
 } from "lucide-react";
 
 export interface SafetyPassData {
@@ -18,6 +20,14 @@ export interface SafetyPassData {
   hazardClearanceLevel: string;
   passImageData: string;
   issuedByAdmin: string;
+  signedUrl?: string | null;
+  signedUrlExpiresIn?: number | null;
+  mimeType?: string | null;
+  fileSizeBytes?: number | null;
+  originalFilename?: string | null;
+  uploadedVia?: string | null;
+  hasUploadedPass?: boolean;
+  updatedAt?: string | null;
 }
 
 interface SafetyPassModalProps {
@@ -27,6 +37,27 @@ interface SafetyPassModalProps {
   spNumber: string;
   safetyPass: SafetyPassData | null;
   loading?: boolean;
+  downloadUrl?: string;
+  onRefresh?: () => Promise<void> | void;
+}
+
+function isAndroidWebView(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Android/i.test(navigator.userAgent) && /; wv\)/i.test(navigator.userAgent);
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    let chunk = "";
+    for (let j = 0; j < slice.length; j++) {
+      chunk += String.fromCharCode(slice[j]);
+    }
+    binary += chunk;
+  }
+  return btoa(binary);
 }
 
 export default function SafetyPassModal({
@@ -36,10 +67,106 @@ export default function SafetyPassModal({
   spNumber,
   safetyPass,
   loading = false,
+  downloadUrl,
+  onRefresh,
 }: SafetyPassModalProps) {
   const [zoom, setZoom] = useState(1);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadMsg, setDownloadMsg] = useState<string | null>(null);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+
+  const imageSrc = safetyPass?.signedUrl || safetyPass?.passImageData || "";
+  const imgLoadError = Boolean(imageSrc && failedSrc === imageSrc);
 
   if (!isOpen || typeof document === "undefined") return null;
+
+  const resolvedDownloadUrl =
+    downloadUrl ||
+    `/api/safety-pass?download=1&spNumber=${encodeURIComponent(spNumber)}`;
+
+  const handleDownload = async () => {
+    if (downloading || !safetyPass) return;
+    setDownloading(true);
+    setDownloadMsg(null);
+
+    try {
+      const res = await fetch(resolvedDownloadUrl, { cache: "no-store" });
+      if (!res.ok) {
+        setDownloadMsg("Unable to download Safety Pass right now.");
+        return;
+      }
+
+      const contentType = res.headers.get("Content-Type") || "image/png";
+      const ext = contentType.includes("jpeg") || contentType.includes("jpg")
+        ? "jpg"
+        : contentType.includes("svg")
+          ? "svg"
+          : "png";
+      const safeFileName = `${spNumber.replace(/[^A-Z0-9_-]/gi, "")}_Safety_Pass.${ext}`;
+      const blob = await res.blob();
+
+      // 1. Installed Android Capacitor APK: save natively via @capacitor/filesystem & share
+      try {
+        const capCore = await import("@capacitor/core");
+        if (capCore.Capacitor?.isNativePlatform?.()) {
+          const { Filesystem, Directory } = await import("@capacitor/filesystem");
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          const base64Data = bytesToBase64(bytes);
+
+          const saved = await Filesystem.writeFile({
+            path: `DutyManagement/${safeFileName}`,
+            data: base64Data,
+            directory: Directory.Documents,
+            recursive: true,
+          }).catch(() =>
+            Filesystem.writeFile({
+              path: safeFileName,
+              data: base64Data,
+              directory: Directory.Cache,
+            })
+          );
+
+          try {
+            const { Share } = await import("@capacitor/share");
+            await Share.share({
+              title: `Safety Pass - ${spNumber}`,
+              text: `Safety Pass for ${employeeName} (${spNumber})`,
+              url: saved.uri,
+            });
+          } catch {
+            // User cancelled share sheet; file is still saved
+          }
+
+          setDownloadMsg(`Saved ${safeFileName}`);
+          return;
+        }
+      } catch {
+        // Not running in Capacitor native runtime — fall through to web download
+      }
+
+      // 2. Non-Capacitor Android WebView fallback
+      if (isAndroidWebView()) {
+        window.location.assign(resolvedDownloadUrl);
+        setDownloadMsg(`Downloading ${safeFileName}...`);
+        return;
+      }
+
+      // 3. Desktop & mobile browsers: standard Blob download
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = safeFileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5_000);
+      setDownloadMsg(`Downloaded ${safeFileName}`);
+    } catch {
+      setDownloadMsg("Download failed. Please check your connection and try again.");
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   return createPortal(
     <div className="fixed inset-0 z-[120] lg-modal-backdrop flex items-center justify-center p-3 sm:p-6">
@@ -61,7 +188,7 @@ export default function SafetyPassModal({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {safetyPass && (
+            {safetyPass && imageSrc && (
               <>
                 <button
                   type="button"
@@ -79,7 +206,7 @@ export default function SafetyPassModal({
                 <button
                   type="button"
                   onClick={() =>
-                    setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))
+                    setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))
                   }
                   className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 flex items-center justify-center cursor-pointer transition"
                   aria-label="Zoom in"
@@ -93,6 +220,18 @@ export default function SafetyPassModal({
                   aria-label="Reset zoom"
                 >
                   <RotateCcw className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDownload()}
+                  disabled={downloading}
+                  className="h-9 px-3 rounded-full bg-teal-500/30 hover:bg-teal-500/50 border border-teal-300/40 text-teal-100 flex items-center gap-1.5 text-xs font-bold cursor-pointer transition disabled:opacity-50"
+                  aria-label="Download safety pass"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">
+                    {downloading ? "Saving..." : "Download"}
+                  </span>
                 </button>
               </>
             )}
@@ -113,7 +252,7 @@ export default function SafetyPassModal({
               Loading Safety Pass certificate...
             </p>
           </div>
-        ) : !safetyPass || !safetyPass.passImageData ? (
+        ) : !safetyPass || !imageSrc ? (
           <div className="p-8 sm:p-12 text-center">
             <div className="w-16 h-16 mx-auto rounded-2xl lg-subpanel flex items-center justify-center">
               <Lock className="w-7 h-7 text-slate-400" />
@@ -127,18 +266,38 @@ export default function SafetyPassModal({
               Contact your Administrator.
             </p>
           </div>
+        ) : imgLoadError ? (
+          <div className="p-8 sm:p-12 text-center space-y-3">
+            <p className="text-sm font-bold text-rose-600 dark:text-rose-300">
+              Safety Pass secure link expired or failed to load.
+            </p>
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={() => void onRefresh()}
+                className="px-4 py-2 rounded-xl lg-btn lg-btn-teal text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Refresh Secure Link</span>
+              </button>
+            )}
+          </div>
         ) : (
           <>
-            <div className="flex-1 overflow-auto p-4 sm:p-8 flex items-center justify-center bg-slate-950/20 dark:bg-slate-950/60">
+            <div
+              className="flex-1 overflow-auto p-4 sm:p-8 flex items-center justify-center bg-slate-950/20 dark:bg-slate-950/60"
+              style={{ touchAction: "pan-x pan-y pinch-zoom" }}
+            >
               <div
                 className="transition-transform duration-200 origin-center"
                 style={{ transform: `scale(${zoom})` }}
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
-                  src={safetyPass.passImageData}
+                  src={imageSrc}
                   alt={`Safety Pass for ${employeeName}`}
-                  className="max-w-full h-auto rounded-2xl shadow-2xl border border-white/30"
+                  onError={() => setFailedSrc(imageSrc)}
+                  className="max-w-full h-auto rounded-2xl shadow-2xl border border-white/30 select-none"
                 />
               </div>
             </div>
@@ -153,8 +312,16 @@ export default function SafetyPassModal({
                 </span>
               </span>
               <span className="font-mono text-[11px]">
-                Valid: {safetyPass.issueDate || "—"} →{" "}
-                {safetyPass.expiryDate || "—"} (By {safetyPass.issuedByAdmin})
+                {downloadMsg ? (
+                  <strong className="text-teal-600 dark:text-teal-300">
+                    {downloadMsg}
+                  </strong>
+                ) : (
+                  <>
+                    Valid: {safetyPass.issueDate || "—"} →{" "}
+                    {safetyPass.expiryDate || "—"} (By {safetyPass.issuedByAdmin})
+                  </>
+                )}
               </span>
             </div>
           </>

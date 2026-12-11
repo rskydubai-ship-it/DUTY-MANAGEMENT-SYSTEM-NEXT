@@ -5,12 +5,15 @@ import {
   auditLogs,
   employees,
   faceProfiles,
-  safetyPasses,
   userAccounts,
 } from "@/db/schema";
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
-import { uploadPrivateImageIfConfigured } from "@/lib/supabase";
+import {
+  resolveSafetyPassForClient,
+  uploadPrivateImageIfConfigured,
+} from "@/lib/supabase";
+import { selectSafetyPassBySp } from "@/lib/safety-pass-db";
 import {
   getNowIST,
   hashPassword,
@@ -140,7 +143,7 @@ export async function GET(req: NextRequest) {
     }
 
     // Full path (backward-compatible): fetch all 4 tables in ONE parallel round-trip
-    const [[emp], [account], [pass], [face]] = await Promise.all([
+    const [[emp], [account], pass, [face]] = await Promise.all([
       db
         .select()
         .from(employees)
@@ -153,10 +156,7 @@ export async function GET(req: NextRequest) {
         })
         .from(userAccounts)
         .where(eq(userAccounts.spNumber, session.identifier)),
-      db
-        .select()
-        .from(safetyPasses)
-        .where(eq(safetyPasses.spNumber, session.identifier)),
+      selectSafetyPassBySp(session.identifier),
       db
         .select({
           id: faceProfiles.id,
@@ -180,6 +180,8 @@ export async function GET(req: NextRequest) {
       return blocked;
     }
 
+    const resolvedPass = await resolveSafetyPassForClient(pass);
+
     return NextResponse.json(
       {
         authenticated: true,
@@ -201,7 +203,7 @@ export async function GET(req: NextRequest) {
           accountStatus: account.accountStatus,
           lastLoginAt: account.lastLoginAt,
         },
-        safetyPass: pass || null,
+        safetyPass: resolvedPass,
         hasFaceProfile: Boolean(face),
       },
       { headers: { "Cache-Control": "no-store" } }
