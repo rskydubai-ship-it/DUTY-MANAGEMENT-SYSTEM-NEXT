@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import LiquidGlassCard from "@/components/LiquidGlassCard";
+import AdvertisementMediaFrame from "@/components/AdvertisementMediaFrame";
 import type { PublicAdvertisementItem } from "@/lib/advertisements";
 
 interface LoginAdvertisementCarouselProps {
@@ -50,7 +51,6 @@ export default function LoginAdvertisementCarousel({
   const [isClosing, setIsClosing] = useState<boolean>(false);
   const [isPageHidden, setIsPageHidden] = useState<boolean>(false);
   const [timerResetNonce, setTimerResetNonce] = useState<number>(0);
-  const [failedImages, setFailedImages] = useState<Record<number, boolean>>({});
 
   const slideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const snapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -484,7 +484,6 @@ export default function LoginAdvertisementCarousel({
             {trackSlides.map((ad, slidePos) => {
               const isClone =
                 isMulti && (slidePos === 0 || slidePos === trackSlides.length - 1);
-              const imgFailed = Boolean(failedImages[ad.id]);
 
               return (
                 <div
@@ -492,34 +491,15 @@ export default function LoginAdvertisementCarousel({
                   aria-hidden={isClone || (isMulti && slidePos !== trackIndex)}
                   className="w-full min-w-full shrink-0 px-4 pb-3 space-y-2.5"
                 >
-                  {/* Aspect-Ratio-Preserving Image Frame (No Cropping / No Layout Shift) */}
-                  <div className="relative w-full h-36 sm:h-44 rounded-2xl overflow-hidden bg-slate-950/10 dark:bg-slate-950/40 border border-white/25 flex items-center justify-center p-1.5">
-                    {!imgFailed && ad.imageUrl ? (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img
-                        src={ad.imageUrl}
-                        alt={ad.title}
-                        draggable={false}
-                        loading="eager"
-                        decoding="async"
-                        onError={() =>
-                          setFailedImages((prev) => ({
-                            ...prev,
-                            [ad.id]: true,
-                          }))
-                        }
-                        className="max-w-full max-h-full w-auto h-auto object-contain rounded-xl select-none pointer-events-none"
-                      />
-                    ) : (
-                      <div className="flex flex-col items-center justify-center gap-1.5 text-slate-500 dark:text-slate-300/80 p-3 text-center">
-                        <Megaphone className="w-7 h-7 text-cyan-400/80" />
-                        <span className="text-xs font-extrabold">{ad.title}</span>
-                      </div>
-                    )}
-                  </div>
+                  {/* Universal Fixed Responsive Display Frame (object-contain + matching ambient backdrop) */}
+                  <AdvertisementMediaFrame
+                    imageUrl={ad.imageUrl}
+                    alt={ad.title}
+                    variant="stage"
+                  />
 
-                  {/* Advertisement Copy & Optional Link */}
-                  <div className="flex items-start justify-between gap-2.5">
+                  {/* Advertisement Copy & Optional Link (consistent min-height prevents vertical shift) */}
+                  <div className="min-h-[3.25rem] flex items-start justify-between gap-2.5">
                     <div className="min-w-0 flex-1">
                       <h3 className="text-sm font-black tracking-tight text-slate-900 dark:text-white leading-snug line-clamp-1">
                         {ad.title}
@@ -551,7 +531,7 @@ export default function LoginAdvertisementCarousel({
           {/* Left / Right Manual Navigation Arrows (Multi-Ad Only) */}
           {isMulti && (
             <>
-              <div className="absolute left-2 top-[4.5rem] sm:top-[5.5rem] -translate-y-1/2 z-10">
+              <div className="absolute left-2 top-[5rem] sm:top-[6rem] -translate-y-1/2 z-10">
                 <button
                   type="button"
                   onClick={() => goPrev(true)}
@@ -562,7 +542,7 @@ export default function LoginAdvertisementCarousel({
                   <ChevronLeft className="w-4 h-4" />
                 </button>
               </div>
-              <div className="absolute right-2 top-[4.5rem] sm:top-[5.5rem] -translate-y-1/2 z-10">
+              <div className="absolute right-2 top-[5rem] sm:top-[6rem] -translate-y-1/2 z-10">
                 <button
                   type="button"
                   onClick={() => goNext(true)}

@@ -17,7 +17,6 @@ import {
   Edit3,
   ExternalLink,
   Eye,
-  Image as ImageIcon,
   Link2,
   Loader2,
   Megaphone,
@@ -32,6 +31,7 @@ import {
   X,
 } from "lucide-react";
 import LiquidGlassCard from "@/components/LiquidGlassCard";
+import AdvertisementMediaFrame from "@/components/AdvertisementMediaFrame";
 import {
   AD_DEFAULT_CAMPAIGN_DURATION_DAYS,
   AD_DEFAULT_DISPLAY_DURATION_SECONDS,
@@ -135,6 +135,11 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
     buildEmptyForm(getTodayIstDateString(), 1)
   );
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedImageMeta, setSelectedImageMeta] = useState<{
+    width: number;
+    height: number;
+    sizeBytes: number;
+  } | null>(null);
   const [localPreviewUrl, setLocalPreviewUrl] = useState<string>("");
   const [fileError, setFileError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -219,6 +224,7 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   const openCreateForm = () => {
     revokeLocalPreview();
     setSelectedFile(null);
+    setSelectedImageMeta(null);
     setFileError(null);
     setFormError(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -231,6 +237,15 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   const openEditForm = (ad: AdminAdvertisementItem) => {
     revokeLocalPreview();
     setSelectedFile(null);
+    setSelectedImageMeta(
+      ad.imageWidth && ad.imageHeight
+        ? {
+            width: ad.imageWidth,
+            height: ad.imageHeight,
+            sizeBytes: ad.fileSizeBytes,
+          }
+        : null
+    );
     setFileError(null);
     setFormError(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -252,6 +267,7 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
   const closeForm = () => {
     revokeLocalPreview();
     setSelectedFile(null);
+    setSelectedImageMeta(null);
     setFileError(null);
     setFormError(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -282,6 +298,15 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
       localPreviewUrlRef.current = objUrl;
       setLocalPreviewUrl(objUrl);
       setSelectedFile(file);
+      setSelectedImageMeta(
+        check.width && check.height
+          ? {
+              width: check.width,
+              height: check.height,
+              sizeBytes: check.sizeBytes,
+            }
+          : null
+      );
     } catch {
       setFileError("Unable to read selected image file.");
     }
@@ -662,26 +687,22 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                 </label>
 
                 <div className="rounded-2xl lg-subpanel p-3 space-y-3">
-                  <div className="relative w-full h-48 rounded-xl overflow-hidden bg-slate-950/15 dark:bg-slate-950/45 border border-white/20 flex items-center justify-center">
-                    {activePreviewImageUrl ? (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img
-                        src={activePreviewImageUrl}
-                        alt="Advertisement preview"
-                        className="w-full h-full object-contain"
-                      />
-                    ) : (
-                      <div className="text-center p-4 space-y-1.5 text-slate-500 dark:text-slate-400">
-                        <ImageIcon className="w-8 h-8 mx-auto opacity-60" />
-                        <p className="text-xs font-bold">
-                          No image selected yet
-                        </p>
-                        <p className="text-[10px]">
-                          Original aspect ratio is preserved (no cropping)
-                        </p>
-                      </div>
-                    )}
-                  </div>
+                  <AdvertisementMediaFrame
+                    imageUrl={activePreviewImageUrl}
+                    alt={form.title.trim() || "Advertisement preview"}
+                    variant="stage"
+                    emptyTitle="No image selected yet"
+                    emptySubtitle="Auto-fits any image size & aspect ratio with matching ambient backdrop (zero cropping)"
+                  />
+
+                  {selectedImageMeta && (
+                    <div className="text-[10px] font-mono font-bold text-center text-blue-700 dark:text-cyan-300">
+                      Original: {selectedImageMeta.width}×
+                      {selectedImageMeta.height} ·{" "}
+                      {formatBytes(selectedImageMeta.sizeBytes)} · Auto-fitted
+                      (aspect ratio preserved)
+                    </div>
+                  )}
 
                   <label className="w-full py-2.5 px-3.5 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer">
                     <Upload className="w-4 h-4" />
@@ -1074,22 +1095,17 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                   key={ad.id}
                   className="p-3.5 sm:p-4 rounded-2xl lg-subpanel flex flex-col md:flex-row gap-4 items-stretch md:items-center"
                 >
-                  {/* Aspect-Ratio-Preserving Thumbnail */}
-                  <div className="relative w-full md:w-44 h-32 md:h-28 rounded-xl overflow-hidden bg-slate-950/15 dark:bg-slate-950/45 border border-white/20 flex items-center justify-center shrink-0">
-                    {ad.imageUrl ? (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img
-                        src={ad.imageUrl}
-                        alt={ad.title}
-                        className="w-full h-full object-contain"
-                      />
-                    ) : (
-                      <ImageIcon className="w-6 h-6 text-slate-400" />
-                    )}
-                    <span className="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-full text-[10px] font-black bg-slate-950/75 text-cyan-300 border border-white/20 font-mono">
-                      #{ad.displayOrder}
-                    </span>
-                  </div>
+                  {/* Aspect-Ratio-Preserving Thumbnail with Matching Ambient Backdrop */}
+                  <AdvertisementMediaFrame
+                    imageUrl={ad.imageUrl}
+                    alt={ad.title}
+                    variant="thumb"
+                    badge={
+                      <span className="absolute top-1.5 left-1.5 z-[2] px-2 py-0.5 rounded-full text-[10px] font-black bg-slate-950/75 text-cyan-300 border border-white/20 font-mono">
+                        #{ad.displayOrder}
+                      </span>
+                    }
+                  />
 
                   {/* Metadata & Independent Duration Badges */}
                   <div className="flex-1 min-w-0 space-y-2">
@@ -1270,14 +1286,11 @@ export default function AdminAdsSection({ onNotice }: AdminAdsSectionProps) {
                 </button>
               </div>
 
-              <div className="rounded-2xl overflow-hidden bg-slate-950/15 dark:bg-slate-950/45 border border-white/25 p-2 flex items-center justify-center">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={previewAd.imageUrl}
-                  alt={previewAd.title}
-                  className="w-full max-h-60 object-contain rounded-xl"
-                />
-              </div>
+              <AdvertisementMediaFrame
+                imageUrl={previewAd.imageUrl}
+                alt={previewAd.title}
+                variant="stage"
+              />
 
               <div className="space-y-1.5">
                 <h4 className="text-base font-black">{previewAd.title}</h4>
