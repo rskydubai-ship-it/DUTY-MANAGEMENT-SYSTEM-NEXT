@@ -10,7 +10,9 @@ import {
 import { getNowIST } from "@/lib/duty-utils";
 import {
   calculateSalaryFromAttendance,
+  countApprovedPresentDutyDays,
   DEFAULT_SALARY_CONFIG,
+  formatCurrentMonthCalculationPeriod,
   formatMonthYearDisplay,
   MISSING_SALARY_DATA_MESSAGE,
   normalizeSkillMatrix,
@@ -145,11 +147,18 @@ export async function resolveEmployeeSalaryForMonth(params: {
         .select()
         .from(approvedAttendance)
         .where(
-          and(
-            eq(approvedAttendance.spNumber, spNumber),
-            eq(approvedAttendance.year, year),
-            eq(approvedAttendance.month, month)
-          )
+          isCurrentMonth
+            ? and(
+                eq(approvedAttendance.spNumber, spNumber),
+                eq(approvedAttendance.year, year),
+                eq(approvedAttendance.month, month),
+                lte(approvedAttendance.dutyDate, nowIst.dateStr)
+              )
+            : and(
+                eq(approvedAttendance.spNumber, spNumber),
+                eq(approvedAttendance.year, year),
+                eq(approvedAttendance.month, month)
+              )
         ),
       db
         .select()
@@ -182,10 +191,13 @@ export async function resolveEmployeeSalaryForMonth(params: {
         ),
     ]);
 
-  // Filter duty entries belonging to the target month to detect incomplete/pending records
+  // Filter duty entries belonging to the target month (and up to today for current month)
+  // to detect incomplete/pending records without including future entries.
   const targetPrefix = `${year}-${String(month).padStart(2, "0")}-`;
-  const entriesInMonth = monthEntries.filter((e) =>
-    e.dutyDate.startsWith(targetPrefix)
+  const entriesInMonth = monthEntries.filter(
+    (e) =>
+      e.dutyDate.startsWith(targetPrefix) &&
+      (!isCurrentMonth || e.dutyDate <= nowIst.dateStr)
   );
   const pendingOrIncomplete = entriesInMonth.filter(
     (e) =>
@@ -200,11 +212,11 @@ export async function resolveEmployeeSalaryForMonth(params: {
         } found for ${formatMonthYearDisplay(year, month)}. Calculation includes approved duties only until remaining punches are completed and approved.`
       : null;
 
-  const approvedDutyDays = monthApproved.filter(
-    (r) =>
-      r.attendanceStatus === "Present" &&
-      ["A", "B", "C", "G"].includes(r.shiftCode.toUpperCase())
-  ).length;
+  // Deduplicated count of approved Present work-shift days (A/B/C/G).
+  // For current month, strictly excludes any future-dated attendance beyond today (IST).
+  const approvedDutyDays = countApprovedPresentDutyDays(monthApproved, {
+    maxDutyDate: isCurrentMonth ? nowIst.dateStr : undefined,
+  });
 
   // =========================================================================
   // CASE 3: CURRENT MONTH LIVE SALARY
@@ -250,6 +262,13 @@ export async function resolveEmployeeSalaryForMonth(params: {
       extraAmount: adjustment ? Number(adjustment.extraAmount) : 0,
       advanceAmount: adjustment ? Number(adjustment.advanceAmount) : 0,
       config: activeConfig,
+      calculationPeriod: formatCurrentMonthCalculationPeriod(
+        year,
+        month,
+        nowIst.dateStr
+      ),
+      calculatedAtDate: nowIst.displayDate,
+      asOfDateIst: nowIst.dateStr,
       incompleteAttendanceWarning: incompleteWarning,
     });
 

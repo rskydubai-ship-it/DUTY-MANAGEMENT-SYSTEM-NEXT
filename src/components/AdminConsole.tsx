@@ -21,9 +21,11 @@ import {
   RotateCcw,
   Clock,
   Award,
+  CalendarClock,
 } from "lucide-react";
 import SafetyPassModal, { SafetyPassData } from "./SafetyPassModal";
 import AdminSalarySection from "./AdminSalarySection";
+import AdminDutyCalendarSection from "./AdminDutyCalendarSection";
 import LiquidGlassCard from "./LiquidGlassCard";
 import PasswordInput from "./PasswordInput";
 
@@ -107,7 +109,8 @@ type AdminTab =
   | "OVERVIEW"
   | "APPROVALS"
   | "EMPLOYEES"
-  | "SALARY_MODIFICATION";
+  | "SALARY_MODIFICATION"
+  | "DUTY_PUNCH_MODIFICATION";
 
 type OverviewBoxKey =
   | "PENDING_REGISTRATION"
@@ -509,6 +512,11 @@ export default function AdminConsole({
       id: "SALARY_MODIFICATION",
       label: "SALARY MODIFICATION",
       icon: IndianRupee,
+    },
+    {
+      id: "DUTY_PUNCH_MODIFICATION",
+      label: "DUTY PUNCH MODIFICATION",
+      icon: CalendarClock,
     },
   ];
 
@@ -1582,6 +1590,17 @@ export default function AdminConsole({
         <AdminSalarySection
           employeesList={activeEmployeesList}
           onNotice={onNotice}
+        />
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 5: DUTY PUNCH MODIFICATION                                    */}
+      {/* ================================================================= */}
+      {tab === "DUTY_PUNCH_MODIFICATION" && (
+        <AdminDutyCalendarSection
+          employeesList={data.employees}
+          onNotice={onNotice}
+          onDataChanged={onRefresh}
         />
       )}
 

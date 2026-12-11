@@ -122,6 +122,9 @@ export interface SalarySlipData {
   netPayable: number;
   sheetName?: string | null;
   effectiveConfigDate?: string | null;
+  calculationPeriod?: string | null;
+  calculatedAtDate?: string | null;
+  asOfDateIst?: string | null;
   incompleteAttendanceWarning?: string | null;
 }
 
@@ -139,6 +142,63 @@ export function normalizeSkillMatrix(value: unknown): SkillMatrix | null {
 export function formatMonthYearDisplay(year: number, month: number): string {
   const mIdx = Math.max(0, Math.min(11, month - 1));
   return `${MONTH_NAMES_UPPER[mIdx]}-${year}`;
+}
+
+const MONTH_SHORT_NAMES = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+export function formatCurrentMonthCalculationPeriod(
+  year: number,
+  month: number,
+  asOfDateIst: string
+): string {
+  const mIdx = Math.max(0, Math.min(11, month - 1));
+  const monShort = MONTH_SHORT_NAMES[mIdx];
+  const dayMatch = /^\d{4}-\d{2}-(\d{2})$/.exec(asOfDateIst);
+  const endDay = dayMatch ? dayMatch[1] : "01";
+  return `01 ${monShort} ${year} – ${endDay} ${monShort} ${year}`;
+}
+
+/**
+ * Counts unique approved Present work-shift duty days (A/B/C/G).
+ * - Excludes OFF, Leave, non-Present statuses, and invalid shifts.
+ * - Deduplicates by `dutyDate` so duplicate duty records can never double-count.
+ * - When `maxDutyDate` (YYYY-MM-DD) is provided (e.g. Current Month Live Salary),
+ *   strictly excludes any future-dated attendance beyond `maxDutyDate`.
+ */
+export function countApprovedPresentDutyDays(
+  rows: ReadonlyArray<{
+    dutyDate: string;
+    shiftCode: string;
+    attendanceStatus: string;
+  }>,
+  options?: { maxDutyDate?: string }
+): number {
+  const uniqueDates = new Set<string>();
+  const maxDate = options?.maxDutyDate;
+  for (const r of rows) {
+    if (!r?.dutyDate) continue;
+    if (maxDate && r.dutyDate > maxDate) continue;
+    if (r.attendanceStatus !== "Present") continue;
+    const shift = String(r.shiftCode || "").trim().toUpperCase();
+    if (shift !== "A" && shift !== "B" && shift !== "C" && shift !== "G") {
+      continue;
+    }
+    uniqueDates.add(r.dutyDate);
+  }
+  return uniqueDates.size;
 }
 
 /**
@@ -234,6 +294,9 @@ export function calculateSalaryFromAttendance(params: {
   extraAmount?: number;
   advanceAmount?: number;
   config: SalaryRateConfig;
+  calculationPeriod?: string | null;
+  calculatedAtDate?: string | null;
+  asOfDateIst?: string | null;
   incompleteAttendanceWarning?: string | null;
 }): SalarySlipData {
   const { config, skillMatrix } = params;
@@ -314,6 +377,9 @@ export function calculateSalaryFromAttendance(params: {
     totalDeduction,
     netPayable,
     effectiveConfigDate: config.effectiveFrom,
+    calculationPeriod: params.calculationPeriod || null,
+    calculatedAtDate: params.calculatedAtDate || null,
+    asOfDateIst: params.asOfDateIst || null,
     incompleteAttendanceWarning: params.incompleteAttendanceWarning || null,
   };
 }
