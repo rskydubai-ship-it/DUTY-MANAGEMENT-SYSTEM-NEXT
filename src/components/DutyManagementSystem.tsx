@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
+import dynamic from "next/dynamic";
 import {
   Fingerprint,
   UserCheck,
@@ -37,14 +38,46 @@ import {
 import FloatingNav, { ScreenType } from "./FloatingNav";
 import FloatingGlassFab from "./FloatingGlassFab";
 import LiquidGlassCard from "./LiquidGlassCard";
-import FaceCaptureModal from "./FaceCaptureModal";
-import AttendanceCalendar, {
-  CalendarAttendanceItem,
-} from "./AttendanceCalendar";
-import SafetyPassModal, { SafetyPassData } from "./SafetyPassModal";
-import SalarySlipScreen from "./SalarySlipScreen";
-import AdminConsole, { AdminDashboardPayload } from "./AdminConsole";
+import type { CalendarAttendanceItem } from "./AttendanceCalendar";
+import type { SafetyPassData } from "./SafetyPassModal";
+import type { AdminDashboardPayload } from "./AdminConsole";
 import PasswordInput from "./PasswordInput";
+
+// Lazy-load heavy non-initial views & modals so Login / Landing loads minimal JS
+const FaceCaptureModal = dynamic(() => import("./FaceCaptureModal"), {
+  ssr: false,
+});
+
+const AttendanceCalendar = dynamic(() => import("./AttendanceCalendar"), {
+  ssr: false,
+  loading: () => (
+    <div className="py-6 text-center text-xs font-semibold text-slate-500 dark:text-slate-400">
+      Loading calendar...
+    </div>
+  ),
+});
+
+const SafetyPassModal = dynamic(() => import("./SafetyPassModal"), {
+  ssr: false,
+});
+
+const SalarySlipScreen = dynamic(() => import("./SalarySlipScreen"), {
+  ssr: false,
+  loading: () => (
+    <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+      Loading Salary Slip...
+    </LiquidGlassCard>
+  ),
+});
+
+const AdminConsole = dynamic(() => import("./AdminConsole"), {
+  ssr: false,
+  loading: () => (
+    <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+      Loading Administrator Console...
+    </LiquidGlassCard>
+  ),
+});
 
 interface AuthSession {
   role: "ADMIN" | "EMPLOYEE";
@@ -194,6 +227,7 @@ export default function DutyManagementSystem() {
   const [portalNotLinked, setPortalNotLinked] = useState(false);
   const [portalLoading, setPortalLoading] = useState(false);
   const [passModalOpen, setPassModalOpen] = useState(false);
+  const [passImageLoading, setPassImageLoading] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [editingPhone, setEditingPhone] = useState(false);
   const [phoneDraft, setPhoneDraft] = useState("");
@@ -287,8 +321,20 @@ export default function DutyManagementSystem() {
   const punchOutAbortRef = useRef<AbortController | null>(null);
   const punchOutPreviewAbortRef = useRef<AbortController | null>(null);
   const portalAbortRef = useRef<AbortController | null>(null);
+  const portalCacheRef = useRef<Map<string, DutyPortalData>>(new Map());
+  const portalProfileRef = useRef<{
+    sessionKey: string;
+    employee: EmployeeProfile | null;
+    safetyPass: SafetyPassData | null;
+  } | null>(null);
+  const adminDataLoadedRef = useRef(false);
+  const screenRef = useRef<ScreenType>(screen);
   const postCloseNoticeTimerRef = useRef<number | null>(null);
   const noticeAutoDismissTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    screenRef.current = screen;
+  }, [screen]);
 
   const showNotice = useCallback(
     (
@@ -375,8 +421,16 @@ export default function DutyManagementSystem() {
     else root.classList.remove("dark");
   }, [darkMode]);
 
-  // Capacitor Android Hardware Back Button handler
+  // Capacitor Android Hardware Back Button handler — mount once (only on native runtime)
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const cap = (
+      window as unknown as {
+        Capacitor?: { isNativePlatform?: () => boolean };
+      }
+    ).Capacitor;
+    if (!cap?.isNativePlatform?.()) return;
+
     let cleanup: (() => void) | undefined;
     import("@capacitor/app")
       .then(({ App }) => {
@@ -387,7 +441,7 @@ export default function DutyManagementSystem() {
               setScreen(last);
               return prev.slice(0, -1);
             }
-            if (screen !== "LANDING") {
+            if (screenRef.current !== "LANDING") {
               setScreen("LANDING");
               return prev;
             }
@@ -401,61 +455,149 @@ export default function DutyManagementSystem() {
       })
       .catch(() => {});
     return () => cleanup?.();
-  }, [screen]);
+  }, []);
 
-  const loadAdminDashboard = useCallback(async () => {
+  const loadAdminDashboard = useCallback(async (force = true) => {
+    if (!force && adminDataLoadedRef.current) return;
     setAdminLoading(true);
     try {
-      const res = await fetch("/api/admin");
+      const res = await fetch("/api/admin", { cache: "no-store" });
       if (res.ok) {
         const json = await res.json();
         setAdminData(json);
+        adminDataLoadedRef.current = true;
       }
     } finally {
       setAdminLoading(false);
     }
   }, []);
 
-  const loadPersonalPortal = useCallback(async () => {
-    if (!session) return;
-    portalAbortRef.current?.abort();
-    const controller = new AbortController();
-    portalAbortRef.current = controller;
-    setPortalLoading(true);
-    setPortalNotLinked(false);
+  const invalidatePortalCache = useCallback(() => {
+    portalCacheRef.current.clear();
+    portalProfileRef.current = null;
+  }, []);
+
+  const loadPersonalPortal = useCallback(
+    async (options?: { force?: boolean }) => {
+      if (!session) return;
+      const force = Boolean(options?.force);
+      const sessionKey = `${session.role}:${session.identifier}`;
+      const cacheKey = `${sessionKey}|${calYear}|${calMonth}`;
+
+      if (!force) {
+        const cached = portalCacheRef.current.get(cacheKey);
+        if (cached) {
+          setPortalNotLinked(false);
+          setPortalData(cached);
+          if (cached.employee?.phoneNumber) {
+            setPhoneDraft(cached.employee.phoneNumber);
+          }
+          return;
+        }
+      }
+
+      portalAbortRef.current?.abort();
+      const controller = new AbortController();
+      portalAbortRef.current = controller;
+      setPortalLoading(true);
+      setPortalNotLinked(false);
+      try {
+        // When switching months while the employee profile & DP are already loaded,
+        // fetch ONLY calendar attendance records (avoids re-transferring DP/profile blobs).
+        const hasLoadedProfile =
+          !force &&
+          portalProfileRef.current?.sessionKey === sessionKey &&
+          Boolean(portalProfileRef.current.employee);
+
+        const qs = new URLSearchParams({
+          year: String(calYear),
+          month: calMonth,
+          ...(session.role === "ADMIN" ? { self: "1" } : {}),
+          ...(hasLoadedProfile ? { calendarOnly: "1" } : {}),
+        });
+        const res = await fetch(`/api/duty?${qs.toString()}`, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        const json = await res.json();
+        if (controller.signal.aborted) return;
+        if (res.status === 404 && json.notLinked) {
+          setPortalNotLinked(true);
+          setPortalData(null);
+        } else if (res.ok) {
+          const merged: DutyPortalData = hasLoadedProfile
+            ? {
+                ...json,
+                employee: portalProfileRef.current?.employee || json.employee,
+                safetyPass:
+                  portalProfileRef.current?.safetyPass ?? json.safetyPass,
+              }
+            : json;
+
+          if (!hasLoadedProfile) {
+            portalProfileRef.current = {
+              sessionKey,
+              employee: merged.employee,
+              safetyPass: merged.safetyPass,
+            };
+          }
+          portalCacheRef.current.set(cacheKey, merged);
+          setPortalData(merged);
+          if (merged.employee?.phoneNumber) {
+            setPhoneDraft(merged.employee.phoneNumber);
+          }
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      } finally {
+        if (!controller.signal.aborted) {
+          setPortalLoading(false);
+        }
+      }
+    },
+    [session, calYear, calMonth]
+  );
+
+  // Lazy-load Safety Pass image ONLY when employee clicks VIEW SAFETY PASS
+  const handleOpenSafetyPass = useCallback(async () => {
+    setPassModalOpen(true);
+    const currentPass = portalData?.safetyPass;
+    if (!session || !currentPass || currentPass.passImageData) return;
+
+    setPassImageLoading(true);
     try {
       const qs = new URLSearchParams({
-        year: String(calYear),
-        month: calMonth,
+        safetyPassOnly: "1",
         ...(session.role === "ADMIN" ? { self: "1" } : {}),
       });
       const res = await fetch(`/api/duty?${qs.toString()}`, {
-        signal: controller.signal,
+        cache: "no-store",
       });
+      if (!res.ok) return;
       const json = await res.json();
-      if (controller.signal.aborted) return;
-      if (res.status === 404 && json.notLinked) {
-        setPortalNotLinked(true);
-        setPortalData(null);
-      } else if (res.ok) {
-        setPortalData(json);
-        if (json.employee?.phoneNumber) {
-          setPhoneDraft(json.employee.phoneNumber);
+      if (json.safetyPass) {
+        if (portalProfileRef.current) {
+          portalProfileRef.current.safetyPass = json.safetyPass;
         }
+        portalCacheRef.current.forEach((entry, k) => {
+          portalCacheRef.current.set(k, {
+            ...entry,
+            safetyPass: json.safetyPass,
+          });
+        });
+        setPortalData((prev) =>
+          prev ? { ...prev, safetyPass: json.safetyPass } : prev
+        );
       }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
     } finally {
-      if (!controller.signal.aborted) {
-        setPortalLoading(false);
-      }
+      setPassImageLoading(false);
     }
-  }, [session, calYear, calMonth]);
+  }, [session, portalData]);
 
-  // Restore session on mount
+  // Restore session on mount using lightweight endpoint (?lite=1 skips heavy image blobs)
   const restoreSession = useCallback(async () => {
     try {
-      const res = await fetch("/api/auth");
+      const res = await fetch("/api/auth?lite=1", { cache: "no-store" });
       const json = await res.json();
       if (json.authenticated && json.session) {
         setSession(json.session);
@@ -559,7 +701,7 @@ export default function DutyManagementSystem() {
   useEffect(() => {
     const id = setTimeout(() => {
       if (session?.role === "ADMIN" && screen === "ADMIN_CONSOLE") {
-        void loadAdminDashboard();
+        void loadAdminDashboard(false);
       }
       if (session && screen === "EMPLOYEE_PORTAL") {
         void loadPersonalPortal();
@@ -660,6 +802,8 @@ export default function DutyManagementSystem() {
     });
     setSession(null);
     setAdminData(null);
+    adminDataLoadedRef.current = false;
+    invalidatePortalCache();
     setPortalData(null);
     setScreen("LANDING");
     setHistoryStack([]);
@@ -800,7 +944,13 @@ export default function DutyManagementSystem() {
       showNotice("error", json.error || "Login failed.");
       return;
     }
-    await restoreSession();
+    invalidatePortalCache();
+    // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
+    setSession({
+      role: "EMPLOYEE",
+      identifier: json.spNumber,
+      name: json.fullName,
+    });
     setScreen("EMPLOYEE_PORTAL");
     showNotice("success", `Welcome back, ${json.fullName}!`);
   };
@@ -817,7 +967,15 @@ export default function DutyManagementSystem() {
       showNotice("error", json.error || "Admin login failed.");
       return;
     }
-    await restoreSession();
+    adminDataLoadedRef.current = false;
+    invalidatePortalCache();
+    // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
+    setSession({
+      role: "ADMIN",
+      identifier: json.username,
+      name: json.fullName,
+      linkedSpNumber: json.linkedSpNumber ?? null,
+    });
     setScreen("ADMIN_CONSOLE");
     showNotice("success", `Administrator signed in (${json.username}).`);
   };
@@ -997,6 +1155,8 @@ export default function DutyManagementSystem() {
       setPunchInConfirmError(null);
       setPunchInSp("");
       setPunchInShift("");
+      invalidatePortalCache();
+      adminDataLoadedRef.current = false;
       scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
       setPunchInConfirmError(
@@ -1045,6 +1205,8 @@ export default function DutyManagementSystem() {
       setFaceVerifyError(null);
       setPunchInSp("");
       setPunchInShift("");
+      invalidatePortalCache();
+      adminDataLoadedRef.current = false;
       scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
       setFaceVerifyError(
@@ -1081,6 +1243,8 @@ export default function DutyManagementSystem() {
       setFaceVerifyError(null);
       setPunchOutSp("");
       setPunchOutOpenInfo({ state: "idle" });
+      invalidatePortalCache();
+      adminDataLoadedRef.current = false;
       scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
       setFaceVerifyError(
@@ -1170,6 +1334,8 @@ export default function DutyManagementSystem() {
       setPunchOutConfirm(null);
       setPunchOutSp("");
       setPunchOutOpenInfo({ state: "idle" });
+      invalidatePortalCache();
+      adminDataLoadedRef.current = false;
     } catch (err) {
       showNotice("error", err instanceof Error ? err.message : "Duty OUT error");
     } finally {
@@ -1193,7 +1359,8 @@ export default function DutyManagementSystem() {
       const json = await res.json();
       if (res.ok) {
         showNotice("success", json.message);
-        loadPersonalPortal();
+        invalidatePortalCache();
+        void loadPersonalPortal({ force: true });
       } else {
         showNotice("error", json.error || "Photo upload failed");
       }
@@ -1211,7 +1378,8 @@ export default function DutyManagementSystem() {
     const json = await res.json();
     if (res.ok) {
       showNotice("success", json.message);
-      loadPersonalPortal();
+      invalidatePortalCache();
+      void loadPersonalPortal({ force: true });
     } else {
       showNotice("error", json.error || "Could not remove profile photo");
     }
@@ -1230,7 +1398,8 @@ export default function DutyManagementSystem() {
     if (res.ok) {
       showNotice("success", json.message);
       setEditingPhone(false);
-      loadPersonalPortal();
+      invalidatePortalCache();
+      void loadPersonalPortal({ force: true });
     } else {
       showNotice("error", json.error || "Update failed");
     }
@@ -1258,6 +1427,10 @@ export default function DutyManagementSystem() {
             <img
               src="/app-logo.png"
               alt="Duty Management System Logo"
+              width={36}
+              height={36}
+              decoding="async"
+              fetchPriority="high"
               className="w-9 h-9 rounded-xl object-cover shrink-0 shadow-md border border-white/25"
             />
             <div className="min-w-0">
@@ -2373,7 +2546,7 @@ export default function DutyManagementSystem() {
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setPassModalOpen(true)}
+                      onClick={() => void handleOpenSafetyPass()}
                       className="flex-1 sm:flex-initial px-3 py-2 rounded-xl lg-btn lg-btn-teal text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                     >
                       <ShieldCheck className="w-3.5 h-3.5 lg-icon-glow" />
@@ -2581,13 +2754,16 @@ export default function DutyManagementSystem() {
                   )}
                 </LiquidGlassCard>
 
-                <SafetyPassModal
-                  isOpen={passModalOpen}
-                  onClose={() => setPassModalOpen(false)}
-                  employeeName={portalData.employee.fullName}
-                  spNumber={portalData.employee.spNumber}
-                  safetyPass={portalData.safetyPass}
-                />
+                {passModalOpen && (
+                  <SafetyPassModal
+                    isOpen={passModalOpen}
+                    onClose={() => setPassModalOpen(false)}
+                    employeeName={portalData.employee.fullName}
+                    spNumber={portalData.employee.spNumber}
+                    safetyPass={portalData.safetyPass}
+                    loading={passImageLoading}
+                  />
+                )}
               </>
             ) : (
               <LiquidGlassCard className="rounded-3xl p-8 text-center text-sm text-slate-500 dark:text-slate-300">
@@ -2615,7 +2791,7 @@ export default function DutyManagementSystem() {
             <AdminConsole
               data={adminData}
               loading={adminLoading}
-              onRefresh={loadAdminDashboard}
+              onRefresh={() => loadAdminDashboard(true)}
               onNotice={showNotice}
             />
           </div>
@@ -2851,44 +3027,46 @@ export default function DutyManagementSystem() {
         </div>
       )}
 
-      {/* Face Capture / Verification Modal */}
-      <FaceCaptureModal
-        isOpen={Boolean(faceModalMode)}
-        onClose={() => {
-          setFaceVerifyError(null);
-          setFaceModalMode(null);
-        }}
-        mode={faceModalMode || "DUTY_IN"}
-        submitting={punchBusy}
-        verificationError={faceVerifyError}
-        spNumber={
-          faceModalMode === "REGISTER"
-            ? regForm.spNumber
-            : faceModalMode === "DUTY_OUT"
-              ? punchOutSp
-              : punchInSp
-        }
-        employeeName={
-          faceModalMode === "REGISTER"
-            ? regValidation.employeeName || ""
-            : ""
-        }
-        onCaptureSuccess={(res) => {
-          if (faceModalMode === "REGISTER") {
-            setRegForm((prev) => ({
-              ...prev,
-              facePhotoData: res.photoDataUrl,
-              faceDescriptor: res.faceDescriptor,
-            }));
+      {/* Face Capture / Verification Modal (dynamically loaded ONLY when opened) */}
+      {Boolean(faceModalMode) && (
+        <FaceCaptureModal
+          isOpen={Boolean(faceModalMode)}
+          onClose={() => {
+            setFaceVerifyError(null);
             setFaceModalMode(null);
-            showNotice("success", "Face reference captured successfully.");
-          } else if (faceModalMode === "DUTY_OUT") {
-            void handleDutyOutFaceVerified(res);
-          } else {
-            void handleDutyInFaceVerified(res);
+          }}
+          mode={faceModalMode || "DUTY_IN"}
+          submitting={punchBusy}
+          verificationError={faceVerifyError}
+          spNumber={
+            faceModalMode === "REGISTER"
+              ? regForm.spNumber
+              : faceModalMode === "DUTY_OUT"
+                ? punchOutSp
+                : punchInSp
           }
-        }}
-      />
+          employeeName={
+            faceModalMode === "REGISTER"
+              ? regValidation.employeeName || ""
+              : ""
+          }
+          onCaptureSuccess={(res) => {
+            if (faceModalMode === "REGISTER") {
+              setRegForm((prev) => ({
+                ...prev,
+                facePhotoData: res.photoDataUrl,
+                faceDescriptor: res.faceDescriptor,
+              }));
+              setFaceModalMode(null);
+              showNotice("success", "Face reference captured successfully.");
+            } else if (faceModalMode === "DUTY_OUT") {
+              void handleDutyOutFaceVerified(res);
+            } else {
+              void handleDutyInFaceVerified(res);
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

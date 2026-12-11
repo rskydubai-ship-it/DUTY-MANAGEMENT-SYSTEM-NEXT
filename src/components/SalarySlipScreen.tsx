@@ -13,8 +13,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import LiquidGlassCard from "./LiquidGlassCard";
-import { COMPANY_HEADER, SalarySlipData } from "@/lib/salary-calc";
-import { downloadSalarySlipPdf, shareSalarySlipPdf } from "@/lib/salary-pdf";
+import { COMPANY_HEADER, SalarySlipData } from "@/lib/salary-constants";
 
 interface SalarySlipScreenProps {
   onBack: () => void;
@@ -131,10 +130,12 @@ export default function SalarySlipScreen({
     return `/api/salary/pdf?${qs.toString()}`;
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     if (!data?.slip || downloading) return;
     setDownloading(true);
     try {
+      // Lazy-load jsPDF bundle ONLY when user requests PDF download
+      const { downloadSalarySlipPdf } = await import("@/lib/salary-pdf");
       downloadSalarySlipPdf(data.slip, {
         serverPdfUrl: buildServerPdfUrl(data.slip),
       });
@@ -151,6 +152,8 @@ export default function SalarySlipScreen({
     if (!data?.slip || sharing) return;
     setSharing(true);
     try {
+      // Lazy-load jsPDF bundle ONLY when user requests PDF sharing
+      const { shareSalarySlipPdf } = await import("@/lib/salary-pdf");
       const outcome = await shareSalarySlipPdf(data.slip, {
         serverPdfUrl: buildServerPdfUrl(data.slip),
       });
@@ -642,7 +645,7 @@ export default function SalarySlipScreen({
               <button
                 type="button"
                 disabled={downloading}
-                onClick={handleDownloadPdf}
+                onClick={() => void handleDownloadPdf()}
                 className="px-4 py-2 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" />

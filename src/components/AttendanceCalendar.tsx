@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { memo } from "react";
 
 export interface CalendarAttendanceItem {
   dutyDate: string; // YYYY-MM-DD
@@ -81,7 +81,7 @@ function isOutPending(item: CalendarAttendanceItem): boolean {
   return !raw || raw === "PENDING" || raw === "PENDING OUT";
 }
 
-export default function AttendanceCalendar({
+function AttendanceCalendar({
   year,
   month,
   items,
@@ -325,3 +325,5 @@ export default function AttendanceCalendar({
     </div>
   );
 }
+
+export default memo(AttendanceCalendar);

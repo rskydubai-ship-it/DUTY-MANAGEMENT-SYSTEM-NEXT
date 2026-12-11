@@ -21,7 +21,7 @@ import {
   DEFAULT_SALARY_CONFIG,
   excelRound,
   SalaryExcelValidationResult,
-} from "@/lib/salary-calc";
+} from "@/lib/salary-constants";
 
 interface EmployeeLite {
   spNumber: string;
