@@ -6,6 +6,11 @@ import {
   SHIFT_DEFINITIONS,
   verifySessionToken,
 } from "@/lib/duty-utils";
+import {
+  buildRateLimitExceededResponse,
+  checkDistributedRateLimit,
+  RATE_LIMIT_RULES,
+} from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "sin1";
@@ -62,6 +67,17 @@ function mapDutyEntryRow(row: Record<string, unknown> | null) {
 
 export async function GET(req: NextRequest) {
   try {
+    const rateResult = await checkDistributedRateLimit(
+      req,
+      RATE_LIMIT_RULES.EMPLOYEES_VALIDATE_GET
+    );
+    if (!rateResult.allowed) {
+      return buildRateLimitExceededResponse(
+        rateResult,
+        RATE_LIMIT_RULES.EMPLOYEES_VALIDATE_GET
+      );
+    }
+
     const token = req.cookies.get(SESSION_COOKIE)?.value;
     const session = verifySessionToken(token);
     const isAdmin = session?.role === "ADMIN";

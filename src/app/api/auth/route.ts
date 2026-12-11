@@ -27,32 +27,18 @@ import {
   resolveIndependentProfilePhotoUrl,
   validateBiometricProbe,
 } from "@/lib/biometrics";
+import {
+  evaluateEmployeeAccountAccess,
+  resolvePublicRegistrationApprovalState,
+} from "@/lib/account-guards";
+import {
+  buildAuthActionRateLimitRule,
+  buildRateLimitExceededResponse,
+  checkDistributedRateLimit,
+} from "@/lib/rate-limit";
 import { eq } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
-
-const RATE_WINDOW_MS = 60_000;
-const RATE_MAX = 20;
-const rateBuckets = new Map<string, number[]>();
-
-function isRateLimited(req: NextRequest, action: string): boolean {
-  const ip =
-    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    req.headers.get("x-real-ip") ||
-    "unknown";
-  const key = `${action}:${ip}`;
-  const now = Date.now();
-  const recent = (rateBuckets.get(key) || []).filter(
-    (ts) => now - ts < RATE_WINDOW_MS
-  );
-  if (recent.length >= RATE_MAX) {
-    rateBuckets.set(key, recent);
-    return true;
-  }
-  recent.push(now);
-  rateBuckets.set(key, recent);
-  return false;
-}
 
 export async function GET(req: NextRequest) {
   try {
@@ -104,13 +90,12 @@ export async function GET(req: NextRequest) {
       .from(userAccounts)
       .where(eq(userAccounts.spNumber, session.identifier));
 
-    if (
-      !emp ||
-      !account ||
-      !emp.isMasterActive ||
-      account.accountStatus === "DEACTIVATED" ||
-      account.accountStatus === "REJECTED"
-    ) {
+    const accessCheck = evaluateEmployeeAccountAccess({
+      isMasterActive: emp?.isMasterActive,
+      accountStatus: account?.accountStatus,
+    });
+
+    if (!emp || !account || !accessCheck.allowed) {
       const blocked = NextResponse.json({
         authenticated: false,
         session: null,
@@ -175,13 +160,13 @@ export async function POST(req: NextRequest) {
     if (
       ["EMPLOYEE_LOGIN", "ADMIN_LOGIN", "FORGOT_PASSWORD", "REGISTER"].includes(
         action
-      ) &&
-      isRateLimited(req, action)
+      )
     ) {
-      return NextResponse.json(
-        { error: "Too many attempts. Please wait a minute and try again." },
-        { status: 429 }
-      );
+      const authLimitRule = buildAuthActionRateLimitRule(action);
+      const rateResult = await checkDistributedRateLimit(req, authLimitRule);
+      if (!rateResult.allowed) {
+        return buildRateLimitExceededResponse(rateResult, authLimitRule);
+      }
     }
 
     if (action === "LOGOUT") {
@@ -206,7 +191,6 @@ export async function POST(req: NextRequest) {
         body.faceDescriptor,
         "REGISTER"
       );
-      const requireAdminApproval = body.requireAdminApproval !== false;
       const ALLOWED_SKILLS = new Set(["SKILLED", "SEMISKILLED", "UNSKILLED"]);
 
       if (!spNumber) {
@@ -346,9 +330,9 @@ export async function POST(req: NextRequest) {
 
       const resolvedSkillMatrix = rawSkillMatrix;
 
-      const initialStatus = requireAdminApproval
-        ? "PENDING_APPROVAL"
-        : "ACTIVE";
+      // SECURITY: Always force PENDING_APPROVAL server-side on public REGISTER.
+      // Never trust any client-supplied requireAdminApproval / accountStatus / approvedBy field.
+      const approvalState = resolvePublicRegistrationApprovalState(body);
 
       await uploadPrivateImageIfConfigured({
         bucket: "face-profiles",
@@ -362,9 +346,9 @@ export async function POST(req: NextRequest) {
           spNumber,
           phoneNumber,
           passwordHash: hashPassword(password),
-          accountStatus: initialStatus,
-          approvedBy: initialStatus === "ACTIVE" ? "AUTO_VERIFIED_MASTER" : null,
-          approvedAt: initialStatus === "ACTIVE" ? nowIst.isoIst : null,
+          accountStatus: approvalState.accountStatus,
+          approvedBy: approvalState.approvedBy,
+          approvedAt: approvalState.approvedAt,
           lastLoginAt: null,
         });
 
@@ -420,7 +404,7 @@ export async function POST(req: NextRequest) {
           afterSnapshot: JSON.stringify({
             fullName: masterEmp.fullName,
             skillMatrix: resolvedSkillMatrix,
-            accountStatus: initialStatus,
+            accountStatus: approvalState.accountStatus,
             faceEnrolled: true,
             biometricModel: BIOMETRIC_MODEL_VERSION,
             livenessVerified: validatedPayload.liveness.verified,
@@ -431,13 +415,10 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        accountStatus: initialStatus,
+        accountStatus: approvalState.accountStatus,
         employeeName: masterEmp.fullName,
         spNumber,
-        message:
-          initialStatus === "PENDING_APPROVAL"
-            ? `Registration submitted for ${masterEmp.fullName} (${spNumber}). Pending Administrator approval.`
-            : `Registration activated for ${masterEmp.fullName} (${spNumber}). You may now log in.`,
+        message: `Registration submitted for ${masterEmp.fullName} (${spNumber}). Pending Administrator approval.`,
       });
     }
 
@@ -469,32 +450,15 @@ export async function POST(req: NextRequest) {
         .from(employees)
         .where(eq(employees.spNumber, spNumber));
 
-      if (!emp || !emp.isMasterActive) {
-        return NextResponse.json(
-          { error: "Your employee record is inactive. Contact the Administrator." },
-          { status: 403 }
-        );
-      }
+      const loginAccess = evaluateEmployeeAccountAccess({
+        isMasterActive: emp?.isMasterActive,
+        accountStatus: account.accountStatus,
+      });
 
-      if (account.accountStatus === "PENDING_APPROVAL") {
+      if (!emp || !loginAccess.allowed) {
         return NextResponse.json(
-          {
-            error:
-              "Your registration is Pending Administrator Approval. Please wait for approval before logging in.",
-          },
-          { status: 403 }
-        );
-      }
-
-      if (
-        account.accountStatus === "DEACTIVATED" ||
-        account.accountStatus === "REJECTED"
-      ) {
-        return NextResponse.json(
-          {
-            error: `Your account is ${account.accountStatus}. Please contact the Administrator.`,
-          },
-          { status: 403 }
+          { error: loginAccess.error },
+          { status: loginAccess.status }
         );
       }
 
@@ -624,15 +588,20 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      if (
-        account.accountStatus === "DEACTIVATED" ||
-        account.accountStatus === "REJECTED"
-      ) {
+      const [emp] = await db
+        .select({ isMasterActive: employees.isMasterActive })
+        .from(employees)
+        .where(eq(employees.spNumber, spNumber));
+
+      const resetAccess = evaluateEmployeeAccountAccess({
+        isMasterActive: emp?.isMasterActive,
+        accountStatus: account.accountStatus,
+      });
+
+      if (!resetAccess.allowed) {
         return NextResponse.json(
-          {
-            error: `Your account is ${account.accountStatus}. Contact the Administrator.`,
-          },
-          { status: 403 }
+          { error: resetAccess.error },
+          { status: resetAccess.status }
         );
       }
 
@@ -719,6 +688,23 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      if (session.role === "EMPLOYEE") {
+        const [empAcc] = await db
+          .select({ accountStatus: userAccounts.accountStatus })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, targetSp));
+        const access = evaluateEmployeeAccountAccess({
+          isMasterActive: emp.isMasterActive,
+          accountStatus: empAcc?.accountStatus,
+        });
+        if (!access.allowed) {
+          return NextResponse.json(
+            { error: access.error },
+            { status: access.status }
+          );
+        }
+      }
+
       await uploadPrivateImageIfConfigured({
         bucket: "profile-photos",
         path: `${targetSp}/avatar.png`,
@@ -791,6 +777,23 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      if (session.role === "EMPLOYEE") {
+        const [empAcc] = await db
+          .select({ accountStatus: userAccounts.accountStatus })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, targetSp));
+        const access = evaluateEmployeeAccountAccess({
+          isMasterActive: emp.isMasterActive,
+          accountStatus: empAcc?.accountStatus,
+        });
+        if (!access.allowed) {
+          return NextResponse.json(
+            { error: access.error },
+            { status: access.status }
+          );
+        }
+      }
+
       // STRICT IMAGE SEPARATION: Removing DP clears ONLY `employees.profile_photo_url`
       // and NEVER alters or deletes `face_profiles` biometric recognition data.
       await db.transaction(async (tx) => {
@@ -838,10 +841,20 @@ export async function POST(req: NextRequest) {
         .from(employees)
         .where(eq(employees.spNumber, session.identifier));
 
-      if (!emp || !emp.isMasterActive) {
+      const [empAcc] = await db
+        .select({ accountStatus: userAccounts.accountStatus })
+        .from(userAccounts)
+        .where(eq(userAccounts.spNumber, session.identifier));
+
+      const profileAccess = evaluateEmployeeAccountAccess({
+        isMasterActive: emp?.isMasterActive,
+        accountStatus: empAcc?.accountStatus,
+      });
+
+      if (!emp || !profileAccess.allowed) {
         return NextResponse.json(
-          { error: "Active employee record not found." },
-          { status: 404 }
+          { error: profileAccess.error || "Active employee record not found." },
+          { status: emp ? profileAccess.status : 404 }
         );
       }
 

@@ -30,6 +30,12 @@ import {
   resolveIndependentProfilePhotoUrl,
   validateBiometricProbe,
 } from "@/lib/biometrics";
+import { evaluateEmployeeAccountAccess } from "@/lib/account-guards";
+import {
+  buildRateLimitExceededResponse,
+  checkDistributedRateLimit,
+  RATE_LIMIT_RULES,
+} from "@/lib/rate-limit";
 import { and, desc, eq, isNull, or } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
@@ -128,6 +134,26 @@ export async function GET(req: NextRequest) {
 
     if (session.role === "EMPLOYEE") {
       spNumber = session.identifier;
+      const [[empRow], [accRow]] = await Promise.all([
+        db
+          .select({ isMasterActive: employees.isMasterActive })
+          .from(employees)
+          .where(eq(employees.spNumber, spNumber)),
+        db
+          .select({ accountStatus: userAccounts.accountStatus })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, spNumber)),
+      ]);
+      const access = evaluateEmployeeAccountAccess({
+        isMasterActive: empRow?.isMasterActive,
+        accountStatus: accRow?.accountStatus,
+      });
+      if (!access.allowed) {
+        return NextResponse.json(
+          { error: access.error },
+          { status: access.status }
+        );
+      }
     } else if (selfOnly) {
       const { linkedSpNumber } = await resolveAdminEmployee(session.identifier);
       if (!linkedSpNumber) {
@@ -319,6 +345,17 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const rateResult = await checkDistributedRateLimit(
+      req,
+      RATE_LIMIT_RULES.DUTY_POST
+    );
+    if (!rateResult.allowed) {
+      return buildRateLimitExceededResponse(
+        rateResult,
+        RATE_LIMIT_RULES.DUTY_POST
+      );
+    }
+
     await ensureAdminBootstrapped();
     const body = await req.json();
     const punchType = body.punchType as "DUTY_IN" | "DUTY_OUT";
