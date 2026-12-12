@@ -73,6 +73,28 @@ interface AppUpdaterNativePlugin {
 const AppUpdaterNative = registerPlugin<AppUpdaterNativePlugin>("AppUpdater");
 
 const RESUME_CHECK_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
+const SESSION_DISMISSED_VC_KEY = "dms_android_update_dismissed_vc";
+
+function readSessionDismissedVersionCode(): number | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_DISMISSED_VC_KEY);
+    if (!raw) return null;
+    const num = Number(raw);
+    return Number.isInteger(num) && num >= 1 ? num : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionDismissedVersionCode(vc: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(SESSION_DISMISSED_VC_KEY, String(vc));
+  } catch {
+    // Storage unavailable in restricted WebView context; in-memory state still applies
+  }
+}
 
 type UpdateFlowPhase =
   | "IDLE"
@@ -127,7 +149,7 @@ export default function AndroidAppUpdater() {
   const [installedInfo, setInstalledInfo] =
     useState<InstalledAndroidAppInfo | null>(null);
   const [dismissedVersionCode, setDismissedVersionCode] = useState<number | null>(
-    null
+    () => readSessionDismissedVersionCode()
   );
   const [phase, setPhase] = useState<UpdateFlowPhase>("IDLE");
   const [progress, setProgress] = useState<DownloadProgressEvent>({
@@ -321,6 +343,7 @@ export default function AndroidAppUpdater() {
     }
     setPhase("IDLE");
     setErrorMessage(null);
+    writeSessionDismissedVersionCode(decision.config.versionCode);
     setDismissedVersionCode(decision.config.versionCode);
   };
 
