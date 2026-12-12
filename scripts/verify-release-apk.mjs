@@ -240,7 +240,9 @@ function main() {
       fail("Compiled APK is missing xml/file_paths FileProvider resource.");
     }
     const fpSlice = resDump.slice(fpIdx, fpIdx + 400);
-    const fpPathMatch = fpSlice.match(/\((res\/[^\s)]+\.xml)\)/);
+    const fpPathMatch =
+      fpSlice.match(/\(file\)\s+(res\/[^\s]+\.xml)/i) ||
+      fpSlice.match(/(res\/[^\s"')]+\.xml)/i);
     if (!fpPathMatch) {
       fail("Unable to resolve compiled xml/file_paths path in APK resources.");
     }
