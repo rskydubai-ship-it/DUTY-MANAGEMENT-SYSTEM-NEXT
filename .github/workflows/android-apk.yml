@@ -382,6 +382,16 @@ jobs:
           chmod 600 "$KEYSTORE_FILE"
           export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
 
+          # Verify PKCS12 keystore opens cleanly with alias 'duty-management' and matches pinned SHA-256 (public cert metadata only — never prints secrets)
+          KEYTOOL_OUT="$(keytool -list -v -keystore "$KEYSTORE_FILE" -storetype PKCS12 -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD)"
+          echo "$KEYTOOL_OUT" | grep -E '^(Alias name:|Entry type:|Owner:|Issuer:|Valid from:|.*SHA1:|.*SHA256:)'
+          KS_SHA256="$(echo "$KEYTOOL_OUT" | awk '/SHA256:/ {print $2; exit}' | tr -cd '0-9a-fA-F' | tr '[:upper:]' '[:lower:]')"
+          PIN_SHA256="$(echo "$PINNED_RELEASE_CERT_SHA256" | tr -cd '0-9a-fA-F' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$KS_SHA256" ] || [ "$KS_SHA256" != "$PIN_SHA256" ]; then
+            echo "::error::PKCS12 keystore certificate SHA-256 does not match the locked permanent certificate fingerprint."
+            exit 1
+          fi
+
           chmod +x android/gradlew
           cd android
           ./gradlew assembleRelease --no-daemon

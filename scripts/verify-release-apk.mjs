@@ -178,11 +178,17 @@ function main() {
   if (signerCount !== 1) {
     fail("APK must have exactly 1 signer.", { signerCount });
   }
+  const v1Verified = /Verified using v1 scheme.*?:\s*true/i.test(sigOut);
   const v2Verified = /Verified using v2 scheme.*?:\s*true/i.test(sigOut);
+  const v3Verified = /Verified using v3 scheme.*?:\s*true/i.test(sigOut);
   if (!v2Verified) {
     fail("APK must be verified using APK Signature Scheme v2.");
   }
 
+  const signerDnMatch = sigOut.match(/Signer #1 certificate DN:\s*(.+)/i);
+  const signerSha1Match = sigOut.match(
+    /Signer #1 certificate SHA-1 digest:\s*([a-fA-F0-9:]+)/i
+  );
   const certSha256Match = sigOut.match(
     /Signer #1 certificate SHA-256 digest:\s*([a-fA-F0-9:]+)/i
   );
@@ -203,6 +209,9 @@ function main() {
       "APK has application-debuggable flag set. Release APKs must NOT be debug-signed or debuggable."
     );
   }
+  if (!badging.includes("android.permission.REQUEST_INSTALL_PACKAGES")) {
+    fail("APK is missing required android.permission.REQUEST_INSTALL_PACKAGES permission.");
+  }
   if (opts.expectedVersionCode > 0 && versionCode !== opts.expectedVersionCode) {
     fail("APK versionCode does not match expected versionCode.", {
       expected: opts.expectedVersionCode,
@@ -222,6 +231,38 @@ function main() {
     });
   }
 
+  // 2b. Verify compiled FileProvider xml/file_paths resource (compatible with AGP 8 release resource path shortening)
+  let filePathsResource = "";
+  try {
+    const resDump = runTool(opts.aapt2, ["dump", "resources", opts.apk]);
+    const fpIdx = resDump.indexOf("xml/file_paths");
+    if (fpIdx === -1) {
+      fail("Compiled APK is missing xml/file_paths FileProvider resource.");
+    }
+    const fpSlice = resDump.slice(fpIdx, fpIdx + 400);
+    const fpPathMatch = fpSlice.match(/\((res\/[^\s)]+\.xml)\)/);
+    if (!fpPathMatch) {
+      fail("Unable to resolve compiled xml/file_paths path in APK resources.");
+    }
+    filePathsResource = fpPathMatch[1];
+    const xmlTree = runTool(opts.aapt2, [
+      "dump",
+      "xmltree",
+      opts.apk,
+      "--file",
+      filePathsResource,
+    ]);
+    if (!xmlTree.includes("apk-updates/")) {
+      fail("Compiled xml/file_paths is missing apk-updates/ FileProvider cache path.", {
+        filePathsResource,
+      });
+    }
+  } catch (err) {
+    fail("Failed to verify FileProvider xml/file_paths resource in APK.", {
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   // 3. Extract & verify packaged Capacitor config, plugins, and zero staging references
   const tmpDir = fs.mkdtempSync(path.join(path.dirname(opts.apk), "verify-apk-"));
   try {
@@ -235,7 +276,6 @@ function main() {
             tmpDir,
             "assets/capacitor.config.json",
             "assets/capacitor.plugins.json",
-            "res/xml/file_paths.xml",
             "assets/public/offline.html",
           ]
         : [
@@ -244,7 +284,6 @@ function main() {
             opts.apk,
             "assets/capacitor.config.json",
             "assets/capacitor.plugins.json",
-            "res/xml/file_paths.xml",
             "assets/public/offline.html",
             "-d",
             tmpDir,
@@ -315,10 +354,16 @@ function main() {
       debuggable: false,
       sizeBytes: stat.size,
       apkSha256: sha256,
+      signerDn: signerDnMatch ? signerDnMatch[1].trim() : "",
+      signingSchemes: { v1: v1Verified, v2: v2Verified, v3: v3Verified },
+      signingCertSha1: signerSha1Match
+        ? normalizeHex(signerSha1Match[1]).toUpperCase().match(/.{2}/g).join(":")
+        : "",
       signingCertSha256: actualCertHex
         .toUpperCase()
         .match(/.{2}/g)
         .join(":"),
+      filePathsResource,
       serverUrl,
       plugins: pkgs,
     };
