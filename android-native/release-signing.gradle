@@ -1,0 +1,59 @@
+// Permanent PKCS12 Release Signing Configuration — Duty Management System (Account 1)
+// Applied cleanly to android/app/build.gradle by GitHub Actions.
+// STRICT RULE: Release builds MUST sign with the permanent duty-management-release.p12
+// keystore via environment secrets. Never falls back to an ephemeral debug keystore.
+
+def dmsKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+def dmsStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+def dmsKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+def dmsKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+
+android {
+    signingConfigs {
+        release {
+            if (dmsKeystorePath && dmsStorePassword && dmsKeyAlias && dmsKeyPassword) {
+                if (dmsKeyAlias != "duty-management") {
+                    throw new GradleException(
+                        "Forbidden ANDROID_KEY_ALIAS: release builds must strictly use permanent alias 'duty-management'."
+                    )
+                }
+                storeFile file(dmsKeystorePath)
+                storeType "PKCS12"
+                storePassword dmsStorePassword
+                keyAlias dmsKeyAlias
+                keyPassword dmsKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+    buildTypes {
+        release {
+            debuggable false
+            minifyEnabled false
+            if (dmsKeystorePath && dmsStorePassword && dmsKeyAlias && dmsKeyPassword) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}
+
+gradle.taskGraph.whenReady { taskGraph ->
+    def buildingRelease = taskGraph.allTasks.any { t ->
+        t.name.toLowerCase().contains("assemblerelease") ||
+        t.name.toLowerCase().contains("bundlerelease")
+    }
+    if (buildingRelease) {
+        if (!dmsKeystorePath || !dmsStorePassword || !dmsKeyAlias || !dmsKeyPassword) {
+            throw new GradleException(
+                "Missing permanent release signing environment variables. Refusing to build an unsigned or debug-signed release APK."
+            )
+        }
+        if (!file(dmsKeystorePath).exists()) {
+            throw new GradleException(
+                "Permanent release keystore file does not exist at ANDROID_KEYSTORE_PATH."
+            )
+        }
+    }
+}

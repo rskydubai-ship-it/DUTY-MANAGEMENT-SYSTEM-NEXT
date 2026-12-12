@@ -24,6 +24,7 @@ import {
   Award,
   CalendarClock,
   Megaphone,
+  Smartphone,
 } from "lucide-react";
 import type { SafetyPassData } from "./SafetyPassModal";
 import LiquidGlassCard from "./LiquidGlassCard";
@@ -65,6 +66,18 @@ const AdminAdsSection = dynamic(() => import("./AdminAdsSection"), {
     </LiquidGlassCard>
   ),
 });
+
+const AdminAppUpdateSection = dynamic(
+  () => import("./AdminAppUpdateSection"),
+  {
+    ssr: false,
+    loading: () => (
+      <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+        Loading Android App Update Manager...
+      </LiquidGlassCard>
+    ),
+  }
+);
 
 export interface AdminEmployee {
   id: number;
@@ -148,7 +161,8 @@ type AdminTab =
   | "EMPLOYEES"
   | "SALARY_MODIFICATION"
   | "DUTY_PUNCH_MODIFICATION"
-  | "ADS";
+  | "ADS"
+  | "APP_UPDATES";
 
 type OverviewBoxKey =
   | "PENDING_REGISTRATION"
@@ -542,6 +556,11 @@ export default function AdminConsole({
       id: "ADS",
       label: "ADS",
       icon: Megaphone,
+    },
+    {
+      id: "APP_UPDATES",
+      label: "APP UPDATES",
+      icon: Smartphone,
     },
   ];
 
@@ -1659,6 +1678,11 @@ export default function AdminConsole({
       {/* TAB 6: ADS (LOGIN SCREEN ADVERTISEMENT MANAGER)                   */}
       {/* ================================================================= */}
       {tab === "ADS" && <AdminAdsSection onNotice={onNotice} />}
+
+      {/* ================================================================= */}
+      {/* TAB 7: ANDROID APP UPDATES (IN-APP APK UPDATE CONTROLLER)         */}
+      {/* ================================================================= */}
+      {tab === "APP_UPDATES" && <AdminAppUpdateSection onNotice={onNotice} />}
 
       {/* EDIT EMPLOYEE LIQUID GLASS MODAL */}
       {editingEmp && (
