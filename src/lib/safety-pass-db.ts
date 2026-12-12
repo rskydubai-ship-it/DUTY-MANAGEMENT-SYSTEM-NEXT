@@ -250,3 +250,93 @@ export function buildSafeSafetyPassDbError(
     message: fallbackMessage,
   };
 }
+
+export interface CoreSafetyPassInsertInput {
+  spNumber: string;
+  employeeId: number;
+  passNumber: string;
+  issueDate: string;
+  expiryDate: string;
+  hazardClearanceLevel: string;
+  passImageData: string;
+  issuedByAdmin: string;
+  isActive?: boolean;
+}
+
+type SqlExecutor = Pick<typeof db, "execute">;
+
+/**
+ * Inserts a default Safety Pass row using ONLY the core pre-0007 columns.
+ * Unlike `tx.insert(safetyPasses).values(...)` — where Drizzle emits all 18 schema
+ * columns including migration-0007 `storage_bucket` / `storage_path` — this explicit
+ * column list works identically on both pre-0007 Production databases and 0007-migrated
+ * databases (where 0007 columns default to NULL / 'SINGLE').
+ */
+export async function insertCoreSafetyPassRow(
+  executor: SqlExecutor,
+  input: CoreSafetyPassInsertInput
+): Promise<void> {
+  await executor.execute(sql`
+    INSERT INTO public.safety_passes (
+      sp_number,
+      employee_id,
+      pass_number,
+      issue_date,
+      expiry_date,
+      hazard_clearance_level,
+      pass_image_data,
+      issued_by_admin,
+      is_active
+    )
+    VALUES (
+      ${input.spNumber},
+      ${input.employeeId},
+      ${input.passNumber},
+      ${input.issueDate},
+      ${input.expiryDate},
+      ${input.hazardClearanceLevel},
+      ${input.passImageData},
+      ${input.issuedByAdmin},
+      ${input.isActive ?? true}
+    )
+  `);
+}
+
+/**
+ * Legacy pre-0007 upsert helper for single manual Safety Pass upload when migration
+ * 0007 columns are not yet present on `public.safety_passes`.
+ */
+export async function upsertLegacySafetyPassRow(
+  executor: SqlExecutor,
+  input: CoreSafetyPassInsertInput
+): Promise<void> {
+  await executor.execute(sql`
+    INSERT INTO public.safety_passes (
+      sp_number,
+      employee_id,
+      pass_number,
+      issue_date,
+      expiry_date,
+      hazard_clearance_level,
+      pass_image_data,
+      issued_by_admin,
+      is_active
+    )
+    VALUES (
+      ${input.spNumber},
+      ${input.employeeId},
+      ${input.passNumber},
+      ${input.issueDate},
+      ${input.expiryDate},
+      ${input.hazardClearanceLevel},
+      ${input.passImageData},
+      ${input.issuedByAdmin},
+      ${input.isActive ?? true}
+    )
+    ON CONFLICT (sp_number) DO UPDATE SET
+      pass_image_data = EXCLUDED.pass_image_data,
+      issued_by_admin = EXCLUDED.issued_by_admin,
+      is_active = EXCLUDED.is_active,
+      updated_at = NOW()
+  `);
+}

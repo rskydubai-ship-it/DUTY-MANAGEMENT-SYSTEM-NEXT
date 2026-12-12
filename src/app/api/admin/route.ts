@@ -28,7 +28,9 @@ import {
 } from "@/lib/supabase";
 import {
   hasSafetyPassStorageSchema,
+  insertCoreSafetyPassRow,
   selectSafetyPassBySp,
+  upsertLegacySafetyPassRow,
 } from "@/lib/safety-pass-db";
 import { decodeAndValidateSafetyPassDataUrl } from "@/lib/safety-pass-validation";
 import {
@@ -944,9 +946,12 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 5. ADD NEW EMPLOYEE TO MASTER DATABASE
+    // 5. ADD NEW EMPLOYEE TO MASTER DATABASE (Mobile number intentionally omitted — collected during Employee Registration)
     if (action === "ADD_EMPLOYEE") {
-      const spNumber = String(body.spNumber || "").trim().toUpperCase();
+      const spNumber = String(body.spNumber || "")
+        .trim()
+        .toUpperCase()
+        .replace(/\s+/g, "");
       const fullName = String(body.fullName || "").trim();
       const department =
         String(body.department || "").trim() || "DISPATCH";
@@ -955,7 +960,6 @@ export async function POST(req: NextRequest) {
       const skillMatrix = parseVerifiedSkillMatrix(body.skillMatrix);
       const uanNumber = String(body.uanNumber || "").trim() || null;
       const esicNumber = String(body.esicNumber || "").trim() || null;
-      const phoneNumber = String(body.phoneNumber || "").replace(/[^\d]/g, "");
       const defaultShift = String(body.defaultShift || "A")
         .trim()
         .toUpperCase();
@@ -979,7 +983,7 @@ export async function POST(req: NextRequest) {
       const [dup] = await db
         .select()
         .from(employees)
-        .where(eq(employees.spNumber, spNumber));
+        .where(sql`UPPER(${employees.spNumber}) = ${spNumber}`);
 
       if (dup) {
         return NextResponse.json(
@@ -1013,14 +1017,15 @@ export async function POST(req: NextRequest) {
             skillMatrix,
             uanNumber,
             esicNumber,
-            phoneNumber: phoneNumber || null,
+            phoneNumber: null,
             defaultShift: SHIFT_DEFINITIONS[defaultShift] ? defaultShift : "A",
             profilePhotoUrl: null,
             isMasterActive: true,
           })
           .returning();
 
-        await tx.insert(safetyPasses).values({
+        // Schema-safe core insert: works on both pre-0007 Production and 0007-migrated databases
+        await insertCoreSafetyPassRow(tx, {
           spNumber,
           employeeId: ins[0].id,
           passNumber: passNo,
@@ -1691,31 +1696,20 @@ export async function POST(req: NextRequest) {
                 },
               });
           } else {
-            // Pre-0007 legacy database compatibility — preserves manual upload without crashing
-            await tx
-              .insert(safetyPasses)
-              .values({
-                spNumber: emp.spNumber,
-                employeeId: emp.id,
-                passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
-                issueDate: nowIst.dateStr,
-                expiryDate: String(body.expiryDate || "2028-12-31"),
-                hazardClearanceLevel: String(
-                  body.hazardClearanceLevel || "LEVEL-4 PLANT SAFETY CLEARANCE"
-                ),
-                passImageData: persistedImageData,
-                issuedByAdmin: adminUsername,
-                isActive: true,
-              })
-              .onConflictDoUpdate({
-                target: safetyPasses.spNumber,
-                set: {
-                  passImageData: persistedImageData,
-                  issuedByAdmin: adminUsername,
-                  isActive: true,
-                  updatedAt: new Date(),
-                },
-              });
+            // Pre-0007 legacy database compatibility — explicit core columns avoid Drizzle emitting missing 0007 columns
+            await upsertLegacySafetyPassRow(tx, {
+              spNumber: emp.spNumber,
+              employeeId: emp.id,
+              passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
+              issueDate: nowIst.dateStr,
+              expiryDate: String(body.expiryDate || "2028-12-31"),
+              hazardClearanceLevel: String(
+                body.hazardClearanceLevel || "LEVEL-4 PLANT SAFETY CLEARANCE"
+              ),
+              passImageData: persistedImageData,
+              issuedByAdmin: adminUsername,
+              isActive: true,
+            });
           }
 
           await tx.insert(auditLogs).values({
@@ -1905,7 +1899,7 @@ export async function POST(req: NextRequest) {
             .returning();
 
           const passNo = `SP-PASS-${spNumber.slice(-4)}`;
-          await tx.insert(safetyPasses).values({
+          await insertCoreSafetyPassRow(tx, {
             spNumber,
             employeeId: created.id,
             passNumber: passNo,
@@ -1955,8 +1949,69 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Unknown admin action." }, { status: 400 });
   } catch (error) {
     console.error("[Admin POST] Error:", error);
+    const e = error as {
+      code?: string;
+      message?: string;
+      cause?: { code?: string; message?: string };
+    } | null;
+    const pgCode = e?.code || e?.cause?.code || "";
+    const rawMsg = `${e?.message || ""} ${e?.cause?.message || ""}`;
+
+    if (pgCode === "23505") {
+      return NextResponse.json(
+        {
+          error:
+            "A record with this identifier already exists (for example, duplicate SP Number).",
+        },
+        { status: 409 }
+      );
+    }
+    if (pgCode === "23502") {
+      return NextResponse.json(
+        {
+          error:
+            "A required field is missing. Please verify all mandatory fields and try again.",
+        },
+        { status: 400 }
+      );
+    }
+    if (pgCode === "22P02") {
+      return NextResponse.json(
+        {
+          error:
+            "One or more entered values have an invalid format. Please review your input.",
+        },
+        { status: 400 }
+      );
+    }
+    if (pgCode === "42703") {
+      return NextResponse.json(
+        {
+          error:
+            "Database schema mismatch detected for this operation. Please contact the system administrator.",
+        },
+        { status: 503 }
+      );
+    }
+    if (
+      pgCode === "57P01" ||
+      pgCode === "53300" ||
+      /timeout|ECONNREFUSED|ENOTFOUND/i.test(rawMsg)
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "Database connection is temporarily unavailable. Please retry in a moment.",
+        },
+        { status: 503 }
+      );
+    }
+
     return NextResponse.json(
-      { error: "Administrator operation failed." },
+      {
+        error:
+          "Unable to complete the administrator action due to an unexpected server error. Please retry.",
+      },
       { status: 500 }
     );
   }

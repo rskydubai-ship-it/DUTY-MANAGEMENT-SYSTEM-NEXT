@@ -200,7 +200,6 @@ export default function AdminConsole({
     fullName: "",
     department: "DISPATCH",
     skillMatrix: "",
-    phoneNumber: "",
     uanNumber: "",
     esicNumber: "",
   });
@@ -1280,13 +1279,17 @@ export default function AdminConsole({
 
           {/* Add Master Employee & Bulk Master Import */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-3">
+            <LiquidGlassCard
+              data-testid="add-master-employee-card"
+              className="rounded-[2rem] p-5 sm:p-6 space-y-3"
+            >
               <h4 className="text-sm font-extrabold flex items-center gap-2">
                 <Plus className="w-4 h-4 text-cyan-400" /> Add Master Employee
               </h4>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
                   type="text"
+                  data-testid="add-emp-sp"
                   placeholder="SP Number *"
                   value={newEmp.spNumber}
                   onChange={(e) =>
@@ -1299,6 +1302,7 @@ export default function AdminConsole({
                 />
                 <input
                   type="text"
+                  data-testid="add-emp-name"
                   placeholder="Full Name *"
                   value={newEmp.fullName}
                   onChange={(e) =>
@@ -1307,6 +1311,7 @@ export default function AdminConsole({
                   className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
                 <select
+                  data-testid="add-emp-skill"
                   value={newEmp.skillMatrix}
                   onChange={(e) =>
                     setNewEmp({ ...newEmp, skillMatrix: e.target.value })
@@ -1320,6 +1325,7 @@ export default function AdminConsole({
                 </select>
                 <input
                   type="text"
+                  data-testid="add-emp-dept"
                   placeholder="Department (Default: DISPATCH)"
                   value={newEmp.department}
                   onChange={(e) =>
@@ -1328,16 +1334,8 @@ export default function AdminConsole({
                   className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
                 />
                 <input
-                  type="tel"
-                  placeholder="Phone Number"
-                  value={newEmp.phoneNumber}
-                  onChange={(e) =>
-                    setNewEmp({ ...newEmp, phoneNumber: e.target.value })
-                  }
-                  className="rounded-xl px-3 py-2 text-xs lg-input text-slate-900 dark:text-white"
-                />
-                <input
                   type="text"
+                  data-testid="add-emp-uan"
                   placeholder="UAN Number (optional)"
                   value={newEmp.uanNumber}
                   onChange={(e) =>
@@ -1347,21 +1345,44 @@ export default function AdminConsole({
                 />
                 <input
                   type="text"
+                  data-testid="add-emp-esic"
                   placeholder="ESIC Number (optional)"
                   value={newEmp.esicNumber}
                   onChange={(e) =>
                     setNewEmp({ ...newEmp, esicNumber: e.target.value })
                   }
-                  className="rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white sm:col-span-2"
+                  className="rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
                 />
               </div>
               <button
                 type="button"
+                data-testid="add-emp-submit"
                 disabled={busy}
                 onClick={async () => {
+                  const spClean = newEmp.spNumber
+                    .trim()
+                    .toUpperCase()
+                    .replace(/\s+/g, "");
+                  const nameClean = newEmp.fullName.trim();
+                  if (!spClean || !nameClean) {
+                    onNotice("error", "SP Number and Full Name are required.");
+                    return;
+                  }
+                  if (!newEmp.skillMatrix) {
+                    onNotice(
+                      "error",
+                      "Please select a verified Skill Matrix (SKILLED, SEMISKILLED, or UNSKILLED)."
+                    );
+                    return;
+                  }
                   const ok = await postAdmin({
                     action: "ADD_EMPLOYEE",
-                    ...newEmp,
+                    spNumber: spClean,
+                    fullName: nameClean,
+                    department: newEmp.department.trim() || "DISPATCH",
+                    skillMatrix: newEmp.skillMatrix,
+                    uanNumber: newEmp.uanNumber.trim(),
+                    esicNumber: newEmp.esicNumber.trim(),
                   });
                   if (ok) {
                     setNewEmp({
@@ -1369,7 +1390,6 @@ export default function AdminConsole({
                       fullName: "",
                       department: "DISPATCH",
                       skillMatrix: "",
-                      phoneNumber: "",
                       uanNumber: "",
                       esicNumber: "",
                     });
