@@ -437,6 +437,7 @@ jobs:
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
       PINNED_RELEASE_CERT_SHA256: "C5:76:1E:94:83:2B:42:F4:63:D8:A2:FA:72:95:75:62:F6:23:C4:9E:CE:74:E7:39:E3:8A:F8:D6:8E:21:62:C2"
       VERSION_NAME: ${{ needs.build-and-verify-apk.outputs.version_name }}
       VERSION_CODE: ${{ needs.build-and-verify-apk.outputs.version_code }}
@@ -488,6 +489,7 @@ jobs:
           fi
 
           gh release create "$VERSIONED_TAG" "$VERSIONED_FILE" \
+            --target main \
             --title "Duty Management System Android APK v${VERSION_NAME} (Code ${VERSION_CODE})" \
             --notes "${RELEASE_NOTES}"$'\n\n'"- Package ID: \`com.dutymanagement.system\`"$'\n'"- Version: \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)"$'\n'"- APK SHA-256: \`${EXPECTED_SHA256}\`"$'\n'"- Signing Cert SHA-256: \`${PINNED_RELEASE_CERT_SHA256}\`" \
             --latest=false
@@ -499,6 +501,7 @@ jobs:
             gh release upload latest-apk "$LATEST_FILE" --clobber
           else
             gh release create latest-apk "$LATEST_FILE" \
+              --target main \
               --title "Duty Management System v${VERSION_NAME} (Latest Release APK)" \
               --notes "Latest verified permanent-signed Release APK (v${VERSION_NAME}, code ${VERSION_CODE})." \
               --latest
