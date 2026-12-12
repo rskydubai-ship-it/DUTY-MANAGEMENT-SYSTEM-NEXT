@@ -1,44 +1,127 @@
-name: Build Duty Management System Android APK
+name: Smart Android Release APK Build & Publish
 
 on:
-  workflow_dispatch:
-    inputs:
-      server_url_override:
-        description: "Optional HTTPS URL override (defaults to repository variable CAPACITOR_SERVER_URL)"
-        type: string
-        required: false
-        default: ""
   push:
     branches:
       - main
-    paths:
-      - ".github/workflows/android-apk.yml"
-      - "capacitor.config.ts"
-      - "package.json"
-      - "package-lock.json"
-      - "public/**"
-      - "assets/android-icons/**"
+  workflow_dispatch:
+    inputs:
+      requires_apk_build:
+        description: "Force Android Release APK build (REQUIRES_APK_BUILD=true)"
+        type: boolean
+        required: false
+        default: true
+      update_mode:
+        description: "In-app update prompt mode for published version.json"
+        type: choice
+        required: false
+        default: "OPTIONAL"
+        options:
+          - OPTIONAL
+          - MANDATORY
+      minimum_supported_version_code:
+        description: "Optional minimumSupportedVersionCode override (integer; leave blank to keep current)"
+        type: string
+        required: false
+        default: ""
+      release_notes:
+        description: "Optional release notes displayed in the Android update dialog"
+        type: string
+        required: false
+        default: ""
+      server_url_override:
+        description: "Optional Production HTTPS URL override (defaults to repository variable CAPACITOR_SERVER_URL)"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: android-apk-release
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  build-android-apk:
-    name: Build & Verify Android APK
+  detect-apk-changes:
+    name: Smart APK Change Detection
     runs-on: ubuntu-latest
+    outputs:
+      build_required: ${{ steps.detect.outputs.build_required }}
+      trigger_category: ${{ steps.detect.outputs.trigger_category }}
+      reason: ${{ steps.detect.outputs.reason }}
+      matched_files: ${{ steps.detect.outputs.matched_files }}
+
+    steps:
+      - name: Checkout source code (full history for accurate diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Evaluate whether Android APK rebuild is required
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          MANUAL_OVERRIDE="false"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.requires_apk_build }}" = "true" ]; then
+            MANUAL_OVERRIDE="true"
+          fi
+          node scripts/detect-apk-changes.mjs \
+            --before "${{ github.event.before || '' }}" \
+            --after "${{ github.sha }}" \
+            --manual-override "$MANUAL_OVERRIDE"
+
+      - name: Write change detection summary
+        shell: bash
+        run: |
+          {
+            echo "## Smart Android APK Change Detection"
+            echo ""
+            echo "- **APK Rebuild Required:** \`${{ steps.detect.outputs.build_required }}\`"
+            echo "- **Trigger Category:** \`${{ steps.detect.outputs.trigger_category }}\`"
+            echo "- **Reason:** ${{ steps.detect.outputs.reason }}"
+            if [ -n "${{ steps.detect.outputs.matched_files }}" ]; then
+              echo "- **Matched Files:** \`${{ steps.detect.outputs.matched_files }}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-and-verify-apk:
+    name: Build, Sign & Verify Release APK
+    runs-on: ubuntu-latest
+    needs: detect-apk-changes
+    if: needs.detect-apk-changes.outputs.build_required == 'true'
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      previous_version_code: ${{ steps.version.outputs.previous_version_code }}
+      minimum_supported_version_code: ${{ steps.version.outputs.minimum_supported_version_code }}
+      update_mode: ${{ steps.version.outputs.update_mode }}
+      release_notes: ${{ steps.version.outputs.release_notes }}
+      apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
+      apk_size_bytes: ${{ steps.verify.outputs.apk_size_bytes }}
+      artifact_name: ${{ steps.version.outputs.artifact_name }}
 
     env:
       CAPACITOR_SERVER_URL: ${{ inputs.server_url_override || vars.CAPACITOR_SERVER_URL }}
+      PINNED_RELEASE_CERT_SHA256: "C5:76:1E:94:83:2B:42:F4:63:D8:A2:FA:72:95:75:62:F6:23:C4:9E:CE:74:E7:39:E3:8A:F8:D6:8E:21:62:C2"
 
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Validate CAPACITOR_SERVER_URL
+      - name: Validate Production server URL and permanent PKCS12 signing prerequisites
         shell: bash
+        env:
+          HAS_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+          CONFIGURED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
+          set -euo pipefail
           if [ -z "$CAPACITOR_SERVER_URL" ]; then
-            echo "::error::CAPACITOR_SERVER_URL repository variable is missing. Set it in GitHub Repo Settings -> Variables -> Actions."
+            echo "::error::CAPACITOR_SERVER_URL repository variable is missing."
             exit 1
           fi
           case "$CAPACITOR_SERVER_URL" in
@@ -48,6 +131,98 @@ jobs:
               exit 1
               ;;
           esac
+          if echo "$CAPACITOR_SERVER_URL" | grep -Eiq "mzsbdrcutishfoftljsd|dms-account1-staging|rskydubai-8194\.vercel\.app"; then
+            echo "::error::Refusing to build a Production release APK pointing to a staging or preview URL."
+            exit 1
+          fi
+
+          if [ "$HAS_KS_B64" != "true" ] || [ "$HAS_KS_PASS" != "true" ] || [ "$HAS_KEY_ALIAS" != "true" ] || [ "$HAS_KEY_PASS" != "true" ]; then
+            echo "::error::Permanent PKCS12 release signing secrets are incomplete. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Repo Secrets. Never falls back to debug signing."
+            exit 1
+          fi
+
+          if [ -n "$CONFIGURED_CERT_SHA256" ]; then
+            NORM_VAR="$(echo "$CONFIGURED_CERT_SHA256" | tr -cd '0-9a-fA-F' | tr '[:upper:]' '[:lower:]')"
+            NORM_PIN="$(echo "$PINNED_RELEASE_CERT_SHA256" | tr -cd '0-9a-fA-F' | tr '[:upper:]' '[:lower:]')"
+            if [ "$NORM_VAR" != "$NORM_PIN" ]; then
+              echo "::error::ANDROID_SIGNING_CERT_SHA256 repository variable does not match the locked permanent certificate fingerprint."
+              exit 1
+            fi
+          fi
+          echo "Validated Production URL and permanent PKCS12 signing secret presence."
+
+      - name: Determine next monotonic Android versionCode & update policy
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_UPDATE_MODE: ${{ inputs.update_mode || 'OPTIONAL' }}
+          INPUT_MIN_VC: ${{ inputs.minimum_supported_version_code || '' }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASELINE_VC=12
+          PUBLISHED_VC=0
+          PUBLISHED_MIN_VC=12
+          TAG_MAX_VC=0
+
+          # 1. Check current published version.json from latest-apk release (if available)
+          VERSION_JSON="$(curl -fsSL --max-time 15 "https://github.com/${GITHUB_REPOSITORY}/releases/download/latest-apk/version.json" 2>/dev/null || true)"
+          if [ -n "$VERSION_JSON" ]; then
+            PUBLISHED_VC="$(node -e 'try{const d=JSON.parse(process.argv[1]); console.log(Number.isInteger(d.versionCode)?d.versionCode:0)}catch{console.log(0)}' "$VERSION_JSON")"
+            PUBLISHED_MIN_VC="$(node -e 'try{const d=JSON.parse(process.argv[1]); console.log(Number.isInteger(d.minimumSupportedVersionCode)?d.minimumSupportedVersionCode:12)}catch{console.log(12)}' "$VERSION_JSON")"
+          fi
+
+          # 2. Check existing apk-v1.0.* release tags so versionCode can NEVER regress or collide
+          TAGS="$(gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null || true)"
+          if [ -n "$TAGS" ]; then
+            TAG_MAX_VC="$(echo "$TAGS" | awk -F'.' '/^apk-v1\.0\.[0-9]+$/ {if ($3+0 > max) max=$3+0} END {print max+0}')"
+          fi
+
+          PREVIOUS_VC="$BASELINE_VC"
+          if [ "$PUBLISHED_VC" -gt "$PREVIOUS_VC" ]; then PREVIOUS_VC="$PUBLISHED_VC"; fi
+          if [ "$TAG_MAX_VC" -gt "$PREVIOUS_VC" ]; then PREVIOUS_VC="$TAG_MAX_VC"; fi
+
+          NEXT_VC=$((PREVIOUS_VC + 1))
+          NEXT_VERSION_NAME="1.0.${NEXT_VC}"
+
+          UPDATE_MODE="$(echo "$INPUT_UPDATE_MODE" | tr '[:lower:]' '[:upper:]')"
+          if [ "$UPDATE_MODE" != "MANDATORY" ]; then
+            UPDATE_MODE="OPTIONAL"
+          fi
+
+          if [ -n "$INPUT_MIN_VC" ] && echo "$INPUT_MIN_VC" | grep -Eq '^[0-9]+$'; then
+            MIN_SUPPORTED_VC="$INPUT_MIN_VC"
+          elif [ "$UPDATE_MODE" = "MANDATORY" ]; then
+            MIN_SUPPORTED_VC="$NEXT_VC"
+          else
+            MIN_SUPPORTED_VC="$PUBLISHED_MIN_VC"
+          fi
+          if [ "$MIN_SUPPORTED_VC" -gt "$NEXT_VC" ]; then
+            MIN_SUPPORTED_VC="$NEXT_VC"
+          fi
+
+          if [ -n "$INPUT_RELEASE_NOTES" ]; then
+            NOTES="$INPUT_RELEASE_NOTES"
+          else
+            NOTES="Release v${NEXT_VERSION_NAME} (signed with permanent Duty Management System release certificate; includes in-app updater and stability enhancements)."
+          fi
+
+          ARTIFACT_NAME="DutyManagementSystem-release-v${NEXT_VERSION_NAME}-apk"
+
+          echo "previous_version_code=${PREVIOUS_VC}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${NEXT_VC}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${NEXT_VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "minimum_supported_version_code=${MIN_SUPPORTED_VC}" >> "$GITHUB_OUTPUT"
+          echo "update_mode=${UPDATE_MODE}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_notes<<__DMS_NOTES_EOF__"
+            echo "$NOTES"
+            echo "__DMS_NOTES_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved monotonic version: v${NEXT_VERSION_NAME} (versionCode=${NEXT_VC}, previous=${PREVIOUS_VC}, minSupported=${MIN_SUPPORTED_VC}, mode=${UPDATE_MODE})"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -67,10 +242,10 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Gradle cache & Maven Central mirror
+      - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Configure Gradle Maven Central mirror fallback (prevents HTTP 429)
+      - name: Configure Gradle Maven Central mirror fallback
         shell: bash
         run: |
           set -euo pipefail
@@ -130,49 +305,53 @@ jobs:
             printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#1D2D44</color>\n</resources>\n' > android/app/src/main/res/values/ic_launcher_background.xml
           fi
 
-      - name: Ensure Android permissions & FileProvider paths (Camera, PDF Download, Native Share)
+      - name: Install native AppUpdater plugin, FileProvider paths, permissions & release signing
         shell: bash
         run: |
           set -euo pipefail
+          # 1. Copy custom native Java classes (MainActivity + AppUpdaterPlugin)
+          mkdir -p android/app/src/main/java/com/dutymanagement/system
+          cp -f android-native/java/com/dutymanagement/system/MainActivity.java android/app/src/main/java/com/dutymanagement/system/MainActivity.java
+          cp -f android-native/java/com/dutymanagement/system/AppUpdaterPlugin.java android/app/src/main/java/com/dutymanagement/system/AppUpdaterPlugin.java
+
+          # 2. Copy FileProvider XML (preserves Camera/PDF/Share + adds apk-updates cache path)
+          mkdir -p android/app/src/main/res/xml
+          cp -f android-native/res/xml/file_paths.xml android/app/src/main/res/xml/file_paths.xml
+
+          # 3. Ensure required Android permissions (including official REQUEST_INSTALL_PACKAGES)
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
-            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />|' "$MANIFEST"
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />|' "$MANIFEST"
+          elif ! grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />|' "$MANIFEST"
           fi
           if ! grep -q "android:requestLegacyExternalStorage" "$MANIFEST"; then
             sed -i 's|android:allowBackup="true"|android:allowBackup="true"\n        android:requestLegacyExternalStorage="true"|' "$MANIFEST"
           fi
-          mkdir -p android/app/src/main/res/xml
-          cat <<'EOF' > android/app/src/main/res/xml/file_paths.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <paths xmlns:android="http://schemas.android.com/apk/res/android">
-              <external-path name="my_images" path="." />
-              <cache-path name="my_cache_images" path="." />
-              <files-path name="my_files" path="." />
-              <external-files-path name="my_external_files" path="." />
-              <external-cache-path name="my_external_cache" path="." />
-          </paths>
-          EOF
 
-      - name: Stamp build version
+          # 4. Attach permanent PKCS12 release-signing Gradle configuration
+          if ! grep -q "release-signing.gradle" android/app/build.gradle; then
+            printf '\napply from: "../../android-native/release-signing.gradle"\n' >> android/app/build.gradle
+          fi
+
+      - name: Stamp monotonic release versionCode & versionName
         shell: bash
         run: |
           set -euo pipefail
-          VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
-          VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          VERSION_CODE="${{ steps.version.outputs.version_code }}"
+          VERSION_NAME="${{ steps.version.outputs.version_name }}"
           sed -i -E "s/versionCode [0-9]+/versionCode ${VERSION_CODE}/" android/app/build.gradle
           sed -i -E "s/versionName \"[^\"]*\"/versionName \"${VERSION_NAME}\"/" android/app/build.gradle
-          echo "APP_VERSION=${VERSION_NAME}" >> "$GITHUB_ENV"
+          grep -E "versionCode|versionName" android/app/build.gradle
 
-      - name: Sync Capacitor Android project & prune unused web ML weights from APK bundle
+      - name: Sync Capacitor Android project & prune unused web ML weights from APK
         shell: bash
         run: |
           set -euo pipefail
           npx cap sync android
-          # Live Capacitor app loads browser ML models over HTTPS from CAPACITOR_SERVER_URL;
-          # pruning public/models from the APK wrapper keeps the installable APK lightweight & fast to download.
           rm -rf android/app/src/main/assets/public/models
 
-      - name: Pre-flight verify live HTTPS deployment
+      - name: Pre-flight verify live Production HTTPS deployment
         shell: bash
         run: |
           set -euo pipefail
@@ -180,91 +359,217 @@ jobs:
           CODE="$(curl -sS -L --max-time 45 --retry 3 --retry-delay 5 -o /dev/null -w '%{http_code}' "$URL/" || echo "000")"
           echo "GET $URL/ -> HTTP $CODE"
           if [ "$CODE" != "200" ]; then
-            echo "::error::Deployment URL $URL/ returned HTTP $CODE. Fix Vercel deployment before building APK."
+            echo "::error::Production URL $URL/ returned HTTP $CODE. Aborting APK build."
             exit 1
           fi
 
-      - name: Build Debug APK with Gradle
+      - name: Build permanent PKCS12-signed Release APK with Gradle
         shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          set -e
+          set -euo pipefail
+          if [ "$ANDROID_KEY_ALIAS" != "duty-management" ]; then
+            echo "::error::ANDROID_KEY_ALIAS must be 'duty-management'."
+            exit 1
+          fi
+
+          KEYSTORE_FILE="${RUNNER_TEMP}/duty-management-release.p12"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+
           chmod +x android/gradlew
           cd android
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
 
-      - name: Verify packaged APK, signing, FileProvider & Capacitor plugins
+      - name: Securely delete temporary keystore file from runner
+        if: always()
+        shell: bash
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/duty-management-release.p12"
+          if [ -f "$KEYSTORE_FILE" ]; then
+            shred -u "$KEYSTORE_FILE" 2>/dev/null || rm -f "$KEYSTORE_FILE"
+          fi
+
+      - name: Strict Release APK & Pinned Certificate Verification Gate
+        id: verify
         shell: bash
         run: |
           set -euo pipefail
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          test -f "$APK"
-          SIZE="$(stat -c%s "$APK")"
-          echo "Built APK size: ${SIZE} bytes"
-          if [ "$SIZE" -lt 1000000 ]; then
-            echo "::error::Generated APK is unexpectedly small (${SIZE} bytes)."
-            exit 1
-          fi
-          unzip -tq "$APK"
-          EXTRACT_DIR="$(mktemp -d)"
-          unzip -o -q "$APK" \
-            "AndroidManifest.xml" \
-            "res/xml/file_paths.xml" \
-            "assets/capacitor.config.json" \
-            "assets/capacitor.plugins.json" \
-            "assets/public/offline.html" \
-            -d "$EXTRACT_DIR"
-          if ! unzip -l "$APK" | grep -Eq 'META-INF/.*\.(RSA|DSA|EC)'; then
-            echo "::error::APK is missing v1 signing certificate metadata."
-            exit 1
-          fi
-          node -e '
-            const fs = require("fs");
-            const cfg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            const plugins = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-            if (cfg.appId !== "com.dutymanagement.system") {
-              console.error("Unexpected appId:", cfg.appId);
-              process.exit(1);
-            }
-            if (!cfg.server?.url || !cfg.server.url.startsWith("https://")) {
-              console.error("Missing or invalid server.url in packaged APK");
-              process.exit(1);
-            }
-            const pkgs = plugins.map((p) => p.pkg);
-            for (const reqPkg of ["@capacitor/share", "@capacitor/filesystem"]) {
-              if (!pkgs.includes(reqPkg)) {
-                console.error("Missing required Capacitor plugin in APK:", reqPkg, "Found:", pkgs);
-                process.exit(1);
-              }
-            }
-            console.log("Verified packaged APK:", cfg.appId, "->", cfg.server.url, "Plugins:", pkgs.join(", "));
-          ' "$EXTRACT_DIR/assets/capacitor.config.json" "$EXTRACT_DIR/assets/capacitor.plugins.json"
-          rm -rf "$EXTRACT_DIR"
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          node scripts/verify-release-apk.mjs \
+            --apk "$APK" \
+            --expected-version-code "${{ steps.version.outputs.version_code }}" \
+            --previous-version-code "${{ steps.version.outputs.previous_version_code }}" \
+            --expected-version-name "${{ steps.version.outputs.version_name }}" \
+            --expected-server-url "${CAPACITOR_SERVER_URL}" \
+            --expected-cert-sha256 "${PINNED_RELEASE_CERT_SHA256}" \
+            --apksigner "${ANDROID_HOME}/build-tools/35.0.0/apksigner" \
+            --aapt2 "${ANDROID_HOME}/build-tools/35.0.0/aapt2"
 
-      - name: Upload Android APK artifact
+      - name: Upload verified Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DutyManagementSystem-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ steps.version.outputs.artifact_name }}
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish latest APK to GitHub Releases (for Share This App)
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  publish-apk-release:
+    name: Publish Verified Release APK & version.json
+    runs-on: ubuntu-latest
+    needs: [detect-apk-changes, build-and-verify-apk]
+    if: github.ref == 'refs/heads/main' && needs.build-and-verify-apk.result == 'success'
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PINNED_RELEASE_CERT_SHA256: "C5:76:1E:94:83:2B:42:F4:63:D8:A2:FA:72:95:75:62:F6:23:C4:9E:CE:74:E7:39:E3:8A:F8:D6:8E:21:62:C2"
+      VERSION_NAME: ${{ needs.build-and-verify-apk.outputs.version_name }}
+      VERSION_CODE: ${{ needs.build-and-verify-apk.outputs.version_code }}
+      MIN_SUPPORTED_VC: ${{ needs.build-and-verify-apk.outputs.minimum_supported_version_code }}
+      UPDATE_MODE: ${{ needs.build-and-verify-apk.outputs.update_mode }}
+      RELEASE_NOTES: ${{ needs.build-and-verify-apk.outputs.release_notes }}
+      EXPECTED_SHA256: ${{ needs.build-and-verify-apk.outputs.apk_sha256 }}
+      EXPECTED_SIZE: ${{ needs.build-and-verify-apk.outputs.apk_size_bytes }}
+
+    steps:
+      - name: Download verified Release APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-and-verify-apk.outputs.artifact_name }}
+          path: release-dist
+
+      - name: Re-verify APK SHA-256 and byte size before publication
         shell: bash
         run: |
           set -euo pipefail
-          APK_RELEASE_FILE="DutyManagementSystem-latest.apk"
-          cp -f android/app/build/outputs/apk/debug/app-debug.apk "$APK_RELEASE_FILE"
+          APK="release-dist/app-release.apk"
+          test -f "$APK"
+          ACTUAL_SHA256="$(sha256sum "$APK" | awk '{print $1}')"
+          ACTUAL_SIZE="$(stat -c%s "$APK")"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::APK SHA-256 mismatch prior to publication."
+            exit 1
+          fi
+          if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ]; then
+            echo "::error::APK file size mismatch prior to publication."
+            exit 1
+          fi
+          echo "Re-verified APK artifact SHA-256 (${ACTUAL_SHA256}) and size (${ACTUAL_SIZE} bytes)."
+
+      - name: Step 1 — Publish immutable versioned APK and update rolling latest-apk asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSIONED_TAG="apk-v${VERSION_NAME}"
+          VERSIONED_FILE="DutyManagementSystem-v${VERSION_NAME}.apk"
+          LATEST_FILE="DutyManagementSystem-latest.apk"
+
+          cp -f release-dist/app-release.apk "$VERSIONED_FILE"
+          cp -f release-dist/app-release.apk "$LATEST_FILE"
+
+          if gh release view "$VERSIONED_TAG" >/dev/null 2>&1; then
+            echo "::error::Release tag ${VERSIONED_TAG} already exists. Refusing to overwrite an immutable versioned APK release."
+            exit 1
+          fi
+
+          gh release create "$VERSIONED_TAG" "$VERSIONED_FILE" \
+            --title "Duty Management System Android APK v${VERSION_NAME} (Code ${VERSION_CODE})" \
+            --notes "${RELEASE_NOTES}"$'\n\n'"- Package ID: \`com.dutymanagement.system\`"$'\n'"- Version: \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)"$'\n'"- APK SHA-256: \`${EXPECTED_SHA256}\`"$'\n'"- Signing Cert SHA-256: \`${PINNED_RELEASE_CERT_SHA256}\`" \
+            --latest=false
+
           if gh release view latest-apk >/dev/null 2>&1; then
             gh release edit latest-apk \
-              --title "Duty Management System v${APP_VERSION} (Latest APK)" \
-              --notes "Latest verified Account 1 Android APK (v${APP_VERSION}) pointing to ${CAPACITOR_SERVER_URL}."
-            gh release upload latest-apk "$APK_RELEASE_FILE" --clobber
+              --title "Duty Management System v${VERSION_NAME} (Latest Release APK)" \
+              --notes "Latest verified permanent-signed Release APK (v${VERSION_NAME}, code ${VERSION_CODE})."
+            gh release upload latest-apk "$LATEST_FILE" --clobber
           else
-            gh release create latest-apk "$APK_RELEASE_FILE" \
-              --title "Duty Management System v${APP_VERSION} (Latest APK)" \
-              --notes "Latest verified Account 1 Android APK (v${APP_VERSION}) pointing to ${CAPACITOR_SERVER_URL}." \
+            gh release create latest-apk "$LATEST_FILE" \
+              --title "Duty Management System v${VERSION_NAME} (Latest Release APK)" \
+              --notes "Latest verified permanent-signed Release APK (v${VERSION_NAME}, code ${VERSION_CODE})." \
               --latest
           fi
+
+      - name: Step 2 — Verify published HTTPS APK download URL returns HTTP 200
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/apk-v${VERSION_NAME}/DutyManagementSystem-v${VERSION_NAME}.apk"
+          HTTP_CODE="$(curl -sS -L -I --max-time 30 --retry 3 --retry-delay 5 -o /dev/null -w '%{http_code}' "$DOWNLOAD_URL")"
+          echo "HEAD $DOWNLOAD_URL -> HTTP $HTTP_CODE"
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::Published APK URL returned HTTP ${HTTP_CODE}. Blocking version.json publication."
+            exit 1
+          fi
+
+      - name: Step 3 — Generate, validate, and publish version.json LAST
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/apk-v${VERSION_NAME}/DutyManagementSystem-v${VERSION_NAME}.apk"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          node -e '
+            const fs = require("fs");
+            const payload = {
+              latestVersion: process.env.VERSION_NAME,
+              versionCode: Number(process.env.VERSION_CODE),
+              minimumSupportedVersionCode: Number(process.env.MIN_SUPPORTED_VC),
+              updateAvailable: true,
+              updateMode: process.env.UPDATE_MODE === "MANDATORY" ? "MANDATORY" : "OPTIONAL",
+              downloadUrl: process.argv[1],
+              sha256: process.env.EXPECTED_SHA256,
+              signingCertSha256: process.env.PINNED_RELEASE_CERT_SHA256,
+              releaseNotes: process.env.RELEASE_NOTES,
+              publishedAt: process.argv[2],
+              sizeBytes: Number(process.env.EXPECTED_SIZE),
+            };
+            if (!payload.latestVersion || !Number.isInteger(payload.versionCode) || payload.versionCode <= 0) {
+              throw new Error("Invalid version metadata");
+            }
+            if (!/^https:\/\//.test(payload.downloadUrl) || !/^[a-f0-9]{64}$/.test(payload.sha256)) {
+              throw new Error("Invalid downloadUrl or sha256");
+            }
+            fs.writeFileSync("version.json", JSON.stringify(payload, null, 2) + "\n", "utf8");
+          ' "$DOWNLOAD_URL" "$PUBLISHED_AT"
+
+          cat version.json
+          gh release upload "apk-v${VERSION_NAME}" version.json --clobber
+          gh release upload latest-apk version.json --clobber
+
+      - name: Step 4 — Verify published version.json is live and valid
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/latest-apk/version.json"
+          BODY="$(curl -fsSL --max-time 30 --retry 3 --retry-delay 5 "$VERSION_URL")"
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            if (data.versionCode !== Number(process.env.VERSION_CODE)) {
+              throw new Error("Published version.json versionCode mismatch");
+            }
+            if (data.sha256 !== process.env.EXPECTED_SHA256) {
+              throw new Error("Published version.json sha256 mismatch");
+            }
+            console.log("Verified live version.json -> v" + data.latestVersion + " (code " + data.versionCode + ")");
+          ' "$BODY"
+
+      - name: Write release publication summary
+        shell: bash
+        run: |
+          {
+            echo "## Android Release APK Published"
+            echo ""
+            echo "- **Version:** \`v${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)"
+            echo "- **Minimum Supported VersionCode:** \`${MIN_SUPPORTED_VC}\`"
+            echo "- **Update Mode:** \`${UPDATE_MODE}\`"
+            echo "- **APK SHA-256:** \`${EXPECTED_SHA256}\`"
+            echo "- **Signing Cert SHA-256:** \`${PINNED_RELEASE_CERT_SHA256}\`"
+            echo "- **Size:** \`${EXPECTED_SIZE}\` bytes"
+            echo "- **Versioned Download URL:** https://github.com/${GITHUB_REPOSITORY}/releases/download/apk-v${VERSION_NAME}/DutyManagementSystem-v${VERSION_NAME}.apk"
+            echo "- **Live version.json URL:** https://github.com/${GITHUB_REPOSITORY}/releases/download/latest-apk/version.json"
+          } >> "$GITHUB_STEP_SUMMARY"

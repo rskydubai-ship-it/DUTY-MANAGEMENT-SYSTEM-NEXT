@@ -74,6 +74,10 @@ const LoginAdvertisementCarousel = dynamic(
   }
 );
 
+const AndroidAppUpdater = dynamic(() => import("./AndroidAppUpdater"), {
+  ssr: false,
+});
+
 const SalarySlipScreen = dynamic(() => import("./SalarySlipScreen"), {
   ssr: false,
   loading: () => (
@@ -3182,6 +3186,9 @@ export default function DutyManagementSystem() {
           }}
         />
       )}
+
+      {/* Native Android In-App APK Update Checker & Installer */}
+      <AndroidAppUpdater />
     </div>
   );
 }

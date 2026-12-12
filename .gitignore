@@ -27,6 +27,8 @@ pnpm-debug.log*
 *.aab
 *.keystore
 *.jks
+*.p12
+*.pfx
 
 # OS / IDE
 .DS_Store

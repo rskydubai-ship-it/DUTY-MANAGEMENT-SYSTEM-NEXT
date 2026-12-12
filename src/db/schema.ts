@@ -710,3 +710,23 @@ export const advertisementSettings = pgTable("advertisement_settings", {
     .defaultNow()
     .notNull(),
 });
+
+// 22. AppUpdateSettings (Singleton Admin-Managed Android APK Update Policy)
+export const appUpdateSettings = pgTable("app_update_settings", {
+  id: integer("id").primaryKey(),
+  updateAvailable: boolean("update_available").notNull().default(true),
+  updateMode: text("update_mode").notNull().default("OPTIONAL"), // OPTIONAL | MANDATORY
+  minimumSupportedVersionCode: integer("minimum_supported_version_code")
+    .notNull()
+    .default(12),
+  latestVersionOverride: text("latest_version_override"),
+  versionCodeOverride: integer("version_code_override"),
+  downloadUrlOverride: text("download_url_override"),
+  sha256Override: text("sha256_override"),
+  releaseNotesOverride: text("release_notes_override"),
+  publishedAtOverride: text("published_at_override"),
+  updatedBy: text("updated_by").notNull().default("SYSTEM"),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+});
