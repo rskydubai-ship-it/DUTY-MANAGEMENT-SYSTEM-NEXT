@@ -92,6 +92,8 @@ jobs:
     needs: detect-apk-changes
     if: needs.detect-apk-changes.outputs.build_required == 'true'
     outputs:
+      is_production_build: ${{ steps.target.outputs.is_production_build }}
+      resolved_server_url: ${{ steps.target.outputs.server_url }}
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}
       previous_version_code: ${{ steps.version.outputs.previous_version_code }}
@@ -103,16 +105,19 @@ jobs:
       artifact_name: ${{ steps.version.outputs.artifact_name }}
 
     env:
-      CAPACITOR_SERVER_URL: ${{ inputs.server_url_override || vars.CAPACITOR_SERVER_URL }}
       PINNED_RELEASE_CERT_SHA256: "C5:76:1E:94:83:2B:42:F4:63:D8:A2:FA:72:95:75:62:F6:23:C4:9E:CE:74:E7:39:E3:8A:F8:D6:8E:21:62:C2"
 
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Validate Production server URL, signing & Firebase prerequisites
+      - name: Resolve target backend URL & validate signing + Firebase prerequisites
+        id: target
         shell: bash
         env:
+          INPUT_SERVER_URL: ${{ inputs.server_url_override }}
+          REPO_PROD_SERVER_URL: ${{ vars.CAPACITOR_SERVER_URL }}
+          PR15_STAGING_PREVIEW_URL: "https://duty-management-system-next-git-feat-free-6b0360-rskydubai-8194.vercel.app"
           HAS_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
           HAS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
           HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
@@ -121,20 +126,49 @@ jobs:
           CONFIGURED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          if [ -z "$CAPACITOR_SERVER_URL" ]; then
-            echo "::error::CAPACITOR_SERVER_URL repository variable is missing."
+          IS_PROD="false"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            IS_PROD="true"
+          fi
+
+          if [ "$IS_PROD" = "true" ]; then
+            RESOLVED_URL="${INPUT_SERVER_URL:-$REPO_PROD_SERVER_URL}"
+          else
+            if [ -n "${INPUT_SERVER_URL:-}" ]; then
+              RESOLVED_URL="$INPUT_SERVER_URL"
+            elif [ "${{ github.ref_name }}" = "feat/free-admin-push-notifications" ]; then
+              RESOLVED_URL="$PR15_STAGING_PREVIEW_URL"
+            else
+              RESOLVED_URL="$REPO_PROD_SERVER_URL"
+            fi
+          fi
+
+          RESOLVED_URL="${RESOLVED_URL%/}"
+
+          if [ -z "$RESOLVED_URL" ]; then
+            echo "::error::CAPACITOR_SERVER_URL could not be resolved."
             exit 1
           fi
-          case "$CAPACITOR_SERVER_URL" in
+          case "$RESOLVED_URL" in
             https://*) ;;
             *)
-              echo "::error::CAPACITOR_SERVER_URL must start with https://"
+              echo "::error::CAPACITOR_SERVER_URL must start with https:// (received: $RESOLVED_URL)"
               exit 1
               ;;
           esac
-          if echo "$CAPACITOR_SERVER_URL" | grep -Eiq "mzsbdrcutishfoftljsd|dms-account1-staging|rskydubai-8194\.vercel\.app"; then
-            echo "::error::Refusing to build a Production release APK pointing to a staging or preview URL."
-            exit 1
+
+          # Strict Production guard: main branch builds NEVER allow staging/preview URLs
+          if [ "$IS_PROD" = "true" ]; then
+            if echo "$RESOLVED_URL" | grep -Eiq "mzsbdrcutishfoftljsd|dms-account1-staging|rskydubai-8194\.vercel\.app"; then
+              echo "::error::Refusing to build a Production release APK on main pointing to a staging or preview URL ($RESOLVED_URL)."
+              exit 1
+            fi
+          else
+            # Non-publishing branch test builds still forbid raw database hostnames
+            if echo "$RESOLVED_URL" | grep -Eiq "mzsbdrcutishfoftljsd|dms-account1-staging"; then
+              echo "::error::Invalid CAPACITOR_SERVER_URL: must be a web app HTTPS URL, not a database reference."
+              exit 1
+            fi
           fi
 
           if [ "$HAS_KS_B64" != "true" ] || [ "$HAS_KS_PASS" != "true" ] || [ "$HAS_KEY_ALIAS" != "true" ] || [ "$HAS_KEY_PASS" != "true" ]; then
@@ -155,7 +189,12 @@ jobs:
               exit 1
             fi
           fi
-          echo "Validated Production URL, permanent PKCS12 signing secrets, and ANDROID_GOOGLE_SERVICES_JSON_BASE64 presence."
+
+          echo "CAPACITOR_SERVER_URL=${RESOLVED_URL}" >> "$GITHUB_ENV"
+          echo "is_production_build=${IS_PROD}" >> "$GITHUB_OUTPUT"
+          echo "server_url=${RESOLVED_URL}" >> "$GITHUB_OUTPUT"
+          echo "Resolved build target: is_production_build=${IS_PROD}, CAPACITOR_SERVER_URL=${RESOLVED_URL}"
+          echo "Validated permanent PKCS12 signing secrets and ANDROID_GOOGLE_SERVICES_JSON_BASE64 presence."
 
       - name: Determine next monotonic Android versionCode & update policy
         id: version
@@ -214,7 +253,11 @@ jobs:
             NOTES="Release v${NEXT_VERSION_NAME} (signed with permanent Duty Management System release certificate; includes in-app updater and stability enhancements)."
           fi
 
-          ARTIFACT_NAME="DutyManagementSystem-release-v${NEXT_VERSION_NAME}-apk"
+          if [ "${{ steps.target.outputs.is_production_build }}" = "true" ]; then
+            ARTIFACT_NAME="DutyManagementSystem-release-v${NEXT_VERSION_NAME}-apk"
+          else
+            ARTIFACT_NAME="DutyManagementSystem-staging-test-v${NEXT_VERSION_NAME}-apk"
+          fi
 
           echo "previous_version_code=${PREVIOUS_VC}" >> "$GITHUB_OUTPUT"
           echo "version_code=${NEXT_VC}" >> "$GITHUB_OUTPUT"
@@ -365,16 +408,24 @@ jobs:
           npx cap sync android
           rm -rf android/app/src/main/assets/public/models
 
-      - name: Pre-flight verify live Production HTTPS deployment
+      - name: Pre-flight verify live target HTTPS deployment
         shell: bash
         run: |
           set -euo pipefail
           URL="${CAPACITOR_SERVER_URL%/}"
-          CODE="$(curl -sS -L --max-time 45 --retry 3 --retry-delay 5 -o /dev/null -w '%{http_code}' "$URL/" || echo "000")"
-          echo "GET $URL/ -> HTTP $CODE"
-          if [ "$CODE" != "200" ]; then
-            echo "::error::Production URL $URL/ returned HTTP $CODE. Aborting APK build."
-            exit 1
+          CODE="$(curl -sS --max-time 45 --retry 3 --retry-delay 5 -o /dev/null -w '%{http_code}' "$URL/" || echo "000")"
+          echo "GET $URL/ -> HTTP $CODE (is_production_build=${{ steps.target.outputs.is_production_build }})"
+          if [ "${{ steps.target.outputs.is_production_build }}" = "true" ]; then
+            if [ "$CODE" != "200" ]; then
+              echo "::error::Production URL $URL/ returned HTTP $CODE. Aborting APK build."
+              exit 1
+            fi
+          else
+            # Preview deployments may return 200 (public) or 302/401 (Vercel SSO protected preview)
+            if [ "$CODE" != "200" ] && [ "$CODE" != "302" ] && [ "$CODE" != "401" ]; then
+              echo "::error::Staging Preview URL $URL/ returned unexpected HTTP $CODE. Aborting test APK build."
+              exit 1
+            fi
           fi
 
       - name: Configure & verify Firebase google-services.json + Google Services Gradle plugin
@@ -485,6 +536,10 @@ jobs:
         run: |
           set -euo pipefail
           APK="android/app/build/outputs/apk/release/app-release.apk"
+          EXTRA_ARGS=()
+          if [ "${{ steps.target.outputs.is_production_build }}" != "true" ]; then
+            EXTRA_ARGS+=(--allow-staging-preview)
+          fi
           node scripts/verify-release-apk.mjs \
             --apk "$APK" \
             --expected-version-code "${{ steps.version.outputs.version_code }}" \
@@ -493,7 +548,8 @@ jobs:
             --expected-server-url "${CAPACITOR_SERVER_URL}" \
             --expected-cert-sha256 "${PINNED_RELEASE_CERT_SHA256}" \
             --apksigner "${ANDROID_HOME}/build-tools/35.0.0/apksigner" \
-            --aapt2 "${ANDROID_HOME}/build-tools/35.0.0/aapt2"
+            --aapt2 "${ANDROID_HOME}/build-tools/35.0.0/aapt2" \
+            "${EXTRA_ARGS[@]}"
 
       - name: Upload verified Release APK artifact
         uses: actions/upload-artifact@v4
@@ -507,7 +563,7 @@ jobs:
     name: Publish Verified Release APK & version.json
     runs-on: ubuntu-latest
     needs: [detect-apk-changes, build-and-verify-apk]
-    if: github.ref == 'refs/heads/main' && needs.build-and-verify-apk.result == 'success'
+    if: github.ref == 'refs/heads/main' && needs.build-and-verify-apk.result == 'success' && needs.build-and-verify-apk.outputs.is_production_build == 'true'
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

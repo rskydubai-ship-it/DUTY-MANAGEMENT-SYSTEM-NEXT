@@ -25,11 +25,11 @@ import path from "node:path";
 const EXPECTED_PACKAGE_ID = "com.dutymanagement.system";
 const PINNED_CERT_SHA256_HEX =
   "c5761e94832b42f463d8a2fa72957562f623c49ece74e739e38af8d68e2162c2";
-const FORBIDDEN_STAGING_PATTERNS = [
+const FORBIDDEN_STAGING_DB_PATTERNS = [
   /mzsbdrcutishfoftljsd/i,
   /dms-account1-staging/i,
-  /rskydubai-8194\.vercel\.app/i,
 ];
+const FORBIDDEN_PREVIEW_HOST_PATTERN = /rskydubai-8194\.vercel\.app/i;
 
 function normalizeHex(str) {
   return String(str || "")
@@ -44,6 +44,7 @@ function parseArgs(argv) {
     previousVersionCode: 0,
     expectedVersionName: "",
     expectedServerUrl: "",
+    allowStagingPreview: false,
     expectedCertSha256:
       process.env.ANDROID_SIGNING_CERT_SHA256 || PINNED_CERT_SHA256_HEX,
     apksigner: process.env.APKSIGNER_BIN || "apksigner",
@@ -68,6 +69,8 @@ function parseArgs(argv) {
     } else if (a === "--expected-server-url" && v) {
       opts.expectedServerUrl = v.replace(/\/+$/, "");
       i++;
+    } else if (a === "--allow-staging-preview") {
+      opts.allowStagingPreview = true;
     } else if (a === "--expected-cert-sha256" && v) {
       opts.expectedCertSha256 = v;
       i++;
@@ -323,10 +326,13 @@ function main() {
       "utf8"
     );
 
-    for (const pat of FORBIDDEN_STAGING_PATTERNS) {
+    for (const pat of FORBIDDEN_STAGING_DB_PATTERNS) {
       if (pat.test(capCfgRaw)) {
-        fail("Forbidden staging reference found in packaged capacitor.config.json.");
+        fail("Forbidden staging database reference found in packaged capacitor.config.json.");
       }
+    }
+    if (!opts.allowStagingPreview && FORBIDDEN_PREVIEW_HOST_PATTERN.test(capCfgRaw)) {
+      fail("Forbidden staging preview URL found in Production release capacitor.config.json.");
     }
 
     const capCfg = JSON.parse(capCfgRaw);
@@ -342,7 +348,7 @@ function main() {
       });
     }
     if (opts.expectedServerUrl && serverUrl !== opts.expectedServerUrl) {
-      fail("Packaged server.url does not match expected Production URL.", {
+      fail("Packaged server.url does not match expected backend URL.", {
         expected: opts.expectedServerUrl,
         actual: serverUrl,
       });
@@ -390,6 +396,7 @@ function main() {
         .join(":"),
       filePathsResource,
       firebaseGoogleServicesApplied,
+      buildTarget: opts.allowStagingPreview ? "staging-preview" : "production",
       serverUrl,
       plugins: pkgs,
     };
