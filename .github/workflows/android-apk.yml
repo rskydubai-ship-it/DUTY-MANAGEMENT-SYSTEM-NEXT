@@ -318,15 +318,23 @@ jobs:
           mkdir -p android/app/src/main/res/xml
           cp -f android-native/res/xml/file_paths.xml android/app/src/main/res/xml/file_paths.xml
 
-          # 3. Ensure required Android permissions (including official REQUEST_INSTALL_PACKAGES)
+          # 3. Ensure required Android permissions (including REQUEST_INSTALL_PACKAGES & Android 13+ POST_NOTIFICATIONS)
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
-            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />|' "$MANIFEST"
-          elif ! grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
-            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />|' "$MANIFEST"
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />|' "$MANIFEST"
+          else
+            if ! grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+              sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />|' "$MANIFEST"
+            fi
+            if ! grep -q "android.permission.POST_NOTIFICATIONS" "$MANIFEST"; then
+              sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />|' "$MANIFEST"
+            fi
           fi
           if ! grep -q "android:requestLegacyExternalStorage" "$MANIFEST"; then
             sed -i 's|android:allowBackup="true"|android:allowBackup="true"\n        android:requestLegacyExternalStorage="true"|' "$MANIFEST"
+          fi
+          if ! grep -q "com.google.firebase.messaging.default_notification_channel_id" "$MANIFEST"; then
+            sed -i 's|</application>|    <meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="dms_admin_approvals" />\n        <meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@mipmap/ic_launcher" />\n    </application>|' "$MANIFEST"
           fi
 
           # 4. Attach permanent PKCS12 release-signing Gradle configuration
@@ -363,6 +371,30 @@ jobs:
             exit 1
           fi
 
+      - name: Configure Firebase google-services.json from GitHub Secret (Spark FCM)
+        shell: bash
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/google-services.json
+            chmod 600 android/app/google-services.json
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("android/app/google-services.json", "utf8"));
+              const clients = Array.isArray(cfg.client) ? cfg.client : [];
+              const matched = clients.some((c) => c?.client_info?.android_client_info?.package_name === "com.dutymanagement.system");
+              if (!matched) {
+                console.error("google-services.json does not contain Android package com.dutymanagement.system");
+                process.exit(1);
+              }
+              console.log("Verified Firebase google-services.json for com.dutymanagement.system (project:", cfg.project_info?.project_id || "unknown", ")");
+            '
+          else
+            echo "::warning::ANDROID_GOOGLE_SERVICES_JSON_BASE64 secret is not configured yet. APK will build with Capacitor PushNotifications plugin ready, but live FCM registration requires adding ANDROID_GOOGLE_SERVICES_JSON_BASE64 from Firebase Spark console."
+          fi
+
       - name: Build permanent PKCS12-signed Release APK with Gradle
         shell: bash
         env:
@@ -396,13 +428,16 @@ jobs:
           cd android
           ./gradlew assembleRelease --no-daemon
 
-      - name: Securely delete temporary keystore file from runner
+      - name: Securely delete temporary keystore & Firebase config from runner
         if: always()
         shell: bash
         run: |
           KEYSTORE_FILE="${RUNNER_TEMP}/duty-management-release.p12"
           if [ -f "$KEYSTORE_FILE" ]; then
             shred -u "$KEYSTORE_FILE" 2>/dev/null || rm -f "$KEYSTORE_FILE"
+          fi
+          if [ -f "android/app/google-services.json" ]; then
+            shred -u "android/app/google-services.json" 2>/dev/null || rm -f "android/app/google-services.json"
           fi
 
       - name: Strict Release APK & Pinned Certificate Verification Gate

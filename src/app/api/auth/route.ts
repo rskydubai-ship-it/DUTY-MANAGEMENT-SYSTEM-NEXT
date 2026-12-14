@@ -10,6 +10,10 @@ import {
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
 import {
+  findAdminAccountByUsername,
+  notifyAllAuthorizedAdminsForApproval,
+} from "@/lib/admin-push-service";
+import {
   resolveSafetyPassForClient,
   uploadPrivateImageIfConfigured,
 } from "@/lib/supabase";
@@ -411,17 +415,20 @@ export async function POST(req: NextRequest) {
         dataUrl: facePhotoData,
       });
 
-      await db.transaction(async (tx) => {
-        await tx.insert(userAccounts).values({
-          employeeId: masterEmp.id,
-          spNumber,
-          phoneNumber,
-          passwordHash: hashPassword(password),
-          accountStatus: approvalState.accountStatus,
-          approvedBy: approvalState.approvedBy,
-          approvedAt: approvalState.approvedAt,
-          lastLoginAt: null,
-        });
+      const createdAccountId = await db.transaction(async (tx) => {
+        const [insertedAcc] = await tx
+          .insert(userAccounts)
+          .values({
+            employeeId: masterEmp.id,
+            spNumber,
+            phoneNumber,
+            passwordHash: hashPassword(password),
+            accountStatus: approvalState.accountStatus,
+            approvedBy: approvalState.approvedBy,
+            approvedAt: approvalState.approvedAt,
+            lastLoginAt: null,
+          })
+          .returning({ id: userAccounts.id });
 
         // STRICT IMAGE SEPARATION: Registration face capture is stored ONLY
         // inside `face_profiles` for biometric verification, NEVER copied to
@@ -482,7 +489,21 @@ export async function POST(req: NextRequest) {
           }),
           timestampIst: nowIst.isoIst,
         });
+
+        return insertedAcc.id;
       });
+
+      // Notify ALL active authorized Admins strictly AFTER DB commit (non-blocking on FCM failure)
+      if (approvalState.accountStatus === "PENDING_APPROVAL") {
+        await notifyAllAuthorizedAdminsForApproval({
+          eventKey: `registration:${spNumber}:${createdAccountId}`,
+          eventType: "REGISTRATION_APPROVAL",
+          approvalRequestId: spNumber,
+          title: "New Employee Registration Approval",
+          body: `${masterEmp.fullName} (${spNumber}) submitted a registration request awaiting approval.`,
+          targetSubSection: "REGISTRATION",
+        });
+      }
 
       return NextResponse.json({
         success: true,
@@ -584,7 +605,12 @@ export async function POST(req: NextRequest) {
       }
 
       const [admin] = await db
-        .select()
+        .select({
+          id: adminUsers.id,
+          username: adminUsers.username,
+          fullName: adminUsers.fullName,
+          passwordHash: adminUsers.passwordHash,
+        })
         .from(adminUsers)
         .where(eq(adminUsers.username, username));
 
@@ -592,6 +618,14 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(
           { error: "Invalid administrator credentials." },
           { status: 401 }
+        );
+      }
+
+      const adminActiveState = await findAdminAccountByUsername(admin.username);
+      if (adminActiveState && !adminActiveState.isActive) {
+        return NextResponse.json(
+          { error: "This administrator account is disabled." },
+          { status: 403 }
         );
       }
 

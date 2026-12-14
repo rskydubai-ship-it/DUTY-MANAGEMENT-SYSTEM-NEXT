@@ -42,6 +42,17 @@ const config: CapacitorConfig = {
   android: {
     allowMixedContent: false,
   },
+  plugins: {
+    PushNotifications: {
+      // Foreground Android notifications are displayed once via LocalNotifications
+      // in AdminPushManager to guarantee zero duplicate notifications.
+      presentationOptions: [],
+    },
+    LocalNotifications: {
+      smallIcon: "ic_launcher",
+      iconColor: "#1D2D44",
+    },
+  },
 };
 
 console.log(

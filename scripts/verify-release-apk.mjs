@@ -212,6 +212,9 @@ function main() {
   if (!badging.includes("android.permission.REQUEST_INSTALL_PACKAGES")) {
     fail("APK is missing required android.permission.REQUEST_INSTALL_PACKAGES permission.");
   }
+  if (!badging.includes("android.permission.POST_NOTIFICATIONS")) {
+    fail("APK is missing required android.permission.POST_NOTIFICATIONS permission for Android 13+ push notifications.");
+  }
   if (opts.expectedVersionCode > 0 && versionCode !== opts.expectedVersionCode) {
     fail("APK versionCode does not match expected versionCode.", {
       expected: opts.expectedVersionCode,
@@ -332,6 +335,8 @@ function main() {
     for (const reqPkg of [
       "@capacitor/app",
       "@capacitor/filesystem",
+      "@capacitor/local-notifications",
+      "@capacitor/push-notifications",
       "@capacitor/share",
     ]) {
       if (!pkgs.includes(reqPkg)) {

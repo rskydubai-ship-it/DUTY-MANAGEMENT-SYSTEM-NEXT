@@ -27,6 +27,7 @@ import {
   Smartphone,
 } from "lucide-react";
 import type { SafetyPassData } from "./SafetyPassModal";
+import type { PushDeepLinkPayload } from "@/lib/push-notifications-types";
 import LiquidGlassCard from "./LiquidGlassCard";
 import PasswordInput from "./PasswordInput";
 
@@ -76,6 +77,13 @@ const AdminAppUpdateSection = dynamic(
         Loading Android App Update Manager...
       </LiquidGlassCard>
     ),
+  }
+);
+
+const AdminPushSettingsCard = dynamic(
+  () => import("./AdminPushSettingsCard"),
+  {
+    ssr: false,
   }
 );
 
@@ -175,6 +183,8 @@ interface AdminConsoleProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onNotice: (type: "success" | "error", msg: string) => void;
+  deepLinkRequest?: PushDeepLinkPayload | null;
+  onConsumeDeepLink?: () => void;
 }
 
 const PAGE_SIZE = 20;
@@ -191,8 +201,54 @@ export default function AdminConsole({
   loading,
   onRefresh,
   onNotice,
+  deepLinkRequest,
+  onConsumeDeepLink,
 }: AdminConsoleProps) {
   const [tab, setTab] = useState<AdminTab>("OVERVIEW");
+  const [activeDeepLinkBanner, setActiveDeepLinkBanner] = useState<{
+    approvalRequestId: string;
+    targetSubSection: string;
+    label: string;
+    latestStatus: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!deepLinkRequest) return;
+    const navTimer = window.setTimeout(() => {
+      setTab("APPROVALS");
+      void onRefresh();
+    }, 0);
+
+    let cancelled = false;
+    const { targetSubSection, approvalRequestId } = deepLinkRequest;
+    if (approvalRequestId) {
+      fetch(
+        `/api/admin/push-tokens?lookupSubSection=${encodeURIComponent(
+          targetSubSection
+        )}&lookupRequestId=${encodeURIComponent(approvalRequestId)}`,
+        { cache: "no-store" }
+      )
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json) => {
+          if (cancelled) return;
+          if (json?.latest) {
+            setActiveDeepLinkBanner({
+              approvalRequestId,
+              targetSubSection,
+              label: json.latest.label,
+              latestStatus: json.latest.status,
+            });
+          }
+        })
+        .catch(() => {});
+    }
+    onConsumeDeepLink?.();
+
+    return () => {
+      window.clearTimeout(navTimer);
+      cancelled = true;
+    };
+  }, [deepLinkRequest, onRefresh, onConsumeDeepLink]);
   const [activeOverviewBox, setActiveOverviewBox] = useState<OverviewBoxKey>(
     "PENDING_REGISTRATION"
   );
@@ -995,6 +1051,9 @@ export default function AdminConsole({
               </button>
             </div>
           </LiquidGlassCard>
+
+          {/* Admin Android Push Notification Settings (Firebase Spark / FCM HTTP v1) */}
+          <AdminPushSettingsCard onNotice={onNotice} />
         </div>
       )}
 
@@ -1003,6 +1062,28 @@ export default function AdminConsole({
       {/* ================================================================= */}
       {tab === "APPROVALS" && (
         <div className="lg-page-enter space-y-5">
+          {activeDeepLinkBanner && (
+            <LiquidGlassCard className="rounded-[2rem] p-4 border border-cyan-400/50 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 text-xs">
+                <p className="font-extrabold text-blue-700 dark:text-cyan-300 uppercase tracking-wider text-[10px]">
+                  Opened from Notification · Live Status
+                </p>
+                <p className="font-bold text-slate-900 dark:text-white">
+                  {activeDeepLinkBanner.label} — Current Status:{" "}
+                  <span className="font-black text-cyan-700 dark:text-cyan-300">
+                    {activeDeepLinkBanner.latestStatus}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveDeepLinkBanner(null)}
+                className="px-3 py-1 rounded-full lg-btn-glass text-[11px] font-bold cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </LiquidGlassCard>
+          )}
           <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-3">
             <h3 className="text-sm font-extrabold">
               Pending Employee Registrations ({pendingRegList.length})

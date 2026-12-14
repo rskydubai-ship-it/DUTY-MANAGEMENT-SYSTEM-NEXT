@@ -94,9 +94,14 @@ export async function POST(req: NextRequest) {
       process.env.ADMIN_RESET_EMAIL?.trim() || DEFAULT_ADMIN_RESET_EMAIL
     ).toLowerCase();
 
-    // Match registered admin email case-insensitively
+    // Match registered admin email case-insensitively (explicit columns for pre-0010 compatibility)
     let [admin] = await db
-      .select()
+      .select({
+        id: adminUsers.id,
+        username: adminUsers.username,
+        fullName: adminUsers.fullName,
+        email: adminUsers.email,
+      })
       .from(adminUsers)
       .where(sql`LOWER(${adminUsers.email}) = ${rawEmail}`)
       .limit(1);
@@ -104,7 +109,12 @@ export async function POST(req: NextRequest) {
     // Backward-compatible fallback if primary admin row existed before email column was populated
     if (!admin && rawEmail === configuredFallbackEmail) {
       const [primaryAdmin] = await db
-        .select()
+        .select({
+          id: adminUsers.id,
+          username: adminUsers.username,
+          fullName: adminUsers.fullName,
+          email: adminUsers.email,
+        })
         .from(adminUsers)
         .orderBy(adminUsers.id)
         .limit(1);
