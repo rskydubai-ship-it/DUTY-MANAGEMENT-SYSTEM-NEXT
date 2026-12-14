@@ -234,8 +234,9 @@ function main() {
     });
   }
 
-  // 2b. Verify compiled FileProvider xml/file_paths resource (compatible with AGP 8 release resource path shortening)
+  // 2b. Verify compiled FileProvider xml/file_paths & Firebase Google Services resources
   let filePathsResource = "";
+  let firebaseGoogleServicesApplied = false;
   try {
     const resDump = runTool(opts.aapt2, ["dump", "resources", opts.apk]);
     const fpIdx = resDump.indexOf("xml/file_paths");
@@ -262,8 +263,25 @@ function main() {
         filePathsResource,
       });
     }
+
+    // Confirm com.google.gms.google-services plugin processed google-services.json into APK resources
+    const requiredFirebaseRes = [
+      "string/google_app_id",
+      "string/gcm_defaultSenderId",
+      "string/project_id",
+    ];
+    const missingFirebaseRes = requiredFirebaseRes.filter(
+      (resName) => !resDump.includes(resName)
+    );
+    if (missingFirebaseRes.length > 0) {
+      fail(
+        "Compiled APK is missing Firebase Google Services resources. Confirm ANDROID_GOOGLE_SERVICES_JSON_BASE64 is valid and com.google.gms.google-services plugin ran during Gradle build.",
+        { missingFirebaseRes }
+      );
+    }
+    firebaseGoogleServicesApplied = true;
   } catch (err) {
-    fail("Failed to verify FileProvider xml/file_paths resource in APK.", {
+    fail("Failed to verify compiled APK resources (FileProvider / Firebase Google Services).", {
       message: err instanceof Error ? err.message : String(err),
     });
   }
@@ -371,6 +389,7 @@ function main() {
         .match(/.{2}/g)
         .join(":"),
       filePathsResource,
+      firebaseGoogleServicesApplied,
       serverUrl,
       plugins: pkgs,
     };
