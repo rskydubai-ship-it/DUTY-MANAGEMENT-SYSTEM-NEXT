@@ -270,10 +270,14 @@ export const adminUsers = pgTable(
       onDelete: "set null",
     }),
     spNumber: text("sp_number"),
+    isActive: boolean("is_active").notNull().default(true),
     lastLoginAt: text("last_login_at"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("admin_users_username_idx").on(table.username)]
+  (table) => [
+    uniqueIndex("admin_users_username_idx").on(table.username),
+    index("admin_users_active_idx").on(table.isActive),
+  ]
 );
 
 // 11. ApprovalHistory (Immutable Approval & Rejection Ledger)
@@ -730,3 +734,102 @@ export const appUpdateSettings = pgTable("app_update_settings", {
     .defaultNow()
     .notNull(),
 });
+
+// 23. AdminPushTokens (Registered Android FCM Device Tokens — Authorized Admins Only)
+export const adminPushTokens = pgTable(
+  "admin_push_tokens",
+  {
+    id: serial("id").primaryKey(),
+    adminUserId: integer("admin_user_id")
+      .notNull()
+      .references(() => adminUsers.id, { onDelete: "cascade" }),
+    adminUsername: text("admin_username").notNull(),
+    deviceToken: text("device_token").notNull(),
+    deviceId: text("device_id"),
+    deviceLabel: text("device_label").notNull().default("Android Device"),
+    platform: text("platform").notNull().default("android"),
+    isActive: boolean("is_active").notNull().default(true),
+    disabledByUser: boolean("disabled_by_user").notNull().default(false),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("admin_push_tokens_token_uniq").on(table.deviceToken),
+    index("admin_push_tokens_admin_active_idx").on(
+      table.adminUserId,
+      table.isActive
+    ),
+    index("admin_push_tokens_dispatch_idx").on(
+      table.isActive,
+      table.disabledByUser
+    ),
+  ]
+);
+
+// 24. PushNotificationEvents (Idempotent Approval Notification Event Ledger)
+export const pushNotificationEvents = pgTable(
+  "push_notification_events",
+  {
+    id: serial("id").primaryKey(),
+    eventKey: text("event_key").notNull(),
+    eventType: text("event_type").notNull(),
+    approvalRequestId: text("approval_request_id").notNull(),
+    title: text("title").notNull(),
+    body: text("body").notNull(),
+    targetTab: text("target_tab").notNull().default("APPROVALS"),
+    targetSubSection: text("target_sub_section").notNull().default("DUTY"),
+    recipientCount: integer("recipient_count").notNull().default(0),
+    successCount: integer("success_count").notNull().default(0),
+    failureCount: integer("failure_count").notNull().default(0),
+    status: text("status").notNull().default("PENDING"),
+    errorMessage: text("error_message"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("push_notification_events_key_uniq").on(table.eventKey),
+    index("push_notification_events_type_created_idx").on(
+      table.eventType,
+      table.createdAt
+    ),
+  ]
+);
+
+// 25. PushNotificationDeliveries (Per-Device Delivery Audit & Deduplication)
+export const pushNotificationDeliveries = pgTable(
+  "push_notification_deliveries",
+  {
+    id: serial("id").primaryKey(),
+    eventId: integer("event_id")
+      .notNull()
+      .references(() => pushNotificationEvents.id, { onDelete: "cascade" }),
+    recipientAdminId: integer("recipient_admin_id")
+      .notNull()
+      .references(() => adminUsers.id, { onDelete: "cascade" }),
+    deviceTokenId: integer("device_token_id").references(
+      () => adminPushTokens.id,
+      { onDelete: "set null" }
+    ),
+    status: text("status").notNull(),
+    fcmMessageId: text("fcm_message_id"),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("push_notification_deliveries_event_idx").on(table.eventId),
+  ]
+);

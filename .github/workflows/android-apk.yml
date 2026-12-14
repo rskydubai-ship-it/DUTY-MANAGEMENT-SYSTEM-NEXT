@@ -1,9 +1,8 @@
 name: Smart Android Release APK Build & Publish
 
 on:
-  push:
-    branches:
-      - main
+  # Temporarily paused automatic `push: branches: [main]` trigger for controlled PR #15 merge.
+  # Restore `push: branches: [main]` when ready to resume automatic Production APK releases.
   workflow_dispatch:
     inputs:
       requires_apk_build:
@@ -11,6 +10,11 @@ on:
         type: boolean
         required: false
         default: true
+      publish_release:
+        description: "Publish verified Release APK & version.json to GitHub Releases (main branch only)"
+        type: boolean
+        required: false
+        default: false
       update_mode:
         description: "In-app update prompt mode for published version.json"
         type: choice
@@ -92,6 +96,8 @@ jobs:
     needs: detect-apk-changes
     if: needs.detect-apk-changes.outputs.build_required == 'true'
     outputs:
+      is_production_build: ${{ steps.target.outputs.is_production_build }}
+      resolved_server_url: ${{ steps.target.outputs.server_url }}
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}
       previous_version_code: ${{ steps.version.outputs.previous_version_code }}
@@ -103,41 +109,79 @@ jobs:
       artifact_name: ${{ steps.version.outputs.artifact_name }}
 
     env:
-      CAPACITOR_SERVER_URL: ${{ inputs.server_url_override || vars.CAPACITOR_SERVER_URL }}
       PINNED_RELEASE_CERT_SHA256: "C5:76:1E:94:83:2B:42:F4:63:D8:A2:FA:72:95:75:62:F6:23:C4:9E:CE:74:E7:39:E3:8A:F8:D6:8E:21:62:C2"
 
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Validate Production server URL and permanent PKCS12 signing prerequisites
+      - name: Resolve target backend URL & validate signing + Firebase prerequisites
+        id: target
         shell: bash
         env:
+          INPUT_SERVER_URL: ${{ inputs.server_url_override }}
+          REPO_PROD_SERVER_URL: ${{ vars.CAPACITOR_SERVER_URL }}
+          PR15_STAGING_PREVIEW_URL: "https://duty-management-system-next-git-feat-free-6b0360-rskydubai-8194.vercel.app"
           HAS_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
           HAS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
           HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
           HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+          HAS_GOOGLE_SERVICES_B64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 != '' }}
           CONFIGURED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          if [ -z "$CAPACITOR_SERVER_URL" ]; then
-            echo "::error::CAPACITOR_SERVER_URL repository variable is missing."
+          IS_PROD="false"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            IS_PROD="true"
+          fi
+
+          if [ "$IS_PROD" = "true" ]; then
+            RESOLVED_URL="${INPUT_SERVER_URL:-$REPO_PROD_SERVER_URL}"
+          else
+            if [ -n "${INPUT_SERVER_URL:-}" ]; then
+              RESOLVED_URL="$INPUT_SERVER_URL"
+            elif [ "${{ github.ref_name }}" = "feat/free-admin-push-notifications" ]; then
+              RESOLVED_URL="$PR15_STAGING_PREVIEW_URL"
+            else
+              RESOLVED_URL="$REPO_PROD_SERVER_URL"
+            fi
+          fi
+
+          RESOLVED_URL="${RESOLVED_URL%/}"
+
+          if [ -z "$RESOLVED_URL" ]; then
+            echo "::error::CAPACITOR_SERVER_URL could not be resolved."
             exit 1
           fi
-          case "$CAPACITOR_SERVER_URL" in
+          case "$RESOLVED_URL" in
             https://*) ;;
             *)
-              echo "::error::CAPACITOR_SERVER_URL must start with https://"
+              echo "::error::CAPACITOR_SERVER_URL must start with https:// (received: $RESOLVED_URL)"
               exit 1
               ;;
           esac
-          if echo "$CAPACITOR_SERVER_URL" | grep -Eiq "mzsbdrcutishfoftljsd|dms-account1-staging|rskydubai-8194\.vercel\.app"; then
-            echo "::error::Refusing to build a Production release APK pointing to a staging or preview URL."
-            exit 1
+
+          # Strict Production guard: main branch builds NEVER allow staging/preview URLs
+          if [ "$IS_PROD" = "true" ]; then
+            if echo "$RESOLVED_URL" | grep -Eiq "mzsbdrcutishfoftljsd|dms-account1-staging|rskydubai-8194\.vercel\.app"; then
+              echo "::error::Refusing to build a Production release APK on main pointing to a staging or preview URL ($RESOLVED_URL)."
+              exit 1
+            fi
+          else
+            # Non-publishing branch test builds still forbid raw database hostnames
+            if echo "$RESOLVED_URL" | grep -Eiq "mzsbdrcutishfoftljsd|dms-account1-staging"; then
+              echo "::error::Invalid CAPACITOR_SERVER_URL: must be a web app HTTPS URL, not a database reference."
+              exit 1
+            fi
           fi
 
           if [ "$HAS_KS_B64" != "true" ] || [ "$HAS_KS_PASS" != "true" ] || [ "$HAS_KEY_ALIAS" != "true" ] || [ "$HAS_KEY_PASS" != "true" ]; then
             echo "::error::Permanent PKCS12 release signing secrets are incomplete. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Repo Secrets. Never falls back to debug signing."
+            exit 1
+          fi
+
+          if [ "$HAS_GOOGLE_SERVICES_B64" != "true" ]; then
+            echo "::error::Missing required GitHub Actions repository secret ANDROID_GOOGLE_SERVICES_JSON_BASE64. Base64-encode Firebase Spark google-services.json for com.dutymanagement.system and add it to GitHub Repository Secrets before building."
             exit 1
           fi
 
@@ -149,7 +193,12 @@ jobs:
               exit 1
             fi
           fi
-          echo "Validated Production URL and permanent PKCS12 signing secret presence."
+
+          echo "CAPACITOR_SERVER_URL=${RESOLVED_URL}" >> "$GITHUB_ENV"
+          echo "is_production_build=${IS_PROD}" >> "$GITHUB_OUTPUT"
+          echo "server_url=${RESOLVED_URL}" >> "$GITHUB_OUTPUT"
+          echo "Resolved build target: is_production_build=${IS_PROD}, CAPACITOR_SERVER_URL=${RESOLVED_URL}"
+          echo "Validated permanent PKCS12 signing secrets and ANDROID_GOOGLE_SERVICES_JSON_BASE64 presence."
 
       - name: Determine next monotonic Android versionCode & update policy
         id: version
@@ -208,7 +257,11 @@ jobs:
             NOTES="Release v${NEXT_VERSION_NAME} (signed with permanent Duty Management System release certificate; includes in-app updater and stability enhancements)."
           fi
 
-          ARTIFACT_NAME="DutyManagementSystem-release-v${NEXT_VERSION_NAME}-apk"
+          if [ "${{ steps.target.outputs.is_production_build }}" = "true" ]; then
+            ARTIFACT_NAME="DutyManagementSystem-release-v${NEXT_VERSION_NAME}-apk"
+          else
+            ARTIFACT_NAME="DutyManagementSystem-staging-test-v${NEXT_VERSION_NAME}-apk"
+          fi
 
           echo "previous_version_code=${PREVIOUS_VC}" >> "$GITHUB_OUTPUT"
           echo "version_code=${NEXT_VC}" >> "$GITHUB_OUTPUT"
@@ -318,15 +371,23 @@ jobs:
           mkdir -p android/app/src/main/res/xml
           cp -f android-native/res/xml/file_paths.xml android/app/src/main/res/xml/file_paths.xml
 
-          # 3. Ensure required Android permissions (including official REQUEST_INSTALL_PACKAGES)
+          # 3. Ensure required Android permissions (including REQUEST_INSTALL_PACKAGES & Android 13+ POST_NOTIFICATIONS)
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
-            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />|' "$MANIFEST"
-          elif ! grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
-            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />|' "$MANIFEST"
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />|' "$MANIFEST"
+          else
+            if ! grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+              sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />|' "$MANIFEST"
+            fi
+            if ! grep -q "android.permission.POST_NOTIFICATIONS" "$MANIFEST"; then
+              sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />|' "$MANIFEST"
+            fi
           fi
           if ! grep -q "android:requestLegacyExternalStorage" "$MANIFEST"; then
             sed -i 's|android:allowBackup="true"|android:allowBackup="true"\n        android:requestLegacyExternalStorage="true"|' "$MANIFEST"
+          fi
+          if ! grep -q "com.google.firebase.messaging.default_notification_channel_id" "$MANIFEST"; then
+            sed -i 's|</application>|    <meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="dms_admin_approvals" />\n        <meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@mipmap/ic_launcher" />\n    </application>|' "$MANIFEST"
           fi
 
           # 4. Attach permanent PKCS12 release-signing Gradle configuration
@@ -351,17 +412,82 @@ jobs:
           npx cap sync android
           rm -rf android/app/src/main/assets/public/models
 
-      - name: Pre-flight verify live Production HTTPS deployment
+      - name: Pre-flight verify live target HTTPS deployment
         shell: bash
         run: |
           set -euo pipefail
           URL="${CAPACITOR_SERVER_URL%/}"
-          CODE="$(curl -sS -L --max-time 45 --retry 3 --retry-delay 5 -o /dev/null -w '%{http_code}' "$URL/" || echo "000")"
-          echo "GET $URL/ -> HTTP $CODE"
-          if [ "$CODE" != "200" ]; then
-            echo "::error::Production URL $URL/ returned HTTP $CODE. Aborting APK build."
+          CODE="$(curl -sS --max-time 45 --retry 3 --retry-delay 5 -o /dev/null -w '%{http_code}' "$URL/" || echo "000")"
+          echo "GET $URL/ -> HTTP $CODE (is_production_build=${{ steps.target.outputs.is_production_build }})"
+          if [ "${{ steps.target.outputs.is_production_build }}" = "true" ]; then
+            if [ "$CODE" != "200" ]; then
+              echo "::error::Production URL $URL/ returned HTTP $CODE. Aborting APK build."
+              exit 1
+            fi
+          else
+            # Preview deployments may return 200 (public) or 302/401 (Vercel SSO protected preview)
+            if [ "$CODE" != "200" ] && [ "$CODE" != "302" ] && [ "$CODE" != "401" ]; then
+              echo "::error::Staging Preview URL $URL/ returned unexpected HTTP $CODE. Aborting test APK build."
+              exit 1
+            fi
+          fi
+
+      - name: Configure & verify Firebase google-services.json + Google Services Gradle plugin
+        shell: bash
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            echo "::error::Missing required GitHub Actions repository secret ANDROID_GOOGLE_SERVICES_JSON_BASE64. Cannot generate android/app/google-services.json for FCM push notifications."
             exit 1
           fi
+
+          printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/google-services.json
+          chmod 600 android/app/google-services.json
+
+          if [ ! -s android/app/google-services.json ]; then
+            echo "::error::Decoded android/app/google-services.json is empty. Verify ANDROID_GOOGLE_SERVICES_JSON_BASE64 contains valid Base64-encoded JSON."
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("android/app/google-services.json", "utf8"));
+            const projectId = String(cfg?.project_info?.project_id || "").trim();
+            const projectNumber = String(cfg?.project_info?.project_number || "").trim();
+            if (!projectId || !projectNumber) {
+              console.error("::error::android/app/google-services.json is missing project_info.project_id or project_number.");
+              process.exit(1);
+            }
+            const clients = Array.isArray(cfg.client) ? cfg.client : [];
+            const matchedClient = clients.find((c) => c?.client_info?.android_client_info?.package_name === "com.dutymanagement.system");
+            if (!matchedClient) {
+              const foundPackages = clients.map((c) => c?.client_info?.android_client_info?.package_name).filter(Boolean);
+              console.error("::error::android/app/google-services.json does not match Android package com.dutymanagement.system (found: " + (foundPackages.join(", ") || "none") + ").");
+              process.exit(1);
+            }
+            if (!matchedClient?.client_info?.mobilesdk_app_id) {
+              console.error("::error::Matched client in android/app/google-services.json is missing mobilesdk_app_id.");
+              process.exit(1);
+            }
+            console.log("Verified android/app/google-services.json exists, is valid JSON, and matches package com.dutymanagement.system (Firebase project_id: " + projectId + ").");
+          '
+
+          # Verify Android Gradle applicationId and Firebase Google Services Gradle plugin wiring
+          if ! grep -q 'applicationId "com.dutymanagement.system"' android/app/build.gradle; then
+            echo "::error::android/app/build.gradle applicationId does not match com.dutymanagement.system."
+            exit 1
+          fi
+          if ! grep -q "com.google.gms:google-services" android/build.gradle; then
+            echo "::error::android/build.gradle is missing the com.google.gms:google-services Gradle plugin classpath."
+            exit 1
+          fi
+          if ! grep -q "apply plugin: 'com.google.gms.google-services'" android/app/build.gradle; then
+            echo "::error::android/app/build.gradle is missing apply plugin: com.google.gms.google-services."
+            exit 1
+          fi
+          echo "Verified Gradle configuration: applicationId=com.dutymanagement.system and com.google.gms.google-services plugin ready."
 
       - name: Build permanent PKCS12-signed Release APK with Gradle
         shell: bash
@@ -396,13 +522,16 @@ jobs:
           cd android
           ./gradlew assembleRelease --no-daemon
 
-      - name: Securely delete temporary keystore file from runner
+      - name: Securely delete temporary keystore & Firebase config from runner
         if: always()
         shell: bash
         run: |
           KEYSTORE_FILE="${RUNNER_TEMP}/duty-management-release.p12"
           if [ -f "$KEYSTORE_FILE" ]; then
             shred -u "$KEYSTORE_FILE" 2>/dev/null || rm -f "$KEYSTORE_FILE"
+          fi
+          if [ -f "android/app/google-services.json" ]; then
+            shred -u "android/app/google-services.json" 2>/dev/null || rm -f "android/app/google-services.json"
           fi
 
       - name: Strict Release APK & Pinned Certificate Verification Gate
@@ -411,6 +540,10 @@ jobs:
         run: |
           set -euo pipefail
           APK="android/app/build/outputs/apk/release/app-release.apk"
+          EXTRA_ARGS=()
+          if [ "${{ steps.target.outputs.is_production_build }}" != "true" ]; then
+            EXTRA_ARGS+=(--allow-staging-preview)
+          fi
           node scripts/verify-release-apk.mjs \
             --apk "$APK" \
             --expected-version-code "${{ steps.version.outputs.version_code }}" \
@@ -419,7 +552,8 @@ jobs:
             --expected-server-url "${CAPACITOR_SERVER_URL}" \
             --expected-cert-sha256 "${PINNED_RELEASE_CERT_SHA256}" \
             --apksigner "${ANDROID_HOME}/build-tools/35.0.0/apksigner" \
-            --aapt2 "${ANDROID_HOME}/build-tools/35.0.0/aapt2"
+            --aapt2 "${ANDROID_HOME}/build-tools/35.0.0/aapt2" \
+            "${EXTRA_ARGS[@]}"
 
       - name: Upload verified Release APK artifact
         uses: actions/upload-artifact@v4
@@ -433,7 +567,7 @@ jobs:
     name: Publish Verified Release APK & version.json
     runs-on: ubuntu-latest
     needs: [detect-apk-changes, build-and-verify-apk]
-    if: github.ref == 'refs/heads/main' && needs.build-and-verify-apk.result == 'success'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true && github.ref == 'refs/heads/main' && needs.build-and-verify-apk.result == 'success' && needs.build-and-verify-apk.outputs.is_production_build == 'true'
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

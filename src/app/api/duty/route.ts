@@ -13,6 +13,7 @@ import {
   userAccounts,
 } from "@/db/schema";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
+import { notifyAllAuthorizedAdminsForApproval } from "@/lib/admin-push-service";
 import {
   computeAttendanceSummaryAndRecords,
   resolveEffectiveJoiningDateIst,
@@ -932,6 +933,16 @@ export async function POST(req: NextRequest) {
         return inserted;
       });
 
+      // Notify ALL active authorized Admins strictly AFTER Duty IN transaction commits
+      await notifyAllAuthorizedAdminsForApproval({
+        eventKey: `duty-in:${created.id}`,
+        eventType: "DUTY_APPROVAL",
+        approvalRequestId: String(created.id),
+        title: "New Duty Approval Required",
+        body: `${emp.fullName} (${verifiedSpNumber}) submitted Shift ${timing.shiftCode} duty attendance for ${formatToDDMMYYYY(nowIst.dateStr)}.`,
+        targetSubSection: "DUTY",
+      });
+
       return NextResponse.json({
         success: true,
         entry: created,
@@ -1073,6 +1084,20 @@ export async function POST(req: NextRequest) {
         },
         { status: 409 }
       );
+    }
+
+    // Only emit a new notification on Duty OUT if Admin had already approved the Duty IN
+    // (transitioning APPROVED -> PENDING creates a genuine new review event; avoids duplicate
+    // notifications when the entry is already awaiting approval from Duty IN).
+    if (openInEntry.approvalStatus === "APPROVED") {
+      await notifyAllAuthorizedAdminsForApproval({
+        eventKey: `duty-out:${updated.id}`,
+        eventType: "DUTY_APPROVAL",
+        approvalRequestId: String(updated.id),
+        title: "Duty OUT Approval Required",
+        body: `${emp.fullName} (${verifiedSpNumber}) completed Shift ${openInEntry.shiftCode} Duty OUT for ${formatToDDMMYYYY(openInEntry.dutyDate)}.`,
+        targetSubSection: "DUTY",
+      });
     }
 
     return NextResponse.json({

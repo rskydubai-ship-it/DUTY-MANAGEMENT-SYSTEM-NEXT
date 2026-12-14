@@ -47,6 +47,14 @@ import {
   type AdvertisementPlaybackMode,
   type PublicAdvertisementItem,
 } from "@/lib/advertisements";
+import {
+  attachAndroidPushListeners,
+  clearPendingApprovalDeepLink,
+  deactivateCurrentAdminPushDeviceOnLogout,
+  readPendingApprovalDeepLink,
+  triggerAndroidPushRegistration,
+} from "@/lib/android-push-client";
+import type { PushDeepLinkPayload } from "@/lib/push-notifications-types";
 import PasswordInput from "./PasswordInput";
 
 // Lazy-load heavy non-initial views & modals so Login / Landing loads minimal JS
@@ -363,10 +371,17 @@ export default function DutyManagementSystem() {
   const screenRef = useRef<ScreenType>(screen);
   const postCloseNoticeTimerRef = useRef<number | null>(null);
   const noticeAutoDismissTimerRef = useRef<number | null>(null);
+  const [pendingApprovalDeepLink, setPendingApprovalDeepLink] =
+    useState<PushDeepLinkPayload | null>(null);
+  const sessionRef = useRef<AuthSession | null>(null);
 
   useEffect(() => {
     screenRef.current = screen;
   }, [screen]);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
 
   const showNotice = useCallback(
     (
@@ -862,7 +877,48 @@ export default function DutyManagementSystem() {
     };
   }, [regForm.spNumber]);
 
+  // Attach Capacitor 7 Android Push Notification listeners once (foreground + background/closed tap)
+  useEffect(() => {
+    let cleanup: (() => void) | null = null;
+    void attachAndroidPushListeners({
+      isAdminAuthenticated: () => sessionRef.current?.role === "ADMIN",
+      onDeepLinkTap: (payload) => {
+        setPendingApprovalDeepLink(payload);
+        if (sessionRef.current?.role === "ADMIN") {
+          setScreen("ADMIN_CONSOLE");
+          void loadAdminDashboard(true);
+        } else {
+          // Never bypass Admin authentication — route to Admin Login first
+          setScreen("ADMIN_LOGIN");
+        }
+      },
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
+  }, [loadAdminDashboard]);
+
+  // Register Android FCM token & consume any pending notification deep link once Admin authenticates
+  useEffect(() => {
+    if (!authResolved || session?.role !== "ADMIN") return;
+    void triggerAndroidPushRegistration(false);
+    const savedDeepLink = readPendingApprovalDeepLink();
+    if (savedDeepLink) {
+      const t = window.setTimeout(() => {
+        setPendingApprovalDeepLink(savedDeepLink);
+        setScreen("ADMIN_CONSOLE");
+        void loadAdminDashboard(true);
+      }, 0);
+      return () => window.clearTimeout(t);
+    }
+  }, [authResolved, session, loadAdminDashboard]);
+
   const handleLogout = async () => {
+    if (session?.role === "ADMIN") {
+      await deactivateCurrentAdminPushDeviceOnLogout();
+    }
     await fetch("/api/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2937,6 +2993,11 @@ export default function DutyManagementSystem() {
               loading={adminLoading}
               onRefresh={() => loadAdminDashboard(true)}
               onNotice={showNotice}
+              deepLinkRequest={pendingApprovalDeepLink}
+              onConsumeDeepLink={() => {
+                clearPendingApprovalDeepLink();
+                setPendingApprovalDeepLink(null);
+              }}
             />
           </div>
         )}
