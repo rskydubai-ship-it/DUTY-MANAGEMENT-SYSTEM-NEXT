@@ -6,6 +6,8 @@ import {
   auditLogs,
   dutyEntries,
   employees,
+  leaveRecords,
+  offDayRecords,
 } from "@/db/schema";
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import {
@@ -742,6 +744,23 @@ export async function POST(req: NextRequest) {
               .returning({ id: approvedAttendance.id });
             finalApprovedId = upserted.id;
           }
+          // Clear any conflicting Off Day / Leave record when Admin confirms Present duty on this date
+          await tx
+            .delete(offDayRecords)
+            .where(
+              and(
+                eq(offDayRecords.spNumber, emp.spNumber),
+                eq(offDayRecords.offDate, prepared.dutyDate)
+              )
+            );
+          await tx
+            .delete(leaveRecords)
+            .where(
+              and(
+                eq(leaveRecords.spNumber, emp.spNumber),
+                eq(leaveRecords.leaveDate, prepared.dutyDate)
+              )
+            );
         }
 
         const afterSnapshot = {

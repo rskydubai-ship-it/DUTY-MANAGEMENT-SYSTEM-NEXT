@@ -123,7 +123,7 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-type DutyInShiftCode = "A" | "B" | "C" | "G";
+type DutyInShiftCode = "A" | "B" | "C" | "G" | "OFF";
 
 const DUTY_IN_SHIFT_OPTIONS: Array<{
   code: DutyInShiftCode;
@@ -132,23 +132,28 @@ const DUTY_IN_SHIFT_OPTIONS: Array<{
 }> = [
   {
     code: "A",
-    label: "Shift A — 06:00 AM to 02:00 PM",
+    label: "Shift A – 06:00 AM to 02:00 PM",
     timing: "06:00 AM – 02:00 PM",
   },
   {
     code: "B",
-    label: "Shift B — 02:00 PM to 10:00 PM",
+    label: "Shift B – 02:00 PM to 10:00 PM",
     timing: "02:00 PM – 10:00 PM",
   },
   {
     code: "C",
-    label: "Shift C — 10:00 PM to 06:00 AM (Next Day)",
+    label: "Shift C – 10:00 PM to 06:00 AM (Next Day)",
     timing: "10:00 PM – 06:00 AM (Next Day)",
   },
   {
     code: "G",
-    label: "Shift G — 09:00 AM to 05:00 PM",
+    label: "Shift G – 09:00 AM to 05:00 PM",
     timing: "09:00 AM – 05:00 PM",
+  },
+  {
+    code: "OFF",
+    label: "Off Day",
+    timing: "No Duty OUT required",
   },
 ];
 
@@ -194,6 +199,8 @@ function isDuplicateDutyInResponse(
 interface DutyPortalData {
   employee: EmployeeProfile | null;
   safetyPass: SafetyPassData | null;
+  todayDateIst?: string;
+  joiningDateIst?: string | null;
   summary: {
     totalDuty: number;
     aShiftTotal: number;
@@ -1143,7 +1150,7 @@ export default function DutyManagementSystem() {
     if (!punchInShift) {
       showNotice(
         "error",
-        "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before Duty IN."
+        "Please select a shift (Shift A, Shift B, Shift C, Shift G, or Off Day) before continuing."
       );
       return;
     }
@@ -1162,6 +1169,13 @@ export default function DutyManagementSystem() {
       if (controller.signal.aborted) return;
       if (!json.valid) {
         showNotice("error", json.error || "Invalid SP Number.");
+        return;
+      }
+      if (json.isTodayOffDay) {
+        showNotice(
+          "error",
+          `Off Day is already recorded for ${json.employee.fullName} (${json.employee.spNumber}) today.`
+        );
         return;
       }
       if (
@@ -1237,7 +1251,7 @@ export default function DutyManagementSystem() {
   }) => {
     if (!punchInShift) {
       setFaceVerifyError(
-        "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before Duty IN."
+        "Please select a shift (Shift A, Shift B, Shift C, Shift G, or Off Day) before continuing."
       );
       return;
     }
@@ -1821,8 +1835,9 @@ export default function DutyManagementSystem() {
                       ))}
                     </select>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Select Shift A, B, C, or G before confirming Duty IN via
-                      SP Number or Camera.
+                      {punchInShift === "OFF"
+                        ? "Off Day selected — saves today as an Off Day (no Duty OUT required)."
+                        : "Select Shift A, B, C, G, or Off Day before confirming via SP Number or Camera."}
                     </p>
                   </div>
 
@@ -1853,7 +1868,11 @@ export default function DutyManagementSystem() {
                           <span>Verifying SP Number...</span>
                         </>
                       ) : (
-                        <span>Submit SP Number &amp; Punch IN</span>
+                        <span>
+                          {punchInShift === "OFF"
+                            ? "Submit SP Number & Confirm Off Day"
+                            : "Submit SP Number & Punch IN"}
+                        </span>
                       )}
                     </button>
                   </form>
@@ -1876,7 +1895,7 @@ export default function DutyManagementSystem() {
                         if (!punchInShift) {
                           showNotice(
                             "error",
-                            "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before opening the camera."
+                            "Please select a shift (Shift A, Shift B, Shift C, Shift G, or Off Day) before opening the camera."
                           );
                           return;
                         }
@@ -1886,7 +1905,11 @@ export default function DutyManagementSystem() {
                       className="w-full py-3.5 rounded-2xl lg-btn lg-btn-electric font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                     >
                       <ScanFace className="w-5 h-5 lg-icon-glow" />
-                      <span>Open Camera &amp; Punch IN</span>
+                      <span>
+                        {punchInShift === "OFF"
+                          ? "Open Camera & Mark Off Day"
+                          : "Open Camera & Punch IN"}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -2681,7 +2704,7 @@ export default function DutyManagementSystem() {
                   <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
                     {[
                       {
-                        label: "Total Duty",
+                        label: "Total Duty Days",
                         val: portalData.summary.totalDuty,
                         cls: "lg-btn lg-btn-electric text-white",
                       },
@@ -2722,12 +2745,12 @@ export default function DutyManagementSystem() {
                         cls: "glass-card lg-holographic-rim",
                       },
                       {
-                        label: "OFF Days",
+                        label: "Total Off Days",
                         val: portalData.summary.totalOffDays,
                         cls: "glass-card bg-red-500/15 border-red-400/50 text-red-700 dark:text-red-300",
                       },
                       {
-                        label: "Leaves",
+                        label: "Total Leave Days",
                         val: portalData.summary.totalLeaves,
                         cls: "glass-card bg-amber-500/15 border-amber-400/50 text-amber-800 dark:text-amber-300",
                       },
@@ -2796,7 +2819,9 @@ export default function DutyManagementSystem() {
                       items={portalData.records}
                       loading={portalLoading}
                       compact
-                      todayDate={now.toISOString().slice(0, 10)}
+                      todayDate={
+                        portalData.todayDateIst || now.toISOString().slice(0, 10)
+                      }
                     />
                   ) : (
                     <div className="overflow-x-auto">
@@ -2951,7 +2976,9 @@ export default function DutyManagementSystem() {
             </div>
             <div>
               <p className="text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-cyan-300">
-                Verified Employee · Confirm Duty IN
+                {punchInConfirm.shiftCode === "OFF"
+                  ? "Verified Employee · Confirm Off Day"
+                  : "Verified Employee · Confirm Duty IN"}
               </p>
               <h3 className="text-lg font-black mt-0.5">
                 {punchInConfirm.fullName}
@@ -2962,8 +2989,9 @@ export default function DutyManagementSystem() {
               <div className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-500/15 border border-blue-400/40 text-xs font-extrabold text-blue-800 dark:text-cyan-200">
                 <Clock className="w-3.5 h-3.5" />
                 <span>
-                  Shift {punchInConfirm.shiftCode} ·{" "}
-                  {punchInConfirm.scheduledTiming}
+                  {punchInConfirm.shiftCode === "OFF"
+                    ? "Off Day · No Duty OUT required"
+                    : `Shift ${punchInConfirm.shiftCode} · ${punchInConfirm.scheduledTiming}`}
                 </span>
               </div>
               {punchInConfirm.skillMatrix && (
@@ -2996,7 +3024,9 @@ export default function DutyManagementSystem() {
                 onClick={handleConfirmDutyIn}
                 className="flex-1 py-2.5 rounded-2xl lg-btn lg-btn-electric text-xs font-extrabold cursor-pointer"
               >
-                Confirm Duty IN
+                {punchInConfirm.shiftCode === "OFF"
+                  ? "Confirm Off Day"
+                  : "Confirm Duty IN"}
               </button>
             </div>
           </LiquidGlassCard>

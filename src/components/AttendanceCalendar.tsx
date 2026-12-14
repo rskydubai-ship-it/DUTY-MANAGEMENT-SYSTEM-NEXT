@@ -12,6 +12,7 @@ export interface CalendarAttendanceItem {
   attendanceStatus: string; // Present | OFF | Leave | Pending Approval
   approvalStatus?: string;
   isAutoPunchOut?: boolean;
+  isAutoLeave?: boolean;
 }
 
 interface AttendanceCalendarProps {
@@ -76,6 +77,8 @@ const SHIFT_THEME: Record<
 const WORK_SHIFTS = new Set(["A", "B", "C", "G"]);
 
 function isOutPending(item: CalendarAttendanceItem): boolean {
+  const code = (item.shiftCode || "").trim().toUpperCase();
+  if (!WORK_SHIFTS.has(code)) return false;
   if (item.isDutyOutPending) return true;
   const raw = (item.dutyOutTime || "").trim().toUpperCase();
   return !raw || raw === "PENDING" || raw === "PENDING OUT";
@@ -186,11 +189,20 @@ function AttendanceCalendar({
             : "";
 
           const tooltipText = item
-            ? `${dateStr} · Shift ${code} · Attendance Start: ${item.dutyInTime}${
-                item.actualPunchInTime && item.actualPunchInTime !== item.dutyInTime
-                  ? ` (Actual IN: ${item.actualPunchInTime})`
-                  : ""
-              } · OUT: ${outDisplayText}${isAutoOut ? " (AUTO PUNCH OUT)" : ""} · ${item.attendanceStatus}`
+            ? isOff
+              ? `${dateStr} · OFF DAY`
+              : isLeave
+                ? `${dateStr} · ${
+                    item.isAutoLeave
+                      ? "Leave (No Duty Punch)"
+                      : item.attendanceStatus || "Leave"
+                  }`
+                : `${dateStr} · Shift ${code} · Attendance Start: ${item.dutyInTime}${
+                    item.actualPunchInTime &&
+                    item.actualPunchInTime !== item.dutyInTime
+                      ? ` (Actual IN: ${item.actualPunchInTime})`
+                      : ""
+                  } · OUT: ${outDisplayText}${isAutoOut ? " (AUTO PUNCH OUT)" : ""} · ${item.attendanceStatus}`
             : dateStr;
 
           const inner = (
@@ -261,14 +273,14 @@ function AttendanceCalendar({
                 ) : (
                   <div
                     className={`${
-                      compact ? "text-[8px] sm:text-[9px]" : "text-[9px] sm:text-[10px]"
+                      compact ? "text-[7.5px] sm:text-[9px]" : "text-[8.5px] sm:text-[10px]"
                     } font-extrabold truncate ${
                       isOff
                         ? "text-red-600 dark:text-red-300"
                         : "text-amber-700 dark:text-amber-300"
                     }`}
                   >
-                    {isOff ? "OFF" : "LEAVE"}
+                    {isOff ? "OFF DAY" : "LEAVE"}
                   </div>
                 )
               ) : (
@@ -306,7 +318,7 @@ function AttendanceCalendar({
       >
         {[
           { code: "PRESENT", label: "Present (A/B/C/G)", cls: "bg-emerald-500" },
-          { code: "OFF", label: "OFF (Red)", cls: "bg-red-600" },
+          { code: "OFF", label: "OFF DAY (Red)", cls: "bg-red-600" },
           { code: "LEAVE", label: "Leave", cls: "bg-amber-500" },
           { code: "PENDING", label: "PENDING OUT (Red)", cls: "bg-red-500 ring-1 ring-red-700" },
           { code: "AUTO", label: "AUTO OUT", cls: "bg-cyan-500" },
