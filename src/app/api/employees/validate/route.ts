@@ -31,6 +31,7 @@ interface ValidateQueryRow {
   has_safety_pass: boolean;
   open_duty_entry: Record<string, unknown> | null;
   today_duty_entry: Record<string, unknown> | null;
+  is_today_off_day: boolean;
 }
 
 function mapDutyEntryRow(row: Record<string, unknown> | null) {
@@ -161,7 +162,19 @@ export async function GET(req: NextRequest) {
             ORDER BY id DESC
             LIMIT 1
           ) de_today
-        ) AS today_duty_entry
+        ) AS today_duty_entry,
+        (
+          EXISTS(
+            SELECT 1 FROM off_day_records odr
+            WHERE odr.sp_number = e.sp_number AND odr.off_date = $2
+          )
+          OR EXISTS(
+            SELECT 1 FROM approved_attendance aa
+            WHERE aa.sp_number = e.sp_number
+              AND aa.duty_date = $2
+              AND (aa.shift_code = 'OFF' OR aa.attendance_status = 'OFF')
+          )
+        ) AS is_today_off_day
       FROM employees e
       LEFT JOIN user_accounts ua ON ua.sp_number = e.sp_number
       WHERE e.sp_number = $1
@@ -226,6 +239,7 @@ export async function GET(req: NextRequest) {
         hasSafetyPass: Boolean(row.has_safety_pass),
         openDutyEntry: mapDutyEntryRow(row.open_duty_entry),
         todayDutyEntry: mapDutyEntryRow(row.today_duty_entry),
+        isTodayOffDay: Boolean(row.is_today_off_day),
         currentIst: nowIst,
       },
       { headers: { "Cache-Control": "no-store" } }

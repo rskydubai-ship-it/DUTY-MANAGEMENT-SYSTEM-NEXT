@@ -6,16 +6,21 @@ import {
   dutyEntries,
   employees,
   faceProfiles,
+  leaveRecords,
+  offDayRecords,
   safetyPasses,
   shiftAssignments,
   userAccounts,
 } from "@/db/schema";
 import { resolveAdminEmployee } from "@/lib/admin-employee";
+import {
+  computeAttendanceSummaryAndRecords,
+  resolveEffectiveJoiningDateIst,
+} from "@/lib/attendance-summary";
 import { selectSafetyPassBySp } from "@/lib/safety-pass-db";
 import { resolveSafetyPassForClient } from "@/lib/supabase";
 import {
   computeEffectiveAttendanceStart,
-  formatIstTime12h,
   formatToDDMMYYYY,
   getDayOfWeekFromDateStr,
   getNowIST,
@@ -36,7 +41,7 @@ import {
   checkDistributedRateLimit,
   RATE_LIMIT_RULES,
 } from "@/lib/rate-limit";
-import { and, desc, eq, isNull, like, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, like, or } from "drizzle-orm";
 
 export const preferredRegion = "sin1";
 
@@ -128,6 +133,7 @@ interface PortalProfileRow {
   default_shift: string;
   profile_photo_url: string | null;
   is_master_active: boolean;
+  created_at: Date | string | null;
   account_status: string | null;
   registered_phone: string | null;
 }
@@ -246,21 +252,20 @@ export async function GET(req: NextRequest) {
     // computes DP vs biometric reference separation in SQL without sending face blobs over the wire,
     // and omits multi-MB safetyPass.passImageData until VIEW SAFETY PASS is clicked).
     const profileQuery = calendarOnly
-      ? session.role === "EMPLOYEE"
-        ? getPool().query<{
-            is_master_active: boolean;
-            account_status: string | null;
-          }>(
-            `
-              SELECT e.is_master_active, ua.account_status
-              FROM employees e
-              LEFT JOIN user_accounts ua ON ua.sp_number = e.sp_number
-              WHERE e.sp_number = $1
-              LIMIT 1
-            `,
-            [spNumber]
-          )
-        : Promise.resolve(null)
+      ? getPool().query<{
+          is_master_active: boolean;
+          created_at: Date | string | null;
+          account_status: string | null;
+        }>(
+          `
+            SELECT e.is_master_active, e.created_at, ua.account_status
+            FROM employees e
+            LEFT JOIN user_accounts ua ON ua.sp_number = e.sp_number
+            WHERE e.sp_number = $1
+            LIMIT 1
+          `,
+          [spNumber]
+        )
       : getPool().query<PortalProfileRow>(
           `
             SELECT
@@ -287,6 +292,7 @@ export async function GET(req: NextRequest) {
                 ELSE NULL
               END AS profile_photo_url,
               e.is_master_active,
+              e.created_at,
               ua.account_status,
               ua.phone_number AS registered_phone
             FROM employees e
@@ -324,36 +330,101 @@ export async function GET(req: NextRequest) {
       approvedConditions.push(eq(approvedAttendance.month, validMonth));
     }
 
-    const [profileRes, passRows, filteredApproved, filteredPending, recentShifts] =
-      await Promise.all([
-        profileQuery,
-        passQuery,
-        db
-          .select()
-          .from(approvedAttendance)
-          .where(and(...approvedConditions))
-          .orderBy(desc(approvedAttendance.dutyDate)),
-        db
-          .select()
-          .from(dutyEntries)
-          .where(
-            and(
-              eq(dutyEntries.spNumber, spNumber),
-              eq(dutyEntries.approvalStatus, "PENDING"),
-              like(dutyEntries.dutyDate, `${dutyDatePrefix}%`)
-            )
+    const [
+      profileRes,
+      passRows,
+      filteredApproved,
+      filteredPending,
+      filteredOffDays,
+      filteredLeaves,
+      periodShiftExceptions,
+      earliestRecordRes,
+      recentShifts,
+    ] = await Promise.all([
+      profileQuery,
+      passQuery,
+      db
+        .select()
+        .from(approvedAttendance)
+        .where(and(...approvedConditions))
+        .orderBy(desc(approvedAttendance.dutyDate)),
+      db
+        .select()
+        .from(dutyEntries)
+        .where(
+          and(
+            eq(dutyEntries.spNumber, spNumber),
+            eq(dutyEntries.approvalStatus, "PENDING"),
+            like(dutyEntries.dutyDate, `${dutyDatePrefix}%`)
           )
-          .orderBy(desc(dutyEntries.dutyDate), desc(dutyEntries.id))
-          .limit(60),
-        includeShifts
-          ? db
-              .select()
-              .from(shiftAssignments)
-              .where(eq(shiftAssignments.spNumber, spNumber))
-              .orderBy(desc(shiftAssignments.dutyDate), desc(shiftAssignments.id))
-              .limit(20)
-          : Promise.resolve([]),
-      ]);
+        )
+        .orderBy(desc(dutyEntries.dutyDate), desc(dutyEntries.id))
+        .limit(60),
+      db
+        .select({
+          id: offDayRecords.id,
+          offDate: offDayRecords.offDate,
+          reason: offDayRecords.reason,
+        })
+        .from(offDayRecords)
+        .where(
+          and(
+            eq(offDayRecords.spNumber, spNumber),
+            like(offDayRecords.offDate, `${dutyDatePrefix}%`)
+          )
+        ),
+      db
+        .select({
+          id: leaveRecords.id,
+          leaveDate: leaveRecords.leaveDate,
+          leaveType: leaveRecords.leaveType,
+          reason: leaveRecords.reason,
+        })
+        .from(leaveRecords)
+        .where(
+          and(
+            eq(leaveRecords.spNumber, spNumber),
+            like(leaveRecords.leaveDate, `${dutyDatePrefix}%`)
+          )
+        ),
+      db
+        .select({
+          dutyDate: shiftAssignments.dutyDate,
+          shiftCode: shiftAssignments.shiftCode,
+        })
+        .from(shiftAssignments)
+        .where(
+          and(
+            eq(shiftAssignments.spNumber, spNumber),
+            like(shiftAssignments.dutyDate, `${dutyDatePrefix}%`),
+            inArray(shiftAssignments.shiftCode, ["OFF", "LEAVE"])
+          )
+        ),
+      getPool().query<{ earliest_date: string | null }>(
+        `
+          SELECT MIN(d) AS earliest_date
+          FROM (
+            SELECT MIN(duty_date) AS d FROM approved_attendance WHERE sp_number = $1
+            UNION ALL
+            SELECT MIN(duty_date) AS d FROM duty_entries WHERE sp_number = $1 AND approval_status <> 'REJECTED'
+            UNION ALL
+            SELECT MIN(off_date) AS d FROM off_day_records WHERE sp_number = $1
+            UNION ALL
+            SELECT MIN(leave_date) AS d FROM leave_records WHERE sp_number = $1
+          ) t
+          WHERE d IS NOT NULL AND d <> ''
+        `,
+        [spNumber]
+      ),
+      includeShifts
+        ? db
+            .select()
+            .from(shiftAssignments)
+            .where(eq(shiftAssignments.spNumber, spNumber))
+            .orderBy(desc(shiftAssignments.dutyDate), desc(shiftAssignments.id))
+            .limit(20)
+        : Promise.resolve([]),
+    ]);
 
     const profileRow = profileRes?.rows?.[0] || null;
 
@@ -383,79 +454,22 @@ export async function GET(req: NextRequest) {
           }
       : null;
 
-    let totalDuty = 0;
-    let aShiftTotal = 0;
-    let bShiftTotal = 0;
-    let cShiftTotal = 0;
-    let gShiftTotal = 0;
-    let totalOffDays = 0;
-    let totalLeaves = 0;
+    const joiningDateIst = resolveEffectiveJoiningDateIst({
+      employeeCreatedAt: profileRow?.created_at ?? null,
+      earliestRecordDate: earliestRecordRes?.rows?.[0]?.earliest_date ?? null,
+    });
 
-    for (const rec of filteredApproved) {
-      const shift = rec.shiftCode.toUpperCase();
-      if (shift === "A" && rec.attendanceStatus === "Present") {
-        aShiftTotal++;
-        totalDuty++;
-      } else if (shift === "B" && rec.attendanceStatus === "Present") {
-        bShiftTotal++;
-        totalDuty++;
-      } else if (shift === "C" && rec.attendanceStatus === "Present") {
-        cShiftTotal++;
-        totalDuty++;
-      } else if (shift === "G" && rec.attendanceStatus === "Present") {
-        gShiftTotal++;
-        totalDuty++;
-      } else if (shift === "OFF" || rec.attendanceStatus === "OFF") {
-        totalOffDays++;
-      } else if (shift === "LEAVE" || rec.attendanceStatus === "Leave") {
-        totalLeaves++;
-      }
-    }
-
-    const records = [
-      ...filteredPending.map((p) => ({
-        id: `pending-${p.id}`,
-        dutyEntryId: p.id,
-        dutyDate: p.dutyDate,
-        displayDate: formatToDDMMYYYY(p.dutyDate),
-        dayOfWeek: getDayOfWeekFromDateStr(p.dutyDate),
-        shiftCode: p.shiftCode,
-        scheduledTiming: p.scheduledTiming,
-        dutyInTime: p.dutyInTime || "----",
-        actualPunchInTime: p.actualPunchInAt
-          ? formatIstTime12h(p.actualPunchInAt)
-          : null,
-        dutyOutTime: p.dutyOutTime || "",
-        isDutyOutPending: !p.dutyOutTime || p.dutyOutTime.trim() === "",
-        dutyInMethod: p.dutyInMethod,
-        dutyOutMethod: p.dutyOutMethod,
-        isAutoPunchOut: Boolean(p.isAutoPunchOut),
-        attendanceStatus: "Pending Approval",
-        isOvernightShift: p.shiftCode === "C",
-        approvalStatus: "PENDING",
-      })),
-      ...filteredApproved.map((a) => ({
-        id: `approved-${a.id}`,
-        recordId: a.id,
-        dutyEntryId: a.dutyEntryId,
-        dutyDate: a.dutyDate,
-        displayDate: formatToDDMMYYYY(a.dutyDate),
-        dayOfWeek: a.dayOfWeek,
-        shiftCode: a.shiftCode,
-        scheduledTiming: a.scheduledTiming,
-        dutyInTime: a.dutyInTime,
-        actualPunchInTime: a.actualPunchInAt
-          ? formatIstTime12h(a.actualPunchInAt)
-          : null,
-        dutyOutTime: a.dutyOutTime,
-        isDutyOutPending:
-          !a.dutyOutTime || a.dutyOutTime.trim().toUpperCase() === "PENDING",
-        isAutoPunchOut: Boolean(a.isAutoPunchOut),
-        attendanceStatus: a.attendanceStatus,
-        isOvernightShift: a.isOvernightShift,
-        approvalStatus: "APPROVED",
-      })),
-    ].sort((a, b) => b.dutyDate.localeCompare(a.dutyDate));
+    const { summary, records } = computeAttendanceSummaryAndRecords({
+      year: yearParam,
+      month: validMonth,
+      todayDateIst: nowIst.dateStr,
+      joiningDateIst,
+      approvedRows: filteredApproved,
+      pendingRows: filteredPending,
+      offDayRows: filteredOffDays,
+      leaveRows: filteredLeaves,
+      shiftExceptionRows: periodShiftExceptions,
+    });
 
     return NextResponse.json(
       {
@@ -480,16 +494,9 @@ export async function GET(req: NextRequest) {
           : null,
         safetyPass: passPayload,
         filters: { year: yearParam, month: monthParam },
-        summary: {
-          totalDuty,
-          aShiftTotal,
-          bShiftTotal,
-          cShiftTotal,
-          gShiftTotal,
-          totalOffDays,
-          totalLeaves,
-          pendingCount: filteredPending.length,
-        },
+        todayDateIst: nowIst.dateStr,
+        joiningDateIst,
+        summary,
         records,
         shiftHistory: recentShifts,
       },
@@ -586,52 +593,84 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (punchType === "DUTY_IN" && !isWorkShiftCode(requestedShift)) {
+    const isOffDayRequest =
+      punchType === "DUTY_IN" && requestedShift === "OFF";
+
+    if (
+      punchType === "DUTY_IN" &&
+      !isOffDayRequest &&
+      !isWorkShiftCode(requestedShift)
+    ) {
       return NextResponse.json(
         {
           error:
-            "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before confirming Duty IN.",
+            "Please select a shift (Shift A, Shift B, Shift C, Shift G, or Off Day) before confirming.",
         },
         { status: 400 }
       );
     }
 
-    // Parallelize lean employee (no profile_photo_url blob), account status, and
-    // today/open duty entries into ONE DB round-trip (saves 2 sequential round-trips per punch).
-    const [[emp], [account], dutyContextEntries] = await Promise.all([
-      db
-        .select({
-          id: employees.id,
-          spNumber: employees.spNumber,
-          fullName: employees.fullName,
-          department: employees.department,
-          designation: employees.designation,
-          skillMatrix: employees.skillMatrix,
-          isMasterActive: employees.isMasterActive,
-        })
-        .from(employees)
-        .where(eq(employees.spNumber, verifiedSpNumber)),
-      db
-        .select({ accountStatus: userAccounts.accountStatus })
-        .from(userAccounts)
-        .where(eq(userAccounts.spNumber, verifiedSpNumber)),
-      punchType === "DUTY_IN"
-        ? db
-            .select()
-            .from(dutyEntries)
-            .where(
-              and(
-                eq(dutyEntries.spNumber, verifiedSpNumber),
-                eq(dutyEntries.dutyDate, nowIst.dateStr)
+    // Parallelize lean employee (no profile_photo_url blob), account status,
+    // today/open duty entries, and today's off-day check into ONE DB round-trip.
+    const [[emp], [account], dutyContextEntries, [existingOffRecord], [existingApprovedToday]] =
+      await Promise.all([
+        db
+          .select({
+            id: employees.id,
+            spNumber: employees.spNumber,
+            fullName: employees.fullName,
+            department: employees.department,
+            designation: employees.designation,
+            skillMatrix: employees.skillMatrix,
+            isMasterActive: employees.isMasterActive,
+          })
+          .from(employees)
+          .where(eq(employees.spNumber, verifiedSpNumber)),
+        db
+          .select({ accountStatus: userAccounts.accountStatus })
+          .from(userAccounts)
+          .where(eq(userAccounts.spNumber, verifiedSpNumber)),
+        punchType === "DUTY_IN"
+          ? db
+              .select()
+              .from(dutyEntries)
+              .where(
+                and(
+                  eq(dutyEntries.spNumber, verifiedSpNumber),
+                  eq(dutyEntries.dutyDate, nowIst.dateStr)
+                )
               )
+          : db
+              .select()
+              .from(dutyEntries)
+              .where(eq(dutyEntries.spNumber, verifiedSpNumber))
+              .orderBy(desc(dutyEntries.id))
+              .limit(10),
+        db
+          .select({ id: offDayRecords.id, offDate: offDayRecords.offDate })
+          .from(offDayRecords)
+          .where(
+            and(
+              eq(offDayRecords.spNumber, verifiedSpNumber),
+              eq(offDayRecords.offDate, nowIst.dateStr)
             )
-        : db
-            .select()
-            .from(dutyEntries)
-            .where(eq(dutyEntries.spNumber, verifiedSpNumber))
-            .orderBy(desc(dutyEntries.id))
-            .limit(10),
-    ]);
+          )
+          .limit(1),
+        db
+          .select({
+            id: approvedAttendance.id,
+            shiftCode: approvedAttendance.shiftCode,
+            attendanceStatus: approvedAttendance.attendanceStatus,
+          })
+          .from(approvedAttendance)
+          .where(
+            and(
+              eq(approvedAttendance.spNumber, verifiedSpNumber),
+              eq(approvedAttendance.dutyDate, nowIst.dateStr)
+            )
+          )
+          .limit(1),
+      ]);
 
     if (!emp || !emp.isMasterActive) {
       return NextResponse.json(
@@ -655,15 +694,149 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const isAlreadyOffToday =
+      Boolean(existingOffRecord) ||
+      (existingApprovedToday &&
+        (existingApprovedToday.shiftCode.toUpperCase() === "OFF" ||
+          existingApprovedToday.attendanceStatus === "OFF"));
+
+    if (punchType === "DUTY_IN" && isOffDayRequest) {
+      if (isAlreadyOffToday) {
+        return NextResponse.json(
+          {
+            code: "ALREADY_OFF_DAY",
+            alreadyOffDay: true,
+            error: `Off Day is already recorded for ${emp.fullName} (${verifiedSpNumber}) on ${formatToDDMMYYYY(nowIst.dateStr)}.`,
+          },
+          { status: 409 }
+        );
+      }
+
+      const activeWorkEntryToday = dutyContextEntries.find(
+        (e) => e.approvalStatus !== "REJECTED" && Boolean(e.dutyInTime)
+      );
+      const approvedPresentToday =
+        existingApprovedToday &&
+        existingApprovedToday.attendanceStatus === "Present" &&
+        isWorkShiftCode(existingApprovedToday.shiftCode.toUpperCase());
+
+      if (activeWorkEntryToday || approvedPresentToday) {
+        return NextResponse.json(
+          {
+            code: "ALREADY_PUNCHED_IN",
+            alreadyPunchedIn: true,
+            error: `Duty IN is already recorded for ${emp.fullName} (${verifiedSpNumber}) on ${formatToDDMMYYYY(nowIst.dateStr)}. Contact Admin if you need to change today to Off Day.`,
+          },
+          { status: 409 }
+        );
+      }
+
+      const methodLabel =
+        resolvedMethod === "FACE_RECOGNITION"
+          ? "Face Verification"
+          : "SP Number Verification";
+      const dayOfWeek = getDayOfWeekFromDateStr(nowIst.dateStr);
+
+      // Save Off Day strictly in `off_day_records` + `approved_attendance` (OFF).
+      // Deliberately does NOT insert a `duty_entries` row so no Duty OUT or pending
+      // punch-out is ever created, no duty hours are calculated, and salary/OT are unaffected.
+      await db.transaction(async (tx) => {
+        await tx
+          .insert(offDayRecords)
+          .values({
+            spNumber: verifiedSpNumber,
+            employeeId: emp.id,
+            offDate: nowIst.dateStr,
+            reason: `Employee Marked Off Day (${methodLabel})`,
+            assignedBy: verifiedSpNumber,
+          })
+          .onConflictDoNothing();
+
+        await tx
+          .insert(approvedAttendance)
+          .values({
+            dutyEntryId: null,
+            spNumber: verifiedSpNumber,
+            employeeId: emp.id,
+            employeeName: emp.fullName,
+            dutyDate: nowIst.dateStr,
+            year: nowIst.year,
+            month: nowIst.month,
+            dayOfWeek,
+            shiftCode: "OFF",
+            scheduledTiming: "----",
+            dutyInTime: "----",
+            dutyOutTime: "----",
+            isOvernightShift: false,
+            isAutoPunchOut: false,
+            attendanceStatus: "OFF",
+            approvedBy: verifiedSpNumber,
+            approvedAt: nowIst.isoIst,
+          })
+          .onConflictDoUpdate({
+            target: [approvedAttendance.spNumber, approvedAttendance.dutyDate],
+            set: {
+              dutyEntryId: null,
+              shiftCode: "OFF",
+              scheduledTiming: "----",
+              dutyInTime: "----",
+              dutyOutTime: "----",
+              isOvernightShift: false,
+              isAutoPunchOut: false,
+              attendanceStatus: "OFF",
+              approvedBy: verifiedSpNumber,
+              approvedAt: nowIst.isoIst,
+              updatedAt: new Date(),
+            },
+          });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "EMPLOYEE",
+          actorIdentifier: verifiedSpNumber,
+          actionType: "OFF_DAY_MARKED",
+          targetEntity: "off_day_records",
+          targetIdentifier: `${verifiedSpNumber}:${nowIst.dateStr}`,
+          afterSnapshot: JSON.stringify({
+            offDate: nowIst.dateStr,
+            shiftCode: "OFF",
+            attendanceStatus: "OFF",
+            method: resolvedMethod,
+            faceScore: faceConfidenceScore,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        isOffDay: true,
+        offDate: nowIst.dateStr,
+        employee: emp,
+        faceConfidenceScore,
+        message: `Off Day recorded for ${emp.fullName} (${verifiedSpNumber}) on ${formatToDDMMYYYY(nowIst.dateStr)} (${resolvedMethod === "FACE_RECOGNITION" ? "Face Verified" : "SP Verified"}). No Duty OUT is required.`,
+      });
+    }
+
     if (punchType === "DUTY_IN") {
       // Shift selection is MANDATORY during Duty IN (Shift A, B, C, or G)
       if (!isWorkShiftCode(requestedShift)) {
         return NextResponse.json(
           {
             error:
-              "Please select a shift (Shift A, Shift B, Shift C, or Shift G) before confirming Duty IN.",
+              "Please select a shift (Shift A, Shift B, Shift C, Shift G, or Off Day) before confirming.",
           },
           { status: 400 }
+        );
+      }
+
+      if (isAlreadyOffToday) {
+        return NextResponse.json(
+          {
+            code: "ALREADY_OFF_DAY",
+            alreadyOffDay: true,
+            error: `Today (${formatToDDMMYYYY(nowIst.dateStr)}) is already recorded as an Off Day for ${emp.fullName} (${verifiedSpNumber}). Contact Admin if you need to change it to a duty shift.`,
+          },
+          { status: 409 }
         );
       }
 
@@ -795,6 +968,15 @@ export async function POST(req: NextRequest) {
               : `Duplicate Duty OUT blocked: ${emp.fullName} (${verifiedSpNumber}) already punched OUT at ${alreadyOutToday.dutyOutTime}.`,
           },
           { status: 409 }
+        );
+      }
+
+      if (isAlreadyOffToday) {
+        return NextResponse.json(
+          {
+            error: `Today (${formatToDDMMYYYY(nowIst.dateStr)}) is recorded as an Off Day for ${emp.fullName} (${verifiedSpNumber}). Duty OUT is not required.`,
+          },
+          { status: 400 }
         );
       }
 
