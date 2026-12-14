@@ -224,6 +224,8 @@ export interface AttachAndroidPushListenersOptions {
   onDeepLinkTap?: (payload: PushDeepLinkPayload) => void;
 }
 
+let listenersReadyPromise: Promise<void> | null = null;
+
 /**
  * Attaches Capacitor 7 PushNotifications + LocalNotifications listeners cleanly:
  * - Background / closed / locked notifications are shown natively by Android OS FCM.
@@ -239,108 +241,118 @@ export async function attachAndroidPushListeners(
     return () => {};
   }
 
-  await ensureAndroidApprovalChannel();
+  let resolveReady!: () => void;
+  listenersReadyPromise = new Promise<void>((resolve) => {
+    resolveReady = resolve;
+  });
 
   const seenForegroundKeys = new Set<string>();
   const handles: PluginListenerHandle[] = [];
 
-  const handleTap = (rawData: Record<string, unknown> | undefined) => {
-    const parsed = parsePushDeepLinkData(rawData);
-    if (!parsed) return;
-    savePendingApprovalDeepLink(parsed);
-    options.onDeepLinkTap?.(parsed);
-  };
+  try {
+    await ensureAndroidApprovalChannel();
 
-  handles.push(
-    await PushNotifications.addListener("registration", (tokenObj) => {
-      const fcmToken = String(tokenObj?.value || "").trim();
-      if (!fcmToken) return;
-      setCachedFcmToken(fcmToken);
-      if (options.isAdminAuthenticated()) {
-        void syncAdminFcmTokenWithServer(fcmToken).then((ok) => {
-          if (ok) options.onTokenSynced?.(fcmToken);
-        });
-      }
-    })
-  );
+    const handleTap = (rawData: Record<string, unknown> | undefined) => {
+      const parsed = parsePushDeepLinkData(rawData);
+      if (!parsed) return;
+      savePendingApprovalDeepLink(parsed);
+      options.onDeepLinkTap?.(parsed);
+    };
 
-  handles.push(
-    await PushNotifications.addListener("registrationError", (err) => {
-      const msg =
-        err && typeof err === "object" && "error" in err
-          ? String((err as { error?: unknown }).error || "FCM registration failed.")
-          : "FCM registration failed.";
-      options.onRegistrationError?.(msg);
-    })
-  );
+    handles.push(
+      await PushNotifications.addListener("registration", (tokenObj) => {
+        const fcmToken = String(tokenObj?.value || "").trim();
+        if (!fcmToken) return;
+        setCachedFcmToken(fcmToken);
+        if (options.isAdminAuthenticated()) {
+          void syncAdminFcmTokenWithServer(fcmToken).then((ok) => {
+            if (ok) options.onTokenSynced?.(fcmToken);
+          });
+        }
+      })
+    );
 
-  handles.push(
-    await PushNotifications.addListener("pushNotificationReceived", (notif) => {
-      const rawData = (notif?.data || {}) as Record<string, unknown>;
-      const eventKey = String(
-        rawData.eventKey || notif?.id || `${notif?.title}:${notif?.body}`
-      );
-      if (seenForegroundKeys.has(eventKey)) {
-        return; // Prevent any duplicate foreground notification
-      }
-      seenForegroundKeys.add(eventKey);
-      if (seenForegroundKeys.size > 100) {
-        const oldest = seenForegroundKeys.values().next().value;
-        if (oldest) seenForegroundKeys.delete(oldest);
-      }
+    handles.push(
+      await PushNotifications.addListener("registrationError", (err) => {
+        const msg =
+          err && typeof err === "object" && "error" in err
+            ? String((err as { error?: unknown }).error || "FCM registration failed.")
+            : "FCM registration failed.";
+        options.onRegistrationError?.(msg);
+      })
+    );
 
-      const title =
-        notif?.title ||
-        (typeof rawData.title === "string" ? rawData.title : "") ||
-        "New Approval Required";
-      const body =
-        notif?.body ||
-        (typeof rawData.body === "string" ? rawData.body : "") ||
-        "An employee submitted a request awaiting Admin approval.";
+    handles.push(
+      await PushNotifications.addListener("pushNotificationReceived", (notif) => {
+        const rawData = (notif?.data || {}) as Record<string, unknown>;
+        const eventKey = String(
+          rawData.eventKey || notif?.id || `${notif?.title}:${notif?.body}`
+        );
+        if (seenForegroundKeys.has(eventKey)) {
+          return; // Prevent any duplicate foreground notification
+        }
+        seenForegroundKeys.add(eventKey);
+        if (seenForegroundKeys.size > 100) {
+          const oldest = seenForegroundKeys.values().next().value;
+          if (oldest) seenForegroundKeys.delete(oldest);
+        }
 
-      void LocalNotifications.schedule({
-        notifications: [
-          {
-            id: stableNotificationIntId(eventKey),
-            title,
-            body,
-            channelId: ANDROID_APPROVAL_CHANNEL_ID,
-            sound: "default",
-            smallIcon: "ic_launcher",
-            extra: rawData,
-          },
-        ],
-      }).catch(() => {});
-    })
-  );
+        const title =
+          notif?.title ||
+          (typeof rawData.title === "string" ? rawData.title : "") ||
+          "New Approval Required";
+        const body =
+          notif?.body ||
+          (typeof rawData.body === "string" ? rawData.body : "") ||
+          "An employee submitted a request awaiting Admin approval.";
 
-  handles.push(
-    await PushNotifications.addListener(
-      "pushNotificationActionPerformed",
-      (action) => {
-        const rawData = (action?.notification?.data || {}) as Record<
-          string,
-          unknown
-        >;
-        handleTap(rawData);
-      }
-    )
-  );
+        void LocalNotifications.schedule({
+          notifications: [
+            {
+              id: stableNotificationIntId(eventKey),
+              title,
+              body,
+              channelId: ANDROID_APPROVAL_CHANNEL_ID,
+              sound: "default",
+              smallIcon: "ic_launcher",
+              extra: rawData,
+            },
+          ],
+        }).catch(() => {});
+      })
+    );
 
-  handles.push(
-    await LocalNotifications.addListener(
-      "localNotificationActionPerformed",
-      (action) => {
-        const rawData = (action?.notification?.extra || {}) as Record<
-          string,
-          unknown
-        >;
-        handleTap(rawData);
-      }
-    )
-  );
+    handles.push(
+      await PushNotifications.addListener(
+        "pushNotificationActionPerformed",
+        (action) => {
+          const rawData = (action?.notification?.data || {}) as Record<
+            string,
+            unknown
+          >;
+          handleTap(rawData);
+        }
+      )
+    );
+
+    handles.push(
+      await LocalNotifications.addListener(
+        "localNotificationActionPerformed",
+        (action) => {
+          const rawData = (action?.notification?.extra || {}) as Record<
+            string,
+            unknown
+          >;
+          handleTap(rawData);
+        }
+      )
+    );
+  } finally {
+    resolveReady();
+  }
 
   return () => {
+    listenersReadyPromise = null;
     for (const h of handles) {
       void h.remove().catch(() => {});
     }
@@ -351,9 +363,17 @@ export async function triggerAndroidPushRegistration(
   forcePermissionPrompt = false
 ): Promise<AndroidNotificationPermissionState> {
   if (!isNativeAndroidPlatform()) return "web_unsupported";
+  if (listenersReadyPromise) {
+    await listenersReadyPromise;
+  }
   await ensureAndroidApprovalChannel();
   const perm = await requestAndroidPushPermissionOnce(forcePermissionPrompt);
   if (perm === "granted") {
+    // Re-sync cached FCM token immediately (prevents post-logout re-login delay)
+    const cached = getCachedFcmToken();
+    if (cached) {
+      await syncAdminFcmTokenWithServer(cached);
+    }
     try {
       await PushNotifications.register();
     } catch {

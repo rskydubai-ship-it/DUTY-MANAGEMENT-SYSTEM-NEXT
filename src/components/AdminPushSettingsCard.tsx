@@ -69,7 +69,7 @@ export default function AdminPushSettingsCard({
 
   const handleToggleThisDevice = async () => {
     const token = getCachedFcmToken();
-    if (!token) {
+    if (!token || (isAndroid && !status?.currentDeviceRegistered)) {
       if (!isAndroid) {
         onNotice(
           "error",
@@ -87,11 +87,12 @@ export default function AdminPushSettingsCard({
             "Notification permission is denied. Enable it in Android Settings → Apps → Duty Management System → Notifications."
           );
         } else {
+          await loadStatus(false);
           onNotice(
             "success",
-            "Device registration triggered. Refresh in a moment to confirm."
+            "Android device registered for Admin push notifications."
           );
-          setTimeout(() => void loadStatus(), 1500);
+          setTimeout(() => void loadStatus(false), 1500);
         }
       } finally {
         setBusy(false);
