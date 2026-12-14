@@ -1,9 +1,8 @@
 name: Smart Android Release APK Build & Publish
 
 on:
-  push:
-    branches:
-      - main
+  # Temporarily paused automatic `push: branches: [main]` trigger for controlled PR #15 merge.
+  # Restore `push: branches: [main]` when ready to resume automatic Production APK releases.
   workflow_dispatch:
     inputs:
       requires_apk_build:
@@ -11,6 +10,11 @@ on:
         type: boolean
         required: false
         default: true
+      publish_release:
+        description: "Publish verified Release APK & version.json to GitHub Releases (main branch only)"
+        type: boolean
+        required: false
+        default: false
       update_mode:
         description: "In-app update prompt mode for published version.json"
         type: choice
@@ -563,7 +567,7 @@ jobs:
     name: Publish Verified Release APK & version.json
     runs-on: ubuntu-latest
     needs: [detect-apk-changes, build-and-verify-apk]
-    if: github.ref == 'refs/heads/main' && needs.build-and-verify-apk.result == 'success' && needs.build-and-verify-apk.outputs.is_production_build == 'true'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true && github.ref == 'refs/heads/main' && needs.build-and-verify-apk.result == 'success' && needs.build-and-verify-apk.outputs.is_production_build == 'true'
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
