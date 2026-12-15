@@ -40,6 +40,7 @@ import FloatingGlassFab from "./FloatingGlassFab";
 import LiquidGlassCard from "./LiquidGlassCard";
 import type { CalendarAttendanceItem } from "./AttendanceCalendar";
 import type { SafetyPassData } from "./SafetyPassModal";
+import type { EmployeeProfileDetailsData } from "./EmployeeProfileDetailsModal";
 import type { AdminDashboardPayload } from "./AdminConsole";
 import {
   AD_DEFAULT_PLAYBACK_MODE,
@@ -74,6 +75,13 @@ const AttendanceCalendar = dynamic(() => import("./AttendanceCalendar"), {
 const SafetyPassModal = dynamic(() => import("./SafetyPassModal"), {
   ssr: false,
 });
+
+const EmployeeProfileDetailsModal = dynamic(
+  () => import("./EmployeeProfileDetailsModal"),
+  {
+    ssr: false,
+  }
+);
 
 const LoginAdvertisementCarousel = dynamic(
   () => import("./LoginAdvertisementCarousel"),
@@ -268,6 +276,13 @@ export default function DutyManagementSystem() {
   const [portalLoading, setPortalLoading] = useState(false);
   const [passModalOpen, setPassModalOpen] = useState(false);
   const [passImageLoading, setPassImageLoading] = useState(false);
+  const [profileDetailsOpen, setProfileDetailsOpen] = useState(false);
+  const [profileDetailsLoading, setProfileDetailsLoading] = useState(false);
+  const [profileDetailsData, setProfileDetailsData] =
+    useState<EmployeeProfileDetailsData | null>(null);
+  const [profileDetailsError, setProfileDetailsError] = useState<string | null>(
+    null
+  );
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [editingPhone, setEditingPhone] = useState(false);
   const [phoneDraft, setPhoneDraft] = useState("");
@@ -630,6 +645,53 @@ export default function DutyManagementSystem() {
       setPassImageLoading(false);
     }
   }, [session]);
+
+  const handleOpenProfileDetails = useCallback(async () => {
+    setProfileDetailsOpen(true);
+    setProfileDetailsError(null);
+    if (!session) return;
+
+    // Seed immediate existing employee fields (photo, SP, Name, Phone) while DOB/DOJ/JNTVTI load
+    const currentEmp = portalData?.employee;
+    if (currentEmp) {
+      setProfileDetailsData((prev) => ({
+        spNumber: currentEmp.spNumber,
+        fullName: currentEmp.fullName,
+        phoneNumber: currentEmp.phoneNumber,
+        department: currentEmp.department,
+        designation: currentEmp.designation,
+        skillMatrix: currentEmp.skillMatrix,
+        profilePhotoUrl: currentEmp.profilePhotoUrl,
+        dob: prev?.spNumber === currentEmp.spNumber ? prev.dob : null,
+        doj: prev?.spNumber === currentEmp.spNumber ? prev.doj : null,
+        jntvtiResult:
+          prev?.spNumber === currentEmp.spNumber ? prev.jntvtiResult : null,
+      }));
+    }
+
+    setProfileDetailsLoading(true);
+    try {
+      const url =
+        session.role === "ADMIN"
+          ? "/api/profile-details?self=1"
+          : "/api/profile-details";
+      const res = await fetch(url, { cache: "no-store" });
+      const json = await res.json();
+      if (!res.ok) {
+        setProfileDetailsError(
+          json?.error || "Unable to load Employee Profile Details right now."
+        );
+        return;
+      }
+      if (json?.profile) {
+        setProfileDetailsData(json.profile as EmployeeProfileDetailsData);
+      }
+    } catch {
+      setProfileDetailsError("Network error loading Employee Profile Details.");
+    } finally {
+      setProfileDetailsLoading(false);
+    }
+  }, [session, portalData]);
 
   // Restore session on mount using lightweight endpoint (?lite=1 skips heavy image blobs)
   const restoreSession = useCallback(async () => {
@@ -2689,6 +2751,15 @@ export default function DutyManagementSystem() {
                           <Award className="w-2.5 h-2.5" />
                           {portalData.employee.skillMatrix || "UNVERIFIED"}
                         </span>
+                        <button
+                          type="button"
+                          data-testid="profile-details-btn"
+                          onClick={() => void handleOpenProfileDetails()}
+                          className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-0.5 rounded-full lg-btn lg-btn-electric text-[9.5px] sm:text-[11px] font-extrabold tracking-wide cursor-pointer whitespace-nowrap"
+                        >
+                          <UserCheck className="w-2.5 h-2.5 sm:w-3 sm:h-3 shrink-0" />
+                          <span>PROFILE DETAILS</span>
+                        </button>
                       </div>
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-600 dark:text-slate-300/85">
                         <span className="inline-flex items-center gap-1 font-bold">
@@ -2962,6 +3033,30 @@ export default function DutyManagementSystem() {
                         : "/api/safety-pass?download=1"
                     }
                     onRefresh={handleOpenSafetyPass}
+                  />
+                )}
+
+                {profileDetailsOpen && (
+                  <EmployeeProfileDetailsModal
+                    isOpen={profileDetailsOpen}
+                    onClose={() => setProfileDetailsOpen(false)}
+                    profile={
+                      profileDetailsData || {
+                        spNumber: portalData.employee.spNumber,
+                        fullName: portalData.employee.fullName,
+                        phoneNumber: portalData.employee.phoneNumber,
+                        department: portalData.employee.department,
+                        designation: portalData.employee.designation,
+                        skillMatrix: portalData.employee.skillMatrix,
+                        profilePhotoUrl: portalData.employee.profilePhotoUrl,
+                        dob: null,
+                        doj: null,
+                        jntvtiResult: null,
+                      }
+                    }
+                    loading={profileDetailsLoading}
+                    error={profileDetailsError}
+                    onRefresh={handleOpenProfileDetails}
                   />
                 )}
               </>

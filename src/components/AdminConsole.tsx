@@ -38,6 +38,13 @@ const BulkSafetyPassUpload = dynamic(() => import("./BulkSafetyPassUpload"), {
   ssr: false,
 });
 
+const AdminProfileDetailsUpload = dynamic(
+  () => import("./AdminProfileDetailsUpload"),
+  {
+    ssr: false,
+  }
+);
+
 const AdminSalarySection = dynamic(() => import("./AdminSalarySection"), {
   ssr: false,
   loading: () => (
@@ -1376,6 +1383,12 @@ export default function AdminConsole({
               onNotice={onNotice}
             />
           </LiquidGlassCard>
+
+          {/* 2. Employee Profile Details Upload (strictly between Safety Pass Upload & Master Data Upload) */}
+          <AdminProfileDetailsUpload
+            onUploadComplete={onRefresh}
+            onNotice={onNotice}
+          />
 
           {/* Add Master Employee & Bulk Master Import */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
