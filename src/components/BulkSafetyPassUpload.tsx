@@ -6,6 +6,7 @@ import type JSZip from "jszip";
 import LiquidGlassCard from "@/components/LiquidGlassCard";
 import {
   AlertTriangle,
+  CalendarClock,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -15,19 +16,31 @@ import {
   ShieldAlert,
   ShieldCheck,
   Upload,
+  X,
   XCircle,
 } from "lucide-react";
 import {
   inspectSafetyPassFilename,
   SAFETY_PASS_MAX_ZIP_FILES,
+  SAFETY_PASS_MAX_ZIP_UNCOMPRESSED_BYTES,
   validateSafetyPassImageBytes,
+  type SafetyPassFilenameFormat,
 } from "@/lib/safety-pass-validation";
+
+type LocalIssueCategory =
+  | "INVALID_FILENAME"
+  | "MISSING_EXPIRY_DATE"
+  | "INVALID_EXPIRY_DATE"
+  | "DUPLICATE"
+  | "INVALID_IMAGE"
+  | "UNSUPPORTED_FORMAT"
+  | "SECURITY_BLOCKED";
 
 interface LocalIssueItem {
   entryKey: string;
   fileName: string;
   spNumber: string;
-  category: "DUPLICATE" | "INVALID_IMAGE" | "UNSUPPORTED_FORMAT" | "SECURITY_BLOCKED";
+  category: LocalIssueCategory;
   reason: string;
 }
 
@@ -45,8 +58,13 @@ interface MatchedEmployeePreview {
   sizeBytes: number;
   width: number;
   height: number;
+  expiryDate: string;
+  expiryDateDisplay: string;
+  formatType: SafetyPassFilenameFormat;
   willReplaceExisting: boolean;
   existingFilename: string | null;
+  existingExpiryDate: string | null;
+  existingExpiryDateDisplay: string | null;
   existingUpdatedAt: string | null;
   existingUploadedVia: string | null;
 }
@@ -68,6 +86,10 @@ interface UploadItemOutcome {
 }
 
 interface UploadSuccessSummary {
+  headline: string;
+  isReplacement: boolean;
+  zipFileName: string;
+  completedAtLabel: string;
   totalProcessed: number;
   uploaded: number;
   replaced: number;
@@ -88,6 +110,51 @@ function formatKb(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatCurrentIstLabel(): string {
+  try {
+    return new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: true,
+    }).format(new Date());
+  } catch {
+    return new Date().toLocaleString();
+  }
+}
+
+function mapServerInvalidCategory(rawCategory?: string): LocalIssueCategory {
+  if (rawCategory === "MISSING_EXPIRY_DATE") return "MISSING_EXPIRY_DATE";
+  if (rawCategory === "INVALID_EXPIRY_DATE") return "INVALID_EXPIRY_DATE";
+  if (rawCategory === "INVALID_SP_FILENAME") return "INVALID_FILENAME";
+  if (rawCategory === "UNSUPPORTED_FORMAT") return "UNSUPPORTED_FORMAT";
+  if (rawCategory === "SECURITY_BLOCKED") return "SECURITY_BLOCKED";
+  return "INVALID_IMAGE";
+}
+
+function issueCategoryLabel(cat: LocalIssueCategory): string {
+  switch (cat) {
+    case "INVALID_FILENAME":
+      return "Invalid Filename";
+    case "MISSING_EXPIRY_DATE":
+      return "Missing Expiry";
+    case "INVALID_EXPIRY_DATE":
+      return "Invalid Expiry";
+    case "DUPLICATE":
+      return "Duplicate SP";
+    case "INVALID_IMAGE":
+      return "Invalid Image";
+    case "UNSUPPORTED_FORMAT":
+      return "Unsupported";
+    case "SECURITY_BLOCKED":
+      return "Security Blocked";
+  }
 }
 
 export default function BulkSafetyPassUpload({
@@ -120,7 +187,7 @@ export default function BulkSafetyPassUpload({
     {}
   );
 
-  // Overwrite protection — Admin must explicitly choose replace vs skip
+  // Overwrite protection — Admin must explicitly confirm replacement showing old & new filenames/expiry dates
   const [overwriteMode, setOverwriteMode] = useState<"REPLACE" | "SKIP_EXISTING">(
     "REPLACE"
   );
@@ -132,6 +199,8 @@ export default function BulkSafetyPassUpload({
   const [outcomes, setOutcomes] = useState<Record<string, UploadItemOutcome>>({});
   const [successSummary, setSuccessSummary] =
     useState<UploadSuccessSummary | null>(null);
+  const [lastCompletedBanner, setLastCompletedBanner] =
+    useState<UploadSuccessSummary | null>(null);
 
   const clearAutoResetTimer = useCallback(() => {
     if (autoResetTimerRef.current !== null) {
@@ -140,36 +209,42 @@ export default function BulkSafetyPassUpload({
     }
   }, []);
 
-  const resetAll = useCallback(() => {
-    clearAutoResetTimer();
-    Object.values(thumbnailsRef.current).forEach((url) =>
-      URL.revokeObjectURL(url)
-    );
-    thumbnailsRef.current = {};
-    setPageThumbnails({});
-    zipArchiveRef.current = null;
-    setZipFileName("");
-    setParsing(false);
-    setParseProgress({ done: 0, total: 0 });
-    setParseError(null);
-    setMigration0007Applied(true);
-    setStorageConfigured(true);
-    setTotalEntriesFound(0);
-    setMatchedItems([]);
-    setUnmatchedItems([]);
-    setLocalIssues([]);
-    setPreviewTab("MATCHED");
-    setPreviewPage(1);
-    setOverwriteMode("REPLACE");
-    setConfirmOverwriteChecked(false);
-    setUploading(false);
-    setUploadProgress({ done: 0, total: 0 });
-    setOutcomes({});
-    setSuccessSummary(null);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
-    }
-  }, [clearAutoResetTimer]);
+  const resetAll = useCallback(
+    (preserveBanner = false) => {
+      clearAutoResetTimer();
+      Object.values(thumbnailsRef.current).forEach((url) =>
+        URL.revokeObjectURL(url)
+      );
+      thumbnailsRef.current = {};
+      setPageThumbnails({});
+      zipArchiveRef.current = null;
+      setZipFileName("");
+      setParsing(false);
+      setParseProgress({ done: 0, total: 0 });
+      setParseError(null);
+      setMigration0007Applied(true);
+      setStorageConfigured(true);
+      setTotalEntriesFound(0);
+      setMatchedItems([]);
+      setUnmatchedItems([]);
+      setLocalIssues([]);
+      setPreviewTab("MATCHED");
+      setPreviewPage(1);
+      setOverwriteMode("REPLACE");
+      setConfirmOverwriteChecked(false);
+      setUploading(false);
+      setUploadProgress({ done: 0, total: 0 });
+      setOutcomes({});
+      setSuccessSummary(null);
+      if (!preserveBanner) {
+        setLastCompletedBanner(null);
+      }
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    },
+    [clearAutoResetTimer]
+  );
 
   // Revoke any object URLs and clear timers on unmount to prevent memory leaks
   useEffect(() => {
@@ -184,29 +259,43 @@ export default function BulkSafetyPassUpload({
     };
   }, [clearAutoResetTimer]);
 
-  const overwriteCount = useMemo(
-    () => matchedItems.filter((m) => m.willReplaceExisting).length,
+  const overwriteItems = useMemo(
+    () => matchedItems.filter((m) => m.willReplaceExisting),
     [matchedItems]
   );
+  const overwriteCount = overwriteItems.length;
   const newPassCount = matchedItems.length - overwriteCount;
 
-  const duplicateIssues = useMemo(
-    () => localIssues.filter((i) => i.category === "DUPLICATE"),
-    [localIssues]
-  );
-  const invalidIssues = useMemo(
-    () => localIssues.filter((i) => i.category === "INVALID_IMAGE"),
-    [localIssues]
-  );
-  const unsupportedIssues = useMemo(
+  const invalidFilenameIssues = useMemo(
     () =>
       localIssues.filter(
         (i) =>
+          i.category === "INVALID_FILENAME" ||
           i.category === "UNSUPPORTED_FORMAT" ||
           i.category === "SECURITY_BLOCKED"
       ),
     [localIssues]
   );
+  const duplicateIssues = useMemo(
+    () => localIssues.filter((i) => i.category === "DUPLICATE"),
+    [localIssues]
+  );
+  const invalidImageIssues = useMemo(
+    () => localIssues.filter((i) => i.category === "INVALID_IMAGE"),
+    [localIssues]
+  );
+  const expiryDateIssues = useMemo(
+    () =>
+      localIssues.filter(
+        (i) =>
+          i.category === "MISSING_EXPIRY_DATE" ||
+          i.category === "INVALID_EXPIRY_DATE"
+      ),
+    [localIssues]
+  );
+
+  const totalValidationErrors = localIssues.length + unmatchedItems.length;
+  const hasBlockingValidationErrors = totalValidationErrors > 0;
 
   const totalPreviewPages = Math.max(
     1,
@@ -275,11 +364,13 @@ export default function BulkSafetyPassUpload({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    resetAll();
+    resetAll(false);
     setZipFileName(file.name);
 
     if (!file.name.toLowerCase().endsWith(".zip")) {
-      setParseError("Please select a valid .zip archive containing JPG, JPEG, or PNG Safety Pass images.");
+      setParseError(
+        "Please select a valid .zip archive containing JPG, JPEG, or PNG Safety Pass images."
+      );
       return;
     }
 
@@ -298,11 +389,15 @@ export default function BulkSafetyPassUpload({
         entryKey: string;
         fileName: string;
         spNumber: string;
+        extension: string;
+        expiryDate: string;
+        expiryDateDisplay: string;
+        formatType: SafetyPassFilenameFormat;
       }> = [];
 
       let nonIgnoredCount = 0;
 
-      // Pass 1: Fast path-safety, extension, and SP Number extraction
+      // Pass 1: Fast path-safety, extension, SP Number & Expiry Date extraction
       for (const key of allEntryKeys) {
         const entry = archive.files[key];
         if (entry.dir) continue;
@@ -334,13 +429,48 @@ export default function BulkSafetyPassUpload({
           continue;
         }
 
-        if (inspection.status === "INVALID_SP_FILENAME" || !inspection.spNumber) {
+        if (inspection.status === "MISSING_EXPIRY_DATE") {
           issues.push({
             entryKey: key,
             fileName: inspection.fileName,
-            spNumber: "",
-            category: "INVALID_IMAGE",
-            reason: inspection.reason || "Invalid SP Number filename.",
+            spNumber: inspection.spNumber || "",
+            category: "MISSING_EXPIRY_DATE",
+            reason:
+              inspection.reason ||
+              "Filename is missing the mandatory Safety Pass expiry date.",
+          });
+          continue;
+        }
+
+        if (inspection.status === "INVALID_EXPIRY_DATE") {
+          issues.push({
+            entryKey: key,
+            fileName: inspection.fileName,
+            spNumber: inspection.spNumber || "",
+            category: "INVALID_EXPIRY_DATE",
+            reason:
+              inspection.reason ||
+              "Filename contains an invalid calendar expiry date.",
+          });
+          continue;
+        }
+
+        if (
+          inspection.status !== "VALID_FILENAME" ||
+          !inspection.spNumber ||
+          !inspection.extension ||
+          !inspection.expiryDate ||
+          !inspection.expiryDateDisplay ||
+          !inspection.formatType
+        ) {
+          issues.push({
+            entryKey: key,
+            fileName: inspection.fileName,
+            spNumber: inspection.spNumber || "",
+            category: "INVALID_FILENAME",
+            reason:
+              inspection.reason ||
+              "Filename does not match SP_<SP>_VALID_DD_MM_YYYY.(jpg|jpeg|png) or <SP>_GP_Valid_DD_MM_YYYY.(jpg|jpeg|png).",
           });
           continue;
         }
@@ -349,6 +479,10 @@ export default function BulkSafetyPassUpload({
           entryKey: key,
           fileName: inspection.fileName,
           spNumber: inspection.spNumber,
+          extension: inspection.extension,
+          expiryDate: inspection.expiryDate,
+          expiryDateDisplay: inspection.expiryDateDisplay,
+          formatType: inspection.formatType,
         });
       }
 
@@ -360,9 +494,9 @@ export default function BulkSafetyPassUpload({
         return;
       }
 
-      if (validFilenameCandidates.length > SAFETY_PASS_MAX_ZIP_FILES) {
+      if (nonIgnoredCount > SAFETY_PASS_MAX_ZIP_FILES) {
         setParseError(
-          `ZIP contains ${validFilenameCandidates.length} images, which exceeds the ${SAFETY_PASS_MAX_ZIP_FILES}-file safety limit per ZIP. Split into smaller ZIP archives.`
+          `ZIP contains ${nonIgnoredCount} files, which exceeds the ${SAFETY_PASS_MAX_ZIP_FILES}-file safety limit per ZIP. Split into smaller ZIP archives.`
         );
         setParsing(false);
         return;
@@ -389,7 +523,7 @@ export default function BulkSafetyPassUpload({
         }
       }
 
-      // Pass 2: Lazy, chunked binary signature validation (yields to UI every 10 files)
+      // Pass 2: Lazy, chunked binary signature & extension-match validation with ZIP-bomb guard
       const manifestItems: Array<{
         entryKey: string;
         fileName: string;
@@ -400,6 +534,7 @@ export default function BulkSafetyPassUpload({
         height: number;
       }> = [];
 
+      let totalUncompressedBytes = 0;
       setParseProgress({ done: 0, total: uniqueCandidates.length });
 
       for (let i = 0; i < uniqueCandidates.length; i++) {
@@ -409,7 +544,18 @@ export default function BulkSafetyPassUpload({
 
         try {
           const bytes = await zipEntry.async("uint8array");
-          const check = validateSafetyPassImageBytes(bytes);
+          totalUncompressedBytes += bytes.byteLength;
+          if (totalUncompressedBytes > SAFETY_PASS_MAX_ZIP_UNCOMPRESSED_BYTES) {
+            setParseError(
+              `ZIP archive exceeds the ${Math.round(
+                SAFETY_PASS_MAX_ZIP_UNCOMPRESSED_BYTES / (1024 * 1024)
+              )} MB total uncompressed safety limit (ZIP bomb protection). Split into smaller archives.`
+            );
+            setParsing(false);
+            return;
+          }
+
+          const check = validateSafetyPassImageBytes(bytes, cand.extension);
           if (!check.valid || !check.mimeType) {
             issues.push({
               entryKey: cand.entryKey,
@@ -473,7 +619,12 @@ export default function BulkSafetyPassUpload({
       }
 
       const serverDupes: LocalIssueItem[] = (json.duplicates || []).map(
-        (d: { entryKey: string; fileName: string; spNumber: string; reason: string }) => ({
+        (d: {
+          entryKey: string;
+          fileName: string;
+          spNumber: string;
+          reason: string;
+        }) => ({
           entryKey: d.entryKey,
           fileName: d.fileName,
           spNumber: d.spNumber,
@@ -482,28 +633,40 @@ export default function BulkSafetyPassUpload({
         })
       );
       const serverInvalid: LocalIssueItem[] = (json.invalid || []).map(
-        (d: { entryKey: string; fileName: string; spNumber: string; reason: string }) => ({
+        (d: {
+          entryKey: string;
+          fileName: string;
+          spNumber: string;
+          category?: string;
+          reason: string;
+        }) => ({
           entryKey: d.entryKey,
           fileName: d.fileName,
           spNumber: d.spNumber,
-          category: "INVALID_IMAGE" as const,
+          category: mapServerInvalidCategory(d.category),
           reason: d.reason,
         })
       );
 
+      const combinedIssues = [...issues, ...serverDupes, ...serverInvalid];
+      const serverMatched: MatchedEmployeePreview[] = json.matched || [];
+      const serverUnmatched: UnmatchedItem[] = json.unmatched || [];
+
       setMigration0007Applied(json.migration0007Applied !== false);
       setStorageConfigured(json.storageConfigured !== false);
-      setMatchedItems(json.matched || []);
-      setUnmatchedItems(json.unmatched || []);
-      setLocalIssues([...issues, ...serverDupes, ...serverInvalid]);
+      setMatchedItems(serverMatched);
+      setUnmatchedItems(serverUnmatched);
+      setLocalIssues(combinedIssues);
       setPreviewPage(1);
-      setPreviewTab(
-        (json.matched || []).length > 0
-          ? "MATCHED"
-          : (json.unmatched || []).length > 0
-            ? "UNMATCHED"
-            : "ISSUES"
-      );
+
+      // If any validation issue exists, automatically focus the problematic tab so Admin sees it immediately
+      if (combinedIssues.length > 0) {
+        setPreviewTab("ISSUES");
+      } else if (serverUnmatched.length > 0) {
+        setPreviewTab("UNMATCHED");
+      } else {
+        setPreviewTab("MATCHED");
+      }
     } catch (err) {
       setParseError(
         err instanceof Error
@@ -552,10 +715,12 @@ export default function BulkSafetyPassUpload({
 
   const needsOverwriteCheckbox =
     overwriteCount > 0 && overwriteMode === "REPLACE";
+
   const canStartUpload =
     !uploading &&
     !parsing &&
     !successSummary &&
+    !hasBlockingValidationErrors &&
     migration0007Applied &&
     storageConfigured &&
     itemsEligibleForUpload.length > 0 &&
@@ -563,7 +728,9 @@ export default function BulkSafetyPassUpload({
 
   const runBatchUpload = async (targetItems: MatchedEmployeePreview[]) => {
     const archive = zipArchiveRef.current;
-    if (!archive || targetItems.length === 0) return;
+    if (!archive || targetItems.length === 0 || hasBlockingValidationErrors) {
+      return;
+    }
 
     clearAutoResetTimer();
     setSuccessSummary(null);
@@ -700,7 +867,8 @@ export default function BulkSafetyPassUpload({
             spNumber: item.spNumber,
             employeeName: item.fullName,
             status: "FAILED",
-            error: "Network error during batch upload. Use Retry Failed to resume.",
+            error:
+              "Network error during batch upload. Use Retry Failed to resume.",
           };
         }
         Object.assign(mergedOutcomes, failedMap);
@@ -752,22 +920,36 @@ export default function BulkSafetyPassUpload({
       });
 
     if (isCompleteSuccess) {
-      setSuccessSummary({
+      const isReplacement = cumulativeReplaced > 0;
+      const headline = isReplacement
+        ? "Safety Pass ZIP replaced successfully."
+        : "Safety Pass ZIP uploaded successfully.";
+
+      const summaryObj: UploadSuccessSummary = {
+        headline,
+        isReplacement,
+        zipFileName: zipFileName || "Safety_Passes.zip",
+        completedAtLabel: formatCurrentIstLabel(),
         totalProcessed: cumulativeSaved,
         uploaded: cumulativeUploaded,
         replaced: cumulativeReplaced,
         failed: 0,
-      });
+      };
+
+      setSuccessSummary(summaryObj);
+      setLastCompletedBanner(summaryObj);
+
       if (onNotice) {
         onNotice(
           "success",
-          `Bulk Safety Pass Upload complete: ${cumulativeUploaded} uploaded, ${cumulativeReplaced} replaced.`
+          `${headline} (${cumulativeSaved} processed: ${cumulativeUploaded} uploaded, ${cumulativeReplaced} replaced)`
         );
       }
+
       autoResetTimerRef.current = setTimeout(() => {
         autoResetTimerRef.current = null;
         if (isMountedRef.current) {
-          resetAll();
+          resetAll(true);
         }
       }, SUCCESS_MODAL_AUTO_RESET_MS);
     } else if (cumulativeFailed > 0 && onNotice) {
@@ -784,16 +966,22 @@ export default function BulkSafetyPassUpload({
   return (
     <div className="pt-4 mt-4 border-t border-white/15 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+        <div className="space-y-1">
           <h5 className="text-xs sm:text-sm font-black flex items-center gap-2">
             <FileArchive className="w-4 h-4 text-cyan-400 lg-icon-glow" />
-            <span>Bulk Safety Pass Upload (ZIP)</span>
+            <span>Bulk Safety Pass ZIP Upload</span>
           </h5>
-          <p className="text-[11px] text-slate-600 dark:text-slate-300/80">
-            Upload a ZIP archive of JPG, JPEG, or PNG Safety Pass images named by
-            exact employee SP Number (e.g.{" "}
-            <span className="font-mono font-semibold">TW0924604122.png</span>).
-            Supports 20, 100, or 250+ employees in safe chunks.
+          <p className="text-[11px] text-slate-600 dark:text-slate-300/85">
+            Supports Standard{" "}
+            <span className="font-mono font-bold text-blue-700 dark:text-cyan-300">
+              SP_TW17878282_VALID_10_12_2027.jpg
+            </span>{" "}
+            and Legacy{" "}
+            <span className="font-mono font-bold text-blue-700 dark:text-cyan-300">
+              TW0924604180_GP_Valid_02_01_2027.png
+            </span>{" "}
+            formats (JPG, JPEG, PNG). Every file must include a valid expiry
+            date and match an existing employee SP Number.
           </p>
         </div>
 
@@ -801,7 +989,7 @@ export default function BulkSafetyPassUpload({
           {zipFileName && (
             <button
               type="button"
-              onClick={resetAll}
+              onClick={() => resetAll(false)}
               disabled={uploading || parsing || Boolean(successSummary)}
               className="px-3 py-2 rounded-xl lg-btn-glass text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
@@ -817,7 +1005,9 @@ export default function BulkSafetyPassUpload({
             }`}
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>{zipFileName ? "Choose Another ZIP" : "Select Safety Pass ZIP"}</span>
+            <span>
+              {zipFileName ? "Choose Another ZIP" : "Select Safety Pass ZIP"}
+            </span>
             <input
               ref={fileInputRef}
               type="file"
@@ -830,13 +1020,68 @@ export default function BulkSafetyPassUpload({
         </div>
       </div>
 
+      {/* Persistent Visible Confirmation Banner After ZIP Upload / Replacement */}
+      {lastCompletedBanner && !successSummary && (
+        <div
+          role="status"
+          className="p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-400/45 flex items-start justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-xs text-emerald-900 dark:text-emerald-100">
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-500" />
+            <div className="space-y-1">
+              <p className="font-black text-xs sm:text-sm">
+                {lastCompletedBanner.headline}
+              </p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px]">
+                <span>
+                  ZIP:{" "}
+                  <strong className="font-mono">
+                    {lastCompletedBanner.zipFileName}
+                  </strong>
+                </span>
+                <span>
+                  Processed:{" "}
+                  <strong className="font-mono">
+                    {lastCompletedBanner.totalProcessed}
+                  </strong>
+                </span>
+                <span>
+                  Uploaded:{" "}
+                  <strong className="font-mono">
+                    {lastCompletedBanner.uploaded}
+                  </strong>
+                </span>
+                <span>
+                  Replaced:{" "}
+                  <strong className="font-mono">
+                    {lastCompletedBanner.replaced}
+                  </strong>
+                </span>
+                <span className="opacity-80">
+                  {lastCompletedBanner.completedAtLabel} IST
+                </span>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLastCompletedBanner(null)}
+            aria-label="Dismiss ZIP confirmation"
+            className="w-7 h-7 rounded-full lg-btn-glass flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {parsing && (
         <div className="p-4 rounded-2xl lg-subpanel space-y-2">
           <div className="flex items-center justify-between text-xs font-bold">
             <span className="flex items-center gap-2">
               <RefreshCw className="w-4 h-4 text-cyan-400 animate-spin" />
               <span>
-                Inspecting ZIP signatures &amp; matching SP Numbers ({zipFileName})...
+                Validating ZIP filenames, expiry dates, image headers &amp; SP
+                Numbers ({zipFileName})...
               </span>
             </span>
             {parseProgress.total > 0 && (
@@ -877,8 +1122,9 @@ export default function BulkSafetyPassUpload({
                   Bulk Safety Pass Upload Setup Required in This Environment
                 </p>
                 <p className="text-[11px] opacity-90">
-                  Validation &amp; employee SP Number matching succeeded, but Bulk
-                  Upload is disabled until all server prerequisites are ready:
+                  Validation &amp; employee SP Number matching succeeded, but
+                  Bulk Upload is disabled until all server prerequisites are
+                  ready:
                 </p>
                 <ul className="text-[11px] space-y-0.5 list-disc pl-4">
                   <li>
@@ -918,84 +1164,145 @@ export default function BulkSafetyPassUpload({
             </div>
           )}
 
-          {/* Validation Summary KPI Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-            <div className="p-3 rounded-2xl lg-subpanel">
-              <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                Total Found
+          {/* 7-Metric Validation Summary KPI Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+            <div className="p-2.5 rounded-2xl lg-subpanel">
+              <div className="text-[9.5px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                1. Total Found
               </div>
               <div className="mt-1 text-lg font-black font-mono">
                 {totalEntriesFound}
               </div>
             </div>
-            <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-400/30">
-              <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
-                Matched
+            <div className="p-2.5 rounded-2xl bg-emerald-500/10 border border-emerald-400/30">
+              <div className="text-[9.5px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                2. Valid Files
               </div>
               <div className="mt-1 text-lg font-black font-mono text-emerald-700 dark:text-emerald-300">
                 {matchedItems.length}
               </div>
-              <div className="text-[10px] text-emerald-700/80 dark:text-emerald-200/80">
+              <div className="text-[9.5px] text-emerald-700/80 dark:text-emerald-200/80">
                 {newPassCount} new · {overwriteCount} replace
               </div>
             </div>
-            <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-400/30">
-              <div className="text-[10px] font-bold uppercase tracking-wide text-amber-700 dark:text-amber-300">
-                Unmatched SP
+            <div className="p-2.5 rounded-2xl bg-rose-500/10 border border-rose-400/30">
+              <div className="text-[9.5px] font-bold uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                3. Invalid Names
               </div>
-              <div className="mt-1 text-lg font-black font-mono text-amber-700 dark:text-amber-300">
-                {unmatchedItems.length}
+              <div className="mt-1 text-lg font-black font-mono text-rose-700 dark:text-rose-300">
+                {invalidFilenameIssues.length}
               </div>
             </div>
-            <div className="p-3 rounded-2xl bg-orange-500/10 border border-orange-400/30">
-              <div className="text-[10px] font-bold uppercase tracking-wide text-orange-700 dark:text-orange-300">
-                Duplicate SP
+            <div className="p-2.5 rounded-2xl bg-orange-500/10 border border-orange-400/30">
+              <div className="text-[9.5px] font-bold uppercase tracking-wide text-orange-700 dark:text-orange-300">
+                4. Duplicate SP
               </div>
               <div className="mt-1 text-lg font-black font-mono text-orange-700 dark:text-orange-300">
                 {duplicateIssues.length}
               </div>
             </div>
-            <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-400/30">
-              <div className="text-[10px] font-bold uppercase tracking-wide text-rose-700 dark:text-rose-300">
-                Invalid Images
+            <div className="p-2.5 rounded-2xl bg-amber-500/10 border border-amber-400/30">
+              <div className="text-[9.5px] font-bold uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                5. Unknown SP
               </div>
-              <div className="mt-1 text-lg font-black font-mono text-rose-700 dark:text-rose-300">
-                {invalidIssues.length}
+              <div className="mt-1 text-lg font-black font-mono text-amber-700 dark:text-amber-300">
+                {unmatchedItems.length}
               </div>
             </div>
-            <div className="p-3 rounded-2xl bg-slate-500/10 border border-slate-400/30">
-              <div className="text-[10px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
-                Unsupported
+            <div className="p-2.5 rounded-2xl bg-rose-500/10 border border-rose-400/30">
+              <div className="text-[9.5px] font-bold uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                6. Invalid Images
               </div>
-              <div className="mt-1 text-lg font-black font-mono">
-                {unsupportedIssues.length}
+              <div className="mt-1 text-lg font-black font-mono text-rose-700 dark:text-rose-300">
+                {invalidImageIssues.length}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-2xl bg-red-500/12 border border-red-400/35">
+              <div className="text-[9.5px] font-bold uppercase tracking-wide text-red-700 dark:text-red-300">
+                7. Expiry Errors
+              </div>
+              <div className="mt-1 text-lg font-black font-mono text-red-700 dark:text-red-300">
+                {expiryDateIssues.length}
               </div>
             </div>
           </div>
 
-          {/* Existing Safety Pass Replacement Confirmation Warning */}
-          {overwriteCount > 0 && (
-            <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-400/40 space-y-2.5">
+          {/* Strict Validation Blocking Banner */}
+          {hasBlockingValidationErrors && (
+            <div
+              role="alert"
+              className="p-4 rounded-2xl bg-red-500/15 border border-red-500/45 text-xs text-red-900 dark:text-red-100 flex items-start gap-2.5"
+            >
+              <XCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+              <div className="space-y-1">
+                <p className="font-black text-xs sm:text-sm">
+                  ZIP Submission Blocked — {totalValidationErrors} Validation{" "}
+                  {totalValidationErrors === 1 ? "Error" : "Errors"} Detected
+                </p>
+                <p className="text-[11px] opacity-95">
+                  All files inside a Safety Pass ZIP must pass filename, expiry
+                  date, image format, duplicate SP, and employee database
+                  matching checks before submission is allowed. Inspect the{" "}
+                  <strong>Unknown SP ({unmatchedItems.length})</strong> and{" "}
+                  <strong>Validation Errors ({localIssues.length})</strong> tabs
+                  below, correct the ZIP archive, and re-upload.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Existing Safety Pass Replacement Confirmation Warning (Only shown when ZIP is clean) */}
+          {!hasBlockingValidationErrors && overwriteCount > 0 && (
+            <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-400/45 space-y-3">
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
-                <div className="text-xs text-amber-900 dark:text-amber-100">
+                <div className="text-xs text-amber-950 dark:text-amber-100">
                   <p className="font-extrabold">
-                    Warning: {overwriteCount} matched employee(s) already have an
-                    uploaded Safety Pass.
+                    Replacement Confirmation Required: {overwriteCount} matched
+                    employee(s) already have an active Safety Pass.
                   </p>
                   <p className="text-[11px] opacity-90 mt-0.5">
-                    Existing Safety Passes are never overwritten silently. If a
-                    replacement fails, the previous image is automatically preserved.
+                    Review the old vs. new filenames and expiry dates below.
+                    Only matching employees are updated; unrelated employees are
+                    never touched, and previous images remain safe if any upload
+                    fails.
                   </p>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 pt-1">
+              {/* Scrollable Old -> New Replacement Comparison Preview */}
+              <div className="max-h-40 overflow-y-auto rounded-xl bg-white/55 dark:bg-slate-950/45 border border-amber-400/30 divide-y divide-amber-400/20">
+                {overwriteItems.map((item) => (
+                  <div
+                    key={item.entryKey}
+                    className="px-3 py-2 text-[11px] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-extrabold">{item.fullName}</span>{" "}
+                      <span className="font-mono font-bold text-blue-700 dark:text-cyan-300">
+                        ({item.spNumber})
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                      <span className="px-2 py-0.5 rounded bg-slate-500/15 text-slate-700 dark:text-slate-200">
+                        Old: {item.existingFilename || "Existing Pass"} · Exp:{" "}
+                        {item.existingExpiryDateDisplay || "Unverified"}
+                      </span>
+                      <span className="font-bold text-amber-600 dark:text-amber-300">
+                        →
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 font-bold">
+                        New: {item.fileName} · Exp: {item.expiryDateDisplay}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setOverwriteMode("REPLACE");
-                  }}
+                  onClick={() => setOverwriteMode("REPLACE")}
                   disabled={uploading}
                   className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition ${
                     overwriteMode === "REPLACE"
@@ -1003,23 +1310,26 @@ export default function BulkSafetyPassUpload({
                       : "lg-btn-glass"
                   }`}
                 >
-                  Replace Existing ({overwriteCount}) + Upload New ({newPassCount})
+                  Replace Existing ({overwriteCount}) + Upload New (
+                  {newPassCount})
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOverwriteMode("SKIP_EXISTING");
-                    setConfirmOverwriteChecked(false);
-                  }}
-                  disabled={uploading}
-                  className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition ${
-                    overwriteMode === "SKIP_EXISTING"
-                      ? "bg-teal-500 text-slate-950 shadow"
-                      : "lg-btn-glass"
-                  }`}
-                >
-                  Skip Existing — Upload New Only ({newPassCount})
-                </button>
+                {newPassCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOverwriteMode("SKIP_EXISTING");
+                      setConfirmOverwriteChecked(false);
+                    }}
+                    disabled={uploading}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition ${
+                      overwriteMode === "SKIP_EXISTING"
+                        ? "bg-teal-500 text-slate-950 shadow"
+                        : "lg-btn-glass"
+                    }`}
+                  >
+                    Skip Existing — Upload New Only ({newPassCount})
+                  </button>
+                )}
               </div>
 
               {overwriteMode === "REPLACE" && (
@@ -1027,13 +1337,15 @@ export default function BulkSafetyPassUpload({
                   <input
                     type="checkbox"
                     checked={confirmOverwriteChecked}
-                    onChange={(e) => setConfirmOverwriteChecked(e.target.checked)}
+                    onChange={(e) =>
+                      setConfirmOverwriteChecked(e.target.checked)
+                    }
                     disabled={uploading}
                     className="w-4 h-4 accent-amber-500 rounded"
                   />
                   <span>
                     I confirm replacing {overwriteCount} existing Safety Pass
-                    image(s).
+                    image(s) and updating their expiry dates.
                   </span>
                 </label>
               )}
@@ -1052,7 +1364,7 @@ export default function BulkSafetyPassUpload({
                     : "lg-btn-glass"
                 }`}
               >
-                Matched Preview ({matchedItems.length})
+                Valid &amp; Matched ({matchedItems.length})
               </button>
               <button
                 type="button"
@@ -1063,7 +1375,7 @@ export default function BulkSafetyPassUpload({
                     : "lg-btn-glass"
                 }`}
               >
-                Unmatched ({unmatchedItems.length})
+                Unknown SP ({unmatchedItems.length})
               </button>
               <button
                 type="button"
@@ -1074,7 +1386,7 @@ export default function BulkSafetyPassUpload({
                     : "lg-btn-glass"
                 }`}
               >
-                Duplicates / Invalid / Unsupported ({localIssues.length})
+                Validation Errors ({localIssues.length})
               </button>
             </div>
 
@@ -1148,26 +1460,41 @@ export default function BulkSafetyPassUpload({
                         {outcome?.status ||
                           (item.willReplaceExisting ? "Replace" : "New")}
                       </span>
+                      <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-950/75 text-white text-[9px] font-mono font-bold">
+                        {item.formatType === "FILENAME_STANDARD"
+                          ? "Standard"
+                          : "Legacy"}
+                      </span>
                     </div>
 
-                    <div className="min-w-0">
+                    <div className="min-w-0 space-y-0.5">
                       <div className="text-xs font-extrabold truncate">
                         {item.fullName}
                       </div>
                       <div className="text-[11px] font-mono font-bold text-blue-600 dark:text-cyan-300 truncate">
                         {item.spNumber}
                       </div>
+                      <div className="inline-flex items-center gap-1 text-[10px] font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                        <CalendarClock className="w-3 h-3 shrink-0" />
+                        <span>Valid Until: {item.expiryDateDisplay}</span>
+                      </div>
                       <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
                         {item.fileName} · {item.width}×{item.height} ·{" "}
                         {formatKb(item.sizeBytes)}
                       </div>
+                      {item.willReplaceExisting && (
+                        <div className="text-[10px] text-amber-700 dark:text-amber-300 truncate">
+                          Replaces: {item.existingFilename || "Existing pass"} (
+                          {item.existingExpiryDateDisplay || "Unverified"})
+                        </div>
+                      )}
                       {!item.isMasterActive && (
-                        <div className="text-[10px] font-bold text-amber-600 dark:text-amber-300 mt-0.5">
+                        <div className="text-[10px] font-bold text-amber-600 dark:text-amber-300">
                           Inactive master employee
                         </div>
                       )}
                       {outcome?.error && (
-                        <div className="text-[10px] font-semibold text-rose-600 dark:text-rose-300 mt-0.5">
+                        <div className="text-[10px] font-semibold text-rose-600 dark:text-rose-300">
                           {outcome.error}
                         </div>
                       )}
@@ -1177,14 +1504,15 @@ export default function BulkSafetyPassUpload({
               })}
               {matchedItems.length === 0 && (
                 <div className="col-span-full p-4 rounded-2xl lg-subpanel text-center text-xs text-slate-500">
-                  No ZIP filenames matched existing employees in the database.
+                  No valid ZIP entries matched existing employees in the
+                  database.
                 </div>
               )}
             </div>
           )}
 
           {previewTab === "UNMATCHED" && (
-            <div className="max-h-56 overflow-y-auto rounded-2xl lg-subpanel divide-y divide-white/10">
+            <div className="max-h-60 overflow-y-auto rounded-2xl lg-subpanel divide-y divide-white/10">
               {unmatchedItems.length === 0 ? (
                 <div className="p-4 text-center text-xs text-emerald-600 dark:text-emerald-300 font-bold">
                   All valid ZIP filenames matched existing employees.
@@ -1196,7 +1524,8 @@ export default function BulkSafetyPassUpload({
                     className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                   >
                     <span className="font-mono font-bold text-amber-700 dark:text-amber-300">
-                      {u.spNumber} ({u.fileName})
+                      {u.fileName}{" "}
+                      <span className="opacity-80">({u.spNumber})</span>
                     </span>
                     <span className="text-[11px] text-slate-600 dark:text-slate-300">
                       {u.reason}
@@ -1208,10 +1537,11 @@ export default function BulkSafetyPassUpload({
           )}
 
           {previewTab === "ISSUES" && (
-            <div className="max-h-56 overflow-y-auto rounded-2xl lg-subpanel divide-y divide-white/10">
+            <div className="max-h-60 overflow-y-auto rounded-2xl lg-subpanel divide-y divide-white/10">
               {localIssues.length === 0 ? (
                 <div className="p-4 text-center text-xs text-emerald-600 dark:text-emerald-300 font-bold">
-                  Zero duplicates, invalid images, or unsupported files detected.
+                  Zero filename, expiry date, duplicate, security, or image
+                  errors detected.
                 </div>
               ) : (
                 localIssues.map((iss, idx) => (
@@ -1221,7 +1551,7 @@ export default function BulkSafetyPassUpload({
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="px-2 py-0.5 rounded-full text-[9px] font-black bg-rose-500/20 text-rose-700 dark:text-rose-200 uppercase shrink-0">
-                        {iss.category.replace("_", " ")}
+                        {issueCategoryLabel(iss.category)}
                       </span>
                       <span className="font-mono font-bold truncate">
                         {iss.fileName}
@@ -1250,8 +1580,8 @@ export default function BulkSafetyPassUpload({
                   )}
                   <span>
                     {uploading
-                      ? `Uploading Safety Passes in secure batches...`
-                      : `Upload Summary`}
+                      ? "Uploading Safety Passes in secure batches..."
+                      : "Upload Summary"}
                   </span>
                 </span>
                 <span className="font-mono text-[11px]">
@@ -1309,8 +1639,9 @@ export default function BulkSafetyPassUpload({
                         {failedItems.length === 1 ? "" : "s"} failed to upload.
                       </p>
                       <p className="text-[11px] opacity-90 mt-0.5">
-                        Successfully saved passes have been preserved. Review the
-                        failed files below and click{" "}
+                        Successfully saved passes have been preserved, and
+                        failed replacements kept their previous Safety Pass
+                        images intact. Review the failed files below and click{" "}
                         <span className="font-bold">Retry Failed</span> to retry
                         only the failed uploads.
                       </p>
@@ -1368,12 +1699,20 @@ export default function BulkSafetyPassUpload({
               <span>
                 {uploading
                   ? "Uploading..."
-                  : itemsEligibleForUpload.length === 0 &&
-                      outcomeCounts.uploaded + outcomeCounts.replaced > 0
-                    ? "All Matched Passes Uploaded"
-                    : `Confirm & Upload (${itemsEligibleForUpload.length} Pass${
-                        itemsEligibleForUpload.length === 1 ? "" : "es"
-                      })`}
+                  : hasBlockingValidationErrors
+                    ? `Blocked (${totalValidationErrors} Error${
+                        totalValidationErrors === 1 ? "" : "s"
+                      })`
+                    : itemsEligibleForUpload.length === 0 &&
+                        outcomeCounts.uploaded + outcomeCounts.replaced > 0
+                      ? "All Matched Passes Saved"
+                      : overwriteMode === "REPLACE" && overwriteCount > 0
+                        ? `Confirm Replace & Upload (${itemsEligibleForUpload.length} Pass${
+                            itemsEligibleForUpload.length === 1 ? "" : "es"
+                          })`
+                        : `Confirm & Upload (${itemsEligibleForUpload.length} Pass${
+                            itemsEligibleForUpload.length === 1 ? "" : "es"
+                          })`}
               </span>
             </button>
           </div>
@@ -1429,11 +1768,12 @@ export default function BulkSafetyPassUpload({
                   id="bulk-pass-success-title"
                   className="text-base sm:text-lg font-black tracking-tight text-slate-900 dark:text-white"
                 >
-                  Your Safety Passes Have Been Successfully Uploaded!
+                  {successSummary.headline}
                 </h3>
                 <p className="text-xs text-slate-600 dark:text-slate-300/85">
-                  All validated Safety Passes are stored securely and ready for
-                  employee viewing.
+                  All validated Safety Passes and verified expiry dates are
+                  stored securely in private Storage and updated across the
+                  dashboard.
                 </p>
               </div>
 
@@ -1479,7 +1819,8 @@ export default function BulkSafetyPassUpload({
                   <div className="lg-auto-reset-bar h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-teal-400 to-cyan-400" />
                 </div>
                 <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                  Closing &amp; resetting form automatically in 3 seconds...
+                  Closing &amp; resetting ZIP picker in 3 seconds (summary
+                  remains visible above)...
                 </p>
               </div>
             </LiquidGlassCard>

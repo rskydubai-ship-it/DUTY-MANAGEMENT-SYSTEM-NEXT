@@ -45,6 +45,18 @@ const AdminProfileDetailsUpload = dynamic(
   }
 );
 
+const AdminSafetyPassSection = dynamic(
+  () => import("./AdminSafetyPassSection"),
+  {
+    ssr: false,
+    loading: () => (
+      <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+        Loading Safety Pass Management Dashboard...
+      </LiquidGlassCard>
+    ),
+  }
+);
+
 const AdminSalarySection = dynamic(() => import("./AdminSalarySection"), {
   ssr: false,
   loading: () => (
@@ -174,6 +186,7 @@ type AdminTab =
   | "OVERVIEW"
   | "APPROVALS"
   | "EMPLOYEES"
+  | "SAFETY_PASS"
   | "SALARY_MODIFICATION"
   | "DUTY_PUNCH_MODIFICATION"
   | "ADS"
@@ -212,6 +225,9 @@ export default function AdminConsole({
   onConsumeDeepLink,
 }: AdminConsoleProps) {
   const [tab, setTab] = useState<AdminTab>("OVERVIEW");
+  const [deepLinkSafetyPassSp, setDeepLinkSafetyPassSp] = useState<
+    string | null
+  >(null);
   const [activeDeepLinkBanner, setActiveDeepLinkBanner] = useState<{
     approvalRequestId: string;
     targetSubSection: string;
@@ -221,6 +237,30 @@ export default function AdminConsole({
 
   useEffect(() => {
     if (!deepLinkRequest) return;
+
+    if (
+      deepLinkRequest.targetTab === "SAFETY_PASS" ||
+      deepLinkRequest.eventType === "SAFETY_PASS_EXPIRED"
+    ) {
+      const targetSp = (
+        deepLinkRequest.spNumber ||
+        deepLinkRequest.approvalRequestId ||
+        ""
+      )
+        .trim()
+        .toUpperCase();
+      const navTimer = window.setTimeout(() => {
+        setTab("SAFETY_PASS");
+        if (targetSp) {
+          setDeepLinkSafetyPassSp(targetSp);
+        }
+        onConsumeDeepLink?.();
+      }, 0);
+      return () => {
+        window.clearTimeout(navTimer);
+      };
+    }
+
     const navTimer = window.setTimeout(() => {
       setTab("APPROVALS");
       void onRefresh();
@@ -605,6 +645,7 @@ export default function AdminConsole({
       badge: data.kpis.pendingDutyApprovals + data.kpis.pendingRegistrations,
     },
     { id: "EMPLOYEES", label: "EMPLOYEES", icon: Users },
+    { id: "SAFETY_PASS", label: "SAFETY PASS", icon: ShieldCheck },
     {
       id: "SALARY_MODIFICATION",
       label: "SALARY MODIFICATION",
@@ -1745,6 +1786,18 @@ export default function AdminConsole({
             )}
           </LiquidGlassCard>
         </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 3B: SAFETY PASS MANAGEMENT DASHBOARD                          */}
+      {/* ================================================================= */}
+      {tab === "SAFETY_PASS" && (
+        <AdminSafetyPassSection
+          onRefreshGlobal={onRefresh}
+          onNotice={onNotice}
+          initialSelectedSp={deepLinkSafetyPassSp}
+          onConsumedInitialSp={() => setDeepLinkSafetyPassSp(null)}
+        />
       )}
 
       {/* ================================================================= */}

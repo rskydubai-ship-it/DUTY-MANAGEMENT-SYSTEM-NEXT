@@ -438,6 +438,9 @@ export interface SafetyPassRowLike {
   originalFilename?: string | null;
   uploadedVia?: string | null;
   issuedByAdmin: string;
+  expiryDateVerified?: boolean | null;
+  expirySource?: string | null;
+  uploadedAtIst?: string | null;
   isActive?: boolean;
   updatedAt?: Date | string | null;
 }
@@ -447,6 +450,9 @@ export interface ResolvedSafetyPassPayload {
   passNumber: string;
   issueDate: string;
   expiryDate: string;
+  expiryDateVerified: boolean;
+  expirySource: string;
+  uploadedAtIst: string | null;
   hazardClearanceLevel: string;
   passImageData: string;
   signedUrl: string | null;
@@ -509,6 +515,9 @@ export async function resolveSafetyPassForClient(
     passNumber: passRow.passNumber,
     issueDate: passRow.issueDate,
     expiryDate: passRow.expiryDate,
+    expiryDateVerified: Boolean(passRow.expiryDateVerified),
+    expirySource: passRow.expirySource || "UNVERIFIED",
+    uploadedAtIst: passRow.uploadedAtIst || null,
     hazardClearanceLevel: passRow.hazardClearanceLevel,
     passImageData: resolvedImageUrl,
     signedUrl,

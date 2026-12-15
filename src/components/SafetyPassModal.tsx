@@ -11,12 +11,16 @@ import {
   Lock,
   Download,
   RefreshCw,
+  Upload,
 } from "lucide-react";
 
 export interface SafetyPassData {
   passNumber: string;
   issueDate: string;
   expiryDate: string;
+  expiryDateVerified?: boolean;
+  expirySource?: string;
+  uploadedAtIst?: string | null;
   hazardClearanceLevel: string;
   passImageData: string;
   issuedByAdmin: string;
@@ -38,7 +42,12 @@ interface SafetyPassModalProps {
   safetyPass: SafetyPassData | null;
   loading?: boolean;
   downloadUrl?: string;
+  statusLabel?: string;
+  statusSeverity?: "CRITICAL" | "WARNING" | "OK" | "NONE";
+  expiryDateDisplay?: string | null;
+  expiryDateVerified?: boolean;
   onRefresh?: () => Promise<void> | void;
+  onReplaceClick?: () => void;
 }
 
 function isAndroidWebView(): boolean {
@@ -68,7 +77,12 @@ export default function SafetyPassModal({
   safetyPass,
   loading = false,
   downloadUrl,
+  statusLabel,
+  statusSeverity,
+  expiryDateDisplay,
+  expiryDateVerified,
   onRefresh,
+  onReplaceClick,
 }: SafetyPassModalProps) {
   const [zoom, setZoom] = useState(1);
   const [downloading, setDownloading] = useState(false);
@@ -233,6 +247,17 @@ export default function SafetyPassModal({
                     {downloading ? "Saving..." : "Download"}
                   </span>
                 </button>
+                {onReplaceClick && (
+                  <button
+                    type="button"
+                    data-testid="sp-viewer-replace-btn"
+                    onClick={onReplaceClick}
+                    className="h-9 px-3 rounded-full bg-blue-500/35 hover:bg-blue-500/55 border border-cyan-300/45 text-cyan-50 flex items-center gap-1.5 text-xs font-extrabold cursor-pointer transition"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Replace Pass</span>
+                  </button>
+                )}
               </>
             )}
             <button
@@ -302,15 +327,32 @@ export default function SafetyPassModal({
               </div>
             </div>
             <div className="px-5 py-3.5 border-t border-white/15 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-200">
-              <span className="flex items-center gap-2">
-                <Lock className="w-4 h-4 text-teal-500 shrink-0" />
-                <span>
-                  Clearance:{" "}
-                  <strong>
-                    {safetyPass.hazardClearanceLevel || "Standard"}
-                  </strong>
+              <div className="flex flex-wrap items-center gap-2">
+                {statusLabel && (
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-black ${
+                      statusSeverity === "CRITICAL"
+                        ? "bg-red-600 text-white"
+                        : statusSeverity === "WARNING"
+                          ? "bg-amber-500/20 border border-amber-400/50 text-amber-800 dark:text-amber-200"
+                          : statusSeverity === "OK"
+                            ? "bg-emerald-500/20 border border-emerald-400/50 text-emerald-800 dark:text-emerald-200"
+                            : "bg-slate-500/15 text-slate-600 dark:text-slate-300"
+                    }`}
+                  >
+                    {statusLabel}
+                  </span>
+                )}
+                <span className="flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-teal-500 shrink-0" />
+                  <span>
+                    Clearance:{" "}
+                    <strong>
+                      {safetyPass.hazardClearanceLevel || "Standard"}
+                    </strong>
+                  </span>
                 </span>
-              </span>
+              </div>
               <span className="font-mono text-[11px]">
                 {downloadMsg ? (
                   <strong className="text-teal-600 dark:text-teal-300">
@@ -318,8 +360,14 @@ export default function SafetyPassModal({
                   </strong>
                 ) : (
                   <>
-                    Valid: {safetyPass.issueDate || "—"} →{" "}
-                    {safetyPass.expiryDate || "—"} (By {safetyPass.issuedByAdmin})
+                    Expiry:{" "}
+                    <strong>
+                      {expiryDateDisplay ||
+                        (expiryDateVerified || safetyPass.expiryDateVerified
+                          ? safetyPass.expiryDate
+                          : "Requires Validation")}
+                    </strong>{" "}
+                    (By {safetyPass.issuedByAdmin})
                   </>
                 )}
               </span>

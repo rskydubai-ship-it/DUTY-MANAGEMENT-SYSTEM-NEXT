@@ -18,6 +18,7 @@ import {
   type AdminPushStatusPayload,
   type PushNotificationEventType,
   type PushTargetSubSection,
+  type PushTargetTab,
 } from "./push-notifications-types";
 import { and, desc, eq, ne, sql } from "drizzle-orm";
 
@@ -398,7 +399,10 @@ export interface NotifyAdminsInput {
   approvalRequestId: string;
   title: string;
   body: string;
+  targetTab?: PushTargetTab;
   targetSubSection: PushTargetSubSection;
+  /** Optional SP Number carried in deep-link payload (e.g. SAFETY_PASS_EXPIRED) */
+  spNumber?: string;
   /** Used ONLY for Admin self-test notifications; leave undefined to notify ALL active Admins. */
   onlyAdminUserId?: number;
   /** Optional dependency injection strictly for automated tests. */
@@ -462,6 +466,10 @@ export async function notifyAllAuthorizedAdminsForApproval(
     const cleanTitle = input.title.trim().slice(0, 120);
     const cleanBody = input.body.trim().slice(0, 240);
 
+    const resolvedTargetTab: PushTargetTab =
+      input.targetTab ||
+      (input.eventType === "SAFETY_PASS_EXPIRED" ? "SAFETY_PASS" : "APPROVALS");
+
     // 1. Atomic idempotency claim: if `event_key` already exists, do NOTHING!
     const claimed = await db
       .insert(pushNotificationEvents)
@@ -471,7 +479,7 @@ export async function notifyAllAuthorizedAdminsForApproval(
         approvalRequestId: String(input.approvalRequestId || "").slice(0, 120),
         title: cleanTitle,
         body: cleanBody,
-        targetTab: "APPROVALS",
+        targetTab: resolvedTargetTab,
         targetSubSection: input.targetSubSection,
         status: "PENDING",
       })
@@ -574,8 +582,9 @@ export async function notifyAllAuthorizedAdminsForApproval(
       eventKey: cleanEventKey,
       eventType: input.eventType,
       approvalRequestId: String(input.approvalRequestId || ""),
-      targetTab: "APPROVALS",
+      targetTab: resolvedTargetTab,
       targetSubSection: input.targetSubSection,
+      ...(input.spNumber ? { spNumber: input.spNumber.trim().toUpperCase() } : {}),
     };
 
     const byToken = new Map<string, RecipientTokenRow>();
