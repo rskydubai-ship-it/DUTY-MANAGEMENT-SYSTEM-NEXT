@@ -73,6 +73,22 @@ interface UploadBatchRecord {
   notes?: string | null;
 }
 
+interface SalaryExcelUploadConfirmation {
+  isReplacement: boolean;
+  monthName: string;
+  salaryYear: number;
+  salaryMonth: number;
+  fileName: string;
+  previousFileName: string | null;
+  previousRecordCount: number;
+  recordCount: number;
+  khan1Count: number;
+  khan2Count: number;
+  uploadedAtIst: string;
+  uploadedBy: string;
+  message: string;
+}
+
 interface MonthlyAdjustmentRecord {
   id: number;
   spNumber: string;
@@ -186,6 +202,22 @@ export default function AdminSalarySection({
   const [previewSearch, setPreviewSearch] = useState("");
   const [previewPage, setPreviewPage] = useState(1);
   const [uploadBatches, setUploadBatches] = useState<UploadBatchRecord[]>([]);
+  const [excelUploadConfirmation, setExcelUploadConfirmation] =
+    useState<SalaryExcelUploadConfirmation | null>(null);
+  const [excelActionError, setExcelActionError] = useState<string | null>(null);
+  const importingExcelRef = React.useRef(false);
+  const confirmationPanelRef = React.useRef<HTMLDivElement | null>(null);
+
+  const activeBatchForSelectedMonth = useMemo(
+    () =>
+      uploadBatches.find(
+        (b) =>
+          b.salaryYear === excelYear &&
+          b.salaryMonth === excelMonth &&
+          b.status === "IMPORTED"
+      ) || null,
+    [uploadBatches, excelYear, excelMonth]
+  );
 
   const loadSalaryAdminData = useCallback(
     async (targetYear: number, targetMonth: number, syncConfig = false) => {
@@ -370,8 +402,13 @@ export default function AdminSalarySection({
 
   // 3A. VALIDATE EXCEL (Never imports automatically!)
   const handleValidateExcel = async (overrideMap?: Record<string, string>) => {
+    if (validatingExcel || importingExcelRef.current) return;
+    setExcelActionError(null);
+    setExcelUploadConfirmation(null);
     if (!selectedFile) {
-      onNotice("error", "Please choose an .xlsx salary workbook first.");
+      const msg = "Please choose an .xlsx salary workbook first.";
+      setExcelActionError(msg);
+      onNotice("error", msg);
       return;
     }
     setValidatingExcel(true);
@@ -401,6 +438,7 @@ export default function AdminSalarySection({
 
       const v = json.validation as SalaryExcelValidationResult;
       if (v.canConfirmImport) {
+        setExcelActionError(null);
         onNotice(
           "success",
           `Validation passed: ${v.totalRecords} records ready (${v.sheetSummaries
@@ -408,16 +446,15 @@ export default function AdminSalarySection({
             .join(", ")}). Preview data and click CONFIRM IMPORT.`
         );
       } else {
-        onNotice(
-          "error",
-          `Validation found ${v.duplicateSpCount} duplicate SP conflict(s) and ${v.blockingErrorCount} blocking error(s). Resolve them before importing.`
-        );
+        const msg = `Validation found ${v.duplicateSpCount} duplicate SP conflict(s) and ${v.blockingErrorCount} blocking error(s). Resolve them before importing.`;
+        setExcelActionError(msg);
+        onNotice("error", msg);
       }
     } catch (err) {
-      onNotice(
-        "error",
-        err instanceof Error ? err.message : "Excel validation error."
-      );
+      const msg =
+        err instanceof Error ? err.message : "Excel validation error.";
+      setExcelActionError(msg);
+      onNotice("error", msg);
     } finally {
       setValidatingExcel(false);
     }
@@ -425,21 +462,29 @@ export default function AdminSalarySection({
 
   // 3B. CONFIRM IMPORT (Explicit Admin confirmation ONLY when validation passes)
   const handleConfirmExcelImport = async () => {
+    if (importingExcelRef.current || importingExcel) return;
     if (!selectedFile || !validationResult?.canConfirmImport) return;
+    setExcelActionError(null);
+
     if (existingMonthBatch && !allowReplaceMonth) {
-      onNotice(
-        "error",
-        "Tick the audited replacement confirmation box to supersede this month's existing batch."
-      );
+      const msg =
+        "Tick the replacement confirmation box to supersede this month's existing salary workbook.";
+      setExcelActionError(msg);
+      onNotice("error", msg);
       return;
     }
+
+    importingExcelRef.current = true;
     setImportingExcel(true);
     try {
       const fd = new FormData();
       fd.append("mode", "commit");
       fd.append("salaryYear", String(excelYear));
       fd.append("salaryMonth", String(excelMonth));
-      fd.append("allowReplaceExistingMonth", allowReplaceMonth ? "true" : "false");
+      fd.append(
+        "allowReplaceExistingMonth",
+        allowReplaceMonth ? "true" : "false"
+      );
       fd.append("file", selectedFile);
       if (Object.keys(spOverrides).length > 0) {
         fd.append("spOverrides", JSON.stringify(spOverrides));
@@ -452,21 +497,58 @@ export default function AdminSalarySection({
       const json = await res.json();
       if (!res.ok) {
         if (json.validation) setValidationResult(json.validation);
+        if (json.existingMonthBatch) {
+          setExistingMonthBatch(json.existingMonthBatch);
+        }
         throw new Error(json.error || "Import failed.");
       }
 
-      onNotice("success", json.message);
-      handleCancelExcel();
+      const resolvedMonthName =
+        json.monthName || MONTH_NAMES[excelMonth - 1] || `Month ${excelMonth}`;
+      const isReplacement = Boolean(json.isReplacement);
+      const confirmMsg =
+        json.message ||
+        (isReplacement
+          ? `${resolvedMonthName} salary data replaced successfully.`
+          : `${resolvedMonthName} salary data uploaded successfully.`);
+
+      setExcelUploadConfirmation({
+        isReplacement,
+        monthName: resolvedMonthName,
+        salaryYear: Number(json.salaryYear ?? excelYear),
+        salaryMonth: Number(json.salaryMonth ?? excelMonth),
+        fileName: String(json.fileName || selectedFile.name),
+        previousFileName: json.previousFileName || null,
+        previousRecordCount: Number(json.previousRecordCount || 0),
+        recordCount: Number(json.recordCount ?? validationResult.totalRecords),
+        khan1Count: Number(json.khan1Count || 0),
+        khan2Count: Number(json.khan2Count || 0),
+        uploadedAtIst: String(json.uploadedAtIst || ""),
+        uploadedBy: String(json.uploadedBy || ""),
+        message: confirmMsg,
+      });
+
+      onNotice("success", confirmMsg);
+      handleCancelExcel(true);
       await loadSalaryAdminData(adjYear, adjMonth, false);
+      setTimeout(() => {
+        confirmationPanelRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      }, 60);
     } catch (err) {
-      onNotice("error", err instanceof Error ? err.message : "Import error.");
+      const msg = err instanceof Error ? err.message : "Import error.";
+      setExcelActionError(msg);
+      onNotice("error", msg);
     } finally {
+      importingExcelRef.current = false;
       setImportingExcel(false);
     }
   };
 
   // 3C. CANCEL Excel Session
-  const handleCancelExcel = () => {
+  const handleCancelExcel = (preserveConfirmation = false) => {
     setSelectedFile(null);
     setValidationResult(null);
     setExistingMonthBatch(null);
@@ -476,6 +558,10 @@ export default function AdminSalarySection({
     setPreviewSearch("");
     setPreviewSheetFilter("ALL");
     setPreviewPage(1);
+    setExcelActionError(null);
+    if (!preserveConfirmation) {
+      setExcelUploadConfirmation(null);
+    }
   };
 
   const filteredPreviewRows = useMemo(() => {
@@ -1254,10 +1340,17 @@ export default function AdminSalarySection({
           </div>
           <div className="flex items-center gap-2">
             <select
+              data-testid="salary-excel-month-select"
               value={excelMonth}
               onChange={(e) => {
                 setExcelMonth(Number(e.target.value));
                 setValidationResult(null);
+                setExistingMonthBatch(null);
+                setAllowReplaceMonth(false);
+                setSpOverrides({});
+                setShowPreviewTable(false);
+                setExcelActionError(null);
+                setExcelUploadConfirmation(null);
               }}
               className="rounded-xl px-2.5 py-1.5 text-xs font-bold lg-input text-slate-900 dark:text-white"
             >
@@ -1268,10 +1361,17 @@ export default function AdminSalarySection({
               ))}
             </select>
             <select
+              data-testid="salary-excel-year-select"
               value={excelYear}
               onChange={(e) => {
                 setExcelYear(Number(e.target.value));
                 setValidationResult(null);
+                setExistingMonthBatch(null);
+                setAllowReplaceMonth(false);
+                setSpOverrides({});
+                setShowPreviewTable(false);
+                setExcelActionError(null);
+                setExcelUploadConfirmation(null);
               }}
               className="rounded-xl px-2.5 py-1.5 text-xs font-bold lg-input text-slate-900 dark:text-white"
             >
@@ -1289,6 +1389,155 @@ export default function AdminSalarySection({
           </div>
         </div>
 
+        {/* Selected Month Active Workbook Status */}
+        <div
+          data-testid="salary-excel-active-month-status"
+          className="px-3.5 py-2.5 rounded-2xl lg-subpanel flex flex-wrap items-center justify-between gap-2 text-[11px]"
+        >
+          {activeBatchForSelectedMonth ? (
+            <div className="space-y-0.5">
+              <div className="font-extrabold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Active Workbook for {MONTH_NAMES[excelMonth - 1]} {excelYear}:{" "}
+                  <span className="font-mono">
+                    {activeBatchForSelectedMonth.fileName}
+                  </span>
+                </span>
+              </div>
+              <div className="text-[10px] text-slate-600 dark:text-slate-300/85">
+                Records: <strong>{activeBatchForSelectedMonth.totalRecords}</strong>{" "}
+                (KHAN1: {activeBatchForSelectedMonth.khan1Count}, KHAN2:{" "}
+                {activeBatchForSelectedMonth.khan2Count}) · Uploaded by{" "}
+                <strong>{activeBatchForSelectedMonth.uploadedBy}</strong> on{" "}
+                <span className="font-mono">
+                  {activeBatchForSelectedMonth.uploadedAtIst}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <span className="text-slate-600 dark:text-slate-300 font-semibold">
+              No salary workbook uploaded yet for {MONTH_NAMES[excelMonth - 1]}{" "}
+              {excelYear}.
+            </span>
+          )}
+        </div>
+
+        {/* Persistent Upload / Replacement Success Confirmation Panel */}
+        {excelUploadConfirmation && (
+          <div
+            ref={confirmationPanelRef}
+            role="status"
+            aria-live="polite"
+            data-testid="salary-excel-confirmation-panel"
+            className="p-4 rounded-2xl bg-emerald-500/15 border border-emerald-400/55 text-emerald-950 dark:text-emerald-100 space-y-2.5"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-300 shrink-0 mt-0.5" />
+                <div>
+                  <div
+                    data-testid="salary-excel-confirmation-title"
+                    className="text-sm font-black tracking-tight text-emerald-800 dark:text-emerald-200"
+                  >
+                    {excelUploadConfirmation.message}
+                  </div>
+                  <div className="text-[11px] font-semibold text-emerald-800/85 dark:text-emerald-200/85 mt-0.5">
+                    Database transaction completed. This workbook is now active
+                    for {excelUploadConfirmation.monthName}{" "}
+                    {excelUploadConfirmation.salaryYear}.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExcelUploadConfirmation(null)}
+                className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-[10px] font-extrabold text-emerald-800 dark:text-emerald-200 cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs pt-2 border-t border-emerald-400/30">
+              <div>
+                <span className="font-bold opacity-75">Month:</span>{" "}
+                <span className="font-extrabold">
+                  {excelUploadConfirmation.monthName}{" "}
+                  {excelUploadConfirmation.salaryYear}
+                </span>
+              </div>
+              <div>
+                <span className="font-bold opacity-75">
+                  {excelUploadConfirmation.isReplacement
+                    ? "Records Replaced / Uploaded:"
+                    : "Records Uploaded:"}
+                </span>{" "}
+                <span className="font-mono font-extrabold">
+                  {excelUploadConfirmation.recordCount}
+                </span>{" "}
+                <span className="text-[10px] font-mono opacity-80">
+                  (KHAN1: {excelUploadConfirmation.khan1Count}, KHAN2:{" "}
+                  {excelUploadConfirmation.khan2Count})
+                </span>
+              </div>
+              {excelUploadConfirmation.isReplacement &&
+                excelUploadConfirmation.previousFileName && (
+                  <div className="sm:col-span-2">
+                    <span className="font-bold opacity-75">Previous File:</span>{" "}
+                    <span className="font-mono font-semibold line-through opacity-80">
+                      {excelUploadConfirmation.previousFileName}
+                    </span>
+                    {excelUploadConfirmation.previousRecordCount > 0 && (
+                      <span className="text-[10px] ml-1 opacity-75">
+                        ({excelUploadConfirmation.previousRecordCount} records)
+                      </span>
+                    )}
+                  </div>
+                )}
+              <div className="sm:col-span-2">
+                <span className="font-bold opacity-75">
+                  {excelUploadConfirmation.isReplacement
+                    ? "Latest File:"
+                    : "Uploaded File:"}
+                </span>{" "}
+                <span
+                  data-testid="salary-excel-confirmation-filename"
+                  className="font-mono font-extrabold"
+                >
+                  {excelUploadConfirmation.fileName}
+                </span>
+              </div>
+              <div className="sm:col-span-2">
+                <span className="font-bold opacity-75">
+                  {excelUploadConfirmation.isReplacement
+                    ? "Replaced On:"
+                    : "Uploaded On:"}
+                </span>{" "}
+                <span className="font-mono font-bold">
+                  {excelUploadConfirmation.uploadedAtIst}
+                </span>
+                {excelUploadConfirmation.uploadedBy && (
+                  <span className="ml-1.5 opacity-80">
+                    by <strong>{excelUploadConfirmation.uploadedBy}</strong>
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Inline Error Banner (Validation / Server / Duplicate Protection Errors) */}
+        {excelActionError && (
+          <div
+            role="alert"
+            data-testid="salary-excel-error-banner"
+            className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/50 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-start gap-2"
+          >
+            <XCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+            <span>{excelActionError}</span>
+          </div>
+        )}
+
         {/* File Picker (Only selects file, NEVER auto-imports) */}
         <label className="flex flex-col sm:flex-row items-center justify-center gap-2 py-5 px-4 rounded-2xl border-2 border-dashed border-cyan-400/45 hover:border-cyan-400 lg-subpanel cursor-pointer text-xs font-extrabold text-blue-700 dark:text-cyan-300 transition">
           <Upload className="w-4 h-4 shrink-0" />
@@ -1298,6 +1547,7 @@ export default function AdminSalarySection({
               : "Choose Salary Excel Workbook (.xlsx) — Supports KHAN1 & KHAN2"}
           </span>
           <input
+            data-testid="salary-excel-file-input"
             type="file"
             accept=".xlsx"
             onChange={(e) => {
@@ -1308,6 +1558,8 @@ export default function AdminSalarySection({
               setAllowReplaceMonth(false);
               setSpOverrides({});
               setShowPreviewTable(false);
+              setExcelActionError(null);
+              setExcelUploadConfirmation(null);
               e.target.value = "";
             }}
             className="hidden"
@@ -1318,6 +1570,7 @@ export default function AdminSalarySection({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            data-testid="salary-excel-validate-btn"
             disabled={!selectedFile || validatingExcel || importingExcel}
             onClick={() => void handleValidateExcel()}
             className="px-4 py-2.5 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
@@ -1327,7 +1580,7 @@ export default function AdminSalarySection({
             ) : (
               <CheckCircle2 className="w-3.5 h-3.5" />
             )}
-            <span>VALIDATE EXCEL</span>
+            <span>{validatingExcel ? "VALIDATING..." : "VALIDATE EXCEL"}</span>
           </button>
 
           <button
@@ -1342,6 +1595,7 @@ export default function AdminSalarySection({
 
           <button
             type="button"
+            data-testid="salary-excel-confirm-btn"
             disabled={
               !validationResult ||
               !validationResult.canConfirmImport ||
@@ -1356,13 +1610,21 @@ export default function AdminSalarySection({
             ) : (
               <Save className="w-3.5 h-3.5" />
             )}
-            <span>CONFIRM IMPORT</span>
+            <span>
+              {importingExcel
+                ? existingMonthBatch
+                  ? "REPLACING..."
+                  : "UPLOADING..."
+                : existingMonthBatch
+                  ? "CONFIRM REPLACE"
+                  : "CONFIRM IMPORT"}
+            </span>
           </button>
 
           <button
             type="button"
-            disabled={!selectedFile && !validationResult}
-            onClick={handleCancelExcel}
+            disabled={!selectedFile && !validationResult && !excelActionError}
+            onClick={() => handleCancelExcel(false)}
             className="px-4 py-2.5 rounded-xl lg-btn bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-700 dark:text-rose-200 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
           >
             <XCircle className="w-3.5 h-3.5" />
@@ -1470,27 +1732,41 @@ export default function AdminSalarySection({
 
             {/* Existing Month Audited Replace Protection */}
             {existingMonthBatch && (
-              <div className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-400/50 text-xs space-y-2">
-                <div className="font-extrabold text-amber-900 dark:text-amber-200 flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+              <div
+                data-testid="salary-excel-replace-confirm-box"
+                className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-400/50 text-xs space-y-2"
+              >
+                <div className="font-extrabold text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
                   <span>
-                    Salary batch already exists for{" "}
-                    {validationResult.monthDisplay}:{" "}
-                    {existingMonthBatch.fileName} (
-                    {existingMonthBatch.totalRecords} records, uploaded by{" "}
-                    {existingMonthBatch.uploadedBy}).
+                    Replacement Confirmation Required for{" "}
+                    {MONTH_NAMES[excelMonth - 1]} {excelYear}: Existing active
+                    workbook{" "}
+                    <span className="font-mono">
+                      {existingMonthBatch.fileName}
+                    </span>{" "}
+                    ({existingMonthBatch.totalRecords} records, uploaded by{" "}
+                    {existingMonthBatch.uploadedBy} on{" "}
+                    {existingMonthBatch.uploadedAtIst}) will be replaced by{" "}
+                    <span className="font-mono">
+                      {validationResult.fileName}
+                    </span>{" "}
+                    ({validationResult.totalRecords} records). Other months will
+                    NOT be affected.
                   </span>
                 </div>
                 <label className="inline-flex items-center gap-2 font-bold cursor-pointer">
                   <input
+                    data-testid="salary-excel-replace-checkbox"
                     type="checkbox"
                     checked={allowReplaceMonth}
                     onChange={(e) => setAllowReplaceMonth(e.target.checked)}
                     className="rounded"
                   />
                   <span>
-                    Explicitly supersede existing {validationResult.monthDisplay}{" "}
-                    batch (full audit record will be preserved)
+                    I confirm replacing the existing{" "}
+                    {MONTH_NAMES[excelMonth - 1]} {excelYear} salary workbook
+                    (full audit history will be preserved)
                   </span>
                 </label>
               </div>
@@ -1746,7 +2022,8 @@ export default function AdminSalarySection({
                   <th className="py-1.5 pr-2">KHAN1 / KHAN2</th>
                   <th className="py-1.5 pr-2">Total Net</th>
                   <th className="py-1.5 pr-2">Status</th>
-                  <th className="py-1.5">Uploaded By</th>
+                  <th className="py-1.5 pr-2">Uploaded By</th>
+                  <th className="py-1.5">Uploaded At</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/40 dark:divide-white/10">
@@ -1756,7 +2033,7 @@ export default function AdminSalarySection({
                       {MONTH_NAMES[b.salaryMonth - 1]?.slice(0, 3).toUpperCase()}
                       -{b.salaryYear}
                     </td>
-                    <td className="py-2 pr-2 truncate max-w-[200px]">
+                    <td className="py-2 pr-2 truncate max-w-[200px]" title={b.fileName}>
                       {b.fileName}
                     </td>
                     <td className="py-2 pr-2 font-mono">
@@ -1773,11 +2050,14 @@ export default function AdminSalarySection({
                             : "bg-slate-400/20 text-slate-500"
                         }`}
                       >
-                        {b.status}
+                        {b.status === "IMPORTED" ? "ACTIVE" : b.status}
                       </span>
                     </td>
-                    <td className="py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    <td className="py-2 pr-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {b.uploadedBy}
+                    </td>
+                    <td className="py-2 font-mono text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {b.uploadedAtIst}
                     </td>
                   </tr>
                 ))}

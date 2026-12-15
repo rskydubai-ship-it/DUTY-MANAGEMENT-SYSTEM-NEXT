@@ -9,12 +9,26 @@ import {
 import { ensureAdminBootstrapped } from "@/lib/bootstrap";
 import { getNowIST, SESSION_COOKIE, verifySessionToken } from "@/lib/duty-utils";
 import { parseAndValidateSalaryWorkbook } from "@/lib/salary-calc";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "sin1";
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
 
 export async function POST(req: NextRequest) {
   try {
@@ -102,7 +116,7 @@ export async function POST(req: NextRequest) {
       spOverrides,
     });
 
-    // Check if an upload batch already exists for this month/year
+    // Check if an active upload batch already exists for this exact month/year (latest first)
     const existingBatches = await db
       .select({
         id: salaryUploadBatches.id,
@@ -118,14 +132,23 @@ export async function POST(req: NextRequest) {
           eq(salaryUploadBatches.salaryMonth, salaryMonth),
           eq(salaryUploadBatches.status, "IMPORTED")
         )
-      );
+      )
+      .orderBy(desc(salaryUploadBatches.id));
+
+    const monthName = MONTH_NAMES[salaryMonth - 1] || `Month ${salaryMonth}`;
 
     if (mode === "validate") {
-      return NextResponse.json({
-        mode: "validate",
-        validation,
-        existingMonthBatch: existingBatches[0] || null,
-      });
+      return NextResponse.json(
+        {
+          mode: "validate",
+          monthName,
+          salaryYear,
+          salaryMonth,
+          validation,
+          existingMonthBatch: existingBatches[0] || null,
+        },
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
 
     if (mode !== "commit") {
@@ -150,7 +173,8 @@ export async function POST(req: NextRequest) {
     if (existingBatches.length > 0 && !allowReplaceExistingMonth) {
       return NextResponse.json(
         {
-          error: `Salary records for ${validation.monthDisplay} have already been imported (${existingBatches[0].fileName}, ${existingBatches[0].totalRecords} records). Enable audited replacement to supersede that month.`,
+          error: `Salary records for ${monthName} ${salaryYear} have already been imported (${existingBatches[0].fileName}, ${existingBatches[0].totalRecords} records). Confirm replacement to supersede ${monthName}.`,
+          requiresReplaceConfirmation: true,
           existingMonthBatch: existingBatches[0],
         },
         { status: 409 }
@@ -158,12 +182,14 @@ export async function POST(req: NextRequest) {
     }
 
     const nowIst = getNowIST();
-    const khan1Summary = validation.sheetSummaries.find(
-      (s) => s.sheetName.trim().toUpperCase() === "KHAN1"
-    );
-    const khan2Summary = validation.sheetSummaries.find(
-      (s) => s.sheetName.trim().toUpperCase() === "KHAN2"
-    );
+    const khan1Count =
+      validation.sheetSummaries.find(
+        (s) => s.sheetName.trim().toUpperCase() === "KHAN1"
+      )?.employeeCount || 0;
+    const khan2Count =
+      validation.sheetSummaries.find(
+        (s) => s.sheetName.trim().toUpperCase() === "KHAN2"
+      )?.employeeCount || 0;
 
     const totalGross = validation.rows.reduce(
       (acc, r) => acc + r.grossPayment,
@@ -174,8 +200,36 @@ export async function POST(req: NextRequest) {
       0
     );
     const totalNet = validation.rows.reduce((acc, r) => acc + r.netPayable, 0);
+    const storedFileName = validation.fileName.slice(0, 200);
 
-    const batchId = await db.transaction(async (tx) => {
+    const commitOutcome = await db.transaction(async (tx) => {
+      // Re-read active batch inside transaction to prevent race conditions and guarantee atomic month-only replacement
+      const activeTxBatches = await tx
+        .select({
+          id: salaryUploadBatches.id,
+          fileName: salaryUploadBatches.fileName,
+          totalRecords: salaryUploadBatches.totalRecords,
+          uploadedAtIst: salaryUploadBatches.uploadedAtIst,
+          uploadedBy: salaryUploadBatches.uploadedBy,
+        })
+        .from(salaryUploadBatches)
+        .where(
+          and(
+            eq(salaryUploadBatches.salaryYear, salaryYear),
+            eq(salaryUploadBatches.salaryMonth, salaryMonth),
+            eq(salaryUploadBatches.status, "IMPORTED")
+          )
+        )
+        .orderBy(desc(salaryUploadBatches.id));
+
+      const previousBatch = activeTxBatches[0] || null;
+      if (previousBatch && !allowReplaceExistingMonth) {
+        return {
+          conflict: true as const,
+          existingMonthBatch: previousBatch,
+        };
+      }
+
       // Load existing employees to link employee_id and safely enrich missing UAN/ESIC
       const allEmps = await tx
         .select({
@@ -187,7 +241,8 @@ export async function POST(req: NextRequest) {
         .from(employees);
       const empBySp = new Map(allEmps.map((e) => [e.spNumber, e]));
 
-      if (existingBatches.length > 0) {
+      if (previousBatch) {
+        // Strictly scope replacement to the selected (salaryYear, salaryMonth) ONLY
         await tx
           .update(salaryUploadBatches)
           .set({ status: "SUPERSEDED" })
@@ -214,10 +269,10 @@ export async function POST(req: NextRequest) {
         .values({
           salaryYear,
           salaryMonth,
-          fileName: validation.fileName.slice(0, 200),
+          fileName: storedFileName,
           worksheetsJson: JSON.stringify(validation.worksheetNames),
-          khan1Count: khan1Summary?.employeeCount || 0,
-          khan2Count: khan2Summary?.employeeCount || 0,
+          khan1Count,
+          khan2Count,
           totalRecords: validation.rows.length,
           totalGross: totalGross.toFixed(2),
           totalDeduction: totalDeduction.toFixed(2),
@@ -228,7 +283,9 @@ export async function POST(req: NextRequest) {
           notes:
             Object.keys(spOverrides).length > 0
               ? `Admin resolved SP conflicts: ${JSON.stringify(spOverrides)}`
-              : null,
+              : previousBatch
+                ? `Replaced previous batch #${previousBatch.id} (${previousBatch.fileName})`
+                : null,
         })
         .returning();
 
@@ -300,22 +357,24 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      const isReplacement = Boolean(previousBatch);
       await tx.insert(auditLogs).values({
         actorRole: "ADMIN",
         actorIdentifier: session.identifier,
-        actionType: "SALARY_EXCEL_IMPORTED",
+        actionType: isReplacement
+          ? "SALARY_EXCEL_REPLACED"
+          : "SALARY_EXCEL_IMPORTED",
         targetEntity: "salary_upload_batches",
         targetIdentifier: String(batch.id),
-        beforeSnapshot:
-          existingBatches.length > 0
-            ? JSON.stringify(existingBatches[0])
-            : null,
+        beforeSnapshot: previousBatch ? JSON.stringify(previousBatch) : null,
         afterSnapshot: JSON.stringify({
           salaryYear,
           salaryMonth,
-          fileName: validation.fileName,
-          khan1Count: khan1Summary?.employeeCount || 0,
-          khan2Count: khan2Summary?.employeeCount || 0,
+          monthName,
+          fileName: storedFileName,
+          previousFileName: previousBatch?.fileName || null,
+          khan1Count,
+          khan2Count,
           totalRecords: validation.rows.length,
           totalGross,
           totalNet,
@@ -324,14 +383,50 @@ export async function POST(req: NextRequest) {
         timestampIst: nowIst.isoIst,
       });
 
-      return batch.id;
+      return {
+        conflict: false as const,
+        batchId: batch.id,
+        isReplacement,
+        previousBatch,
+      };
     });
 
-    return NextResponse.json({
-      success: true,
-      batchId,
-      message: `Imported ${validation.rows.length} salary records for ${validation.monthDisplay} (KHAN1: ${khan1Summary?.employeeCount || 0}, KHAN2: ${khan2Summary?.employeeCount || 0}).`,
-    });
+    if (commitOutcome.conflict) {
+      return NextResponse.json(
+        {
+          error: `Salary records for ${monthName} ${salaryYear} have already been imported (${commitOutcome.existingMonthBatch.fileName}, ${commitOutcome.existingMonthBatch.totalRecords} records). Confirm replacement to supersede ${monthName}.`,
+          requiresReplaceConfirmation: true,
+          existingMonthBatch: commitOutcome.existingMonthBatch,
+        },
+        { status: 409 }
+      );
+    }
+
+    const message = commitOutcome.isReplacement
+      ? `${monthName} salary data replaced successfully.`
+      : `${monthName} salary data uploaded successfully.`;
+
+    return NextResponse.json(
+      {
+        success: true,
+        batchId: commitOutcome.batchId,
+        isReplacement: commitOutcome.isReplacement,
+        salaryYear,
+        salaryMonth,
+        monthName,
+        monthDisplay: validation.monthDisplay,
+        fileName: storedFileName,
+        previousFileName: commitOutcome.previousBatch?.fileName || null,
+        previousRecordCount: commitOutcome.previousBatch?.totalRecords || 0,
+        recordCount: validation.rows.length,
+        khan1Count,
+        khan2Count,
+        uploadedAtIst: nowIst.isoIst,
+        uploadedBy: session.identifier,
+        message,
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (error) {
     console.error("[Admin Salary Excel] Error:", error);
     return NextResponse.json(
