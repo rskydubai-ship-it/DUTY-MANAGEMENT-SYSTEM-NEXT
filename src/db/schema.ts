@@ -833,3 +833,57 @@ export const pushNotificationDeliveries = pgTable(
     index("push_notification_deliveries_event_idx").on(table.eventId),
   ]
 );
+
+// 26. EmployeeProfileDetailUploads (Excel Upload Metadata for Imported Profile Details)
+export const employeeProfileDetailUploads = pgTable(
+  "employee_profile_detail_uploads",
+  {
+    id: serial("id").primaryKey(),
+    fileName: text("file_name").notNull(),
+    sheetName: text("sheet_name").notNull().default("Sheet1"),
+    recordCount: integer("record_count").notNull().default(0),
+    uploadedBy: text("uploaded_by").notNull(),
+    uploadedAtIst: text("uploaded_at_ist").notNull(),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index("employee_profile_detail_uploads_active_idx").on(
+      table.isActive,
+      table.id
+    ),
+  ]
+);
+
+// 27. EmployeeProfileDetails (Active Imported DOB, DOJ, JNTVTI Dataset — Never Modifies Master Employees)
+export const employeeProfileDetails = pgTable(
+  "employee_profile_details",
+  {
+    id: serial("id").primaryKey(),
+    uploadId: integer("upload_id").references(
+      () => employeeProfileDetailUploads.id,
+      { onDelete: "set null" }
+    ),
+    employeeId: integer("employee_id")
+      .notNull()
+      .references(() => employees.id, { onDelete: "cascade" }),
+    spNumber: text("sp_number").notNull(),
+    excelEmployeeName: text("excel_employee_name"),
+    dobDate: text("dob_date").notNull(), // YYYY-MM-DD (rendered as DD-MM-YYYY)
+    dojDate: text("doj_date").notNull(), // YYYY-MM-DD (rendered as DD-MM-YYYY)
+    jntvtiResult: text("jntvti_result"), // PASS | FAIL | NOT DONE | NULL
+    updatedBy: text("updated_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("employee_profile_details_sp_uniq").on(table.spNumber),
+    uniqueIndex("employee_profile_details_emp_uniq").on(table.employeeId),
+  ]
+);

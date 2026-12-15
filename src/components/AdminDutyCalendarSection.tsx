@@ -74,7 +74,10 @@ const SHIFT_OPTIONS = [
     overnight: true,
   },
   { code: "G", label: "Shift G (09:00 AM – 05:00 PM)", overnight: false },
+  { code: "OFF", label: "OFF DAY (No Duty / No Punch Required)", overnight: false },
 ] as const;
+
+type AdminCalendarShiftCode = "A" | "B" | "C" | "G" | "OFF";
 
 const SHIFT_BADGE_THEME: Record<string, { border: string; bg: string; tag: string }> = {
   A: {
@@ -149,14 +152,14 @@ export default function AdminDutyCalendarSection({
   const [editingRecord, setEditingRecord] =
     useState<AdminDutyCalendarDayRecord | null>(null);
   const [formDutyDate, setFormDutyDate] = useState("");
-  const [formShift, setFormShift] = useState<"A" | "B" | "C" | "G">("A");
+  const [formShift, setFormShift] = useState<AdminCalendarShiftCode>("A");
   const [formIn24, setFormIn24] = useState("");
   const [formOut24, setFormOut24] = useState("");
   const [formOutNextDay, setFormOutNextDay] = useState(false);
   const [formRemarks, setFormRemarks] = useState("");
   const [modalError, setModalError] = useState<string | null>(null);
   const [confirmMode, setConfirmMode] = useState<
-    null | "SAVE_OVERWRITE" | "DELETE"
+    null | "SAVE_OVERWRITE" | "SAVE_OFF_DAY" | "DELETE" | "REMOVE_OFF_DAY"
   >(null);
   const [deleteReason, setDeleteReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -227,21 +230,27 @@ export default function AdminDutyCalendarSection({
     setEditingRecord(existing);
     setFormDutyDate(dateStr);
     const existingShift = existing?.shiftCode?.toUpperCase() || "A";
-    const safeShift: "A" | "B" | "C" | "G" =
-      existingShift === "A" ||
-      existingShift === "B" ||
-      existingShift === "C" ||
-      existingShift === "G"
+    const isExistingOff =
+      Boolean(existing?.isOffDay) ||
+      existingShift === "OFF" ||
+      existing?.attendanceStatus === "OFF";
+    const safeShift: AdminCalendarShiftCode = isExistingOff
+      ? "OFF"
+      : existingShift === "A" ||
+          existingShift === "B" ||
+          existingShift === "C" ||
+          existingShift === "G"
         ? existingShift
         : "A";
     setFormShift(safeShift);
-    setFormIn24(existing?.punchInTime24 || "");
-    setFormOut24(existing?.punchOutTime24 || "");
+    setFormIn24(isExistingOff ? "" : existing?.punchInTime24 || "");
+    setFormOut24(isExistingOff ? "" : existing?.punchOutTime24 || "");
     setFormOutNextDay(
-      Boolean(existing?.isOvernightOut) ||
-        (safeShift === "C" &&
-          Boolean(existing?.punchOutTime24) &&
-          (existing?.punchOutTime24 || "") < "12:00")
+      !isExistingOff &&
+        (Boolean(existing?.isOvernightOut) ||
+          (safeShift === "C" &&
+            Boolean(existing?.punchOutTime24) &&
+            (existing?.punchOutTime24 || "") < "12:00"))
     );
     setFormRemarks(existing?.remarks || "");
     setModalError(null);
@@ -257,9 +266,11 @@ export default function AdminDutyCalendarSection({
     setConfirmMode(null);
   };
 
-  const handleShiftChange = (nextShift: "A" | "B" | "C" | "G") => {
+  const handleShiftChange = (nextShift: AdminCalendarShiftCode) => {
     setFormShift(nextShift);
-    if (nextShift === "C") {
+    if (nextShift === "OFF") {
+      setFormOutNextDay(false);
+    } else if (nextShift === "C") {
       // Automatically use next calendar day when Shift C has morning punch-out
       if (formOut24 && (formOut24 < "12:00" || (formIn24 && formOut24 <= formIn24))) {
         setFormOutNextDay(true);
@@ -267,6 +278,7 @@ export default function AdminDutyCalendarSection({
     } else {
       setFormOutNextDay(false);
     }
+    setModalError(null);
     setConfirmMode(null);
   };
 
@@ -287,9 +299,115 @@ export default function AdminDutyCalendarSection({
     return formOutNextDay ? addDaysUtc(formDutyDate, 1) : formDutyDate;
   }, [formOut24, formDutyDate, formOutNextDay]);
 
+  const editingIsOffDay = Boolean(
+    editingRecord &&
+      (editingRecord.isOffDay ||
+        editingRecord.shiftCode.toUpperCase() === "OFF" ||
+        editingRecord.attendanceStatus === "OFF")
+  );
+
+  const executeSaveOffDay = async (confirmOverwrite: boolean) => {
+    if (!selectedSp || !formDutyDate) return;
+    setModalError(null);
+
+    if (editingIsOffDay && formDutyDate === editingDate) {
+      setModalError(
+        `Off Day is already recorded for ${selectedSp} on ${formDutyDate}. Remove it below or switch to a working shift (A/B/C/G) to modify.`
+      );
+      return;
+    }
+
+    if (!confirmOverwrite) {
+      setConfirmMode("SAVE_OFF_DAY");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/admin/duty-calendar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "SAVE_OFF_DAY",
+          spNumber: selectedSp,
+          dutyDate: formDutyDate,
+          remarks: formRemarks,
+          confirmOverwrite: true,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        if (json.requiresConfirmation) {
+          setConfirmMode("SAVE_OFF_DAY");
+          return;
+        }
+        setModalError(json.error || "Failed to save Off Day.");
+        return;
+      }
+
+      onNotice("success", json.message || "Off Day saved successfully.");
+      setEditingDate(null);
+      setEditingRecord(null);
+      setConfirmMode(null);
+
+      const [savedY, savedM] = formDutyDate.split("-").map(Number);
+      if (savedY && savedM && (savedY !== year || savedM !== month)) {
+        setYear(savedY);
+        setMonth(savedM);
+      } else {
+        await loadCalendar(selectedSp, year, month);
+      }
+      await onDataChanged();
+    } catch {
+      setModalError("Network error while saving Off Day.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const executeRemoveOffDay = async () => {
+    if (!selectedSp || !editingDate) return;
+    setModalError(null);
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/admin/duty-calendar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "REMOVE_OFF_DAY",
+          spNumber: selectedSp,
+          dutyDate: editingDate,
+          reason: deleteReason.trim(),
+          confirmDelete: true,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setModalError(json.error || "Failed to remove Off Day.");
+        return;
+      }
+
+      onNotice("success", json.message || "Off Day removed successfully.");
+      setEditingDate(null);
+      setEditingRecord(null);
+      setConfirmMode(null);
+      await loadCalendar(selectedSp, year, month);
+      await onDataChanged();
+    } catch {
+      setModalError("Network error while removing Off Day.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const executeSave = async (confirmOverwrite: boolean) => {
     if (!selectedSp || !editingDate) return;
     setModalError(null);
+
+    if (formShift === "OFF") {
+      await executeSaveOffDay(confirmOverwrite);
+      return;
+    }
 
     if (!formIn24 && !formOut24) {
       setModalError("Enter at least a Punch-IN time or Punch-OUT time.");
@@ -724,7 +842,7 @@ export default function AdminDutyCalendarSection({
                           {pad(day)}
                         </span>
                         <div className="flex flex-wrap items-center justify-end gap-1">
-                          {rec && (
+                          {rec && code !== "OFF" && (
                             <span
                               className={`px-1.5 py-0.5 rounded text-[8px] font-black leading-none ${
                                 isPending
@@ -739,7 +857,7 @@ export default function AdminDutyCalendarSection({
                             <span
                               className={`px-1.5 py-0.5 rounded text-[9px] font-black leading-none ${theme.tag}`}
                             >
-                              {code}
+                              {code === "OFF" ? "OFF DAY" : code}
                             </span>
                           )}
                         </div>
@@ -792,7 +910,7 @@ export default function AdminDutyCalendarSection({
                                 : "text-amber-700 dark:text-amber-300"
                             }`}
                           >
-                            {code === "OFF" ? "OFF" : "LEAVE"}
+                            {code === "OFF" ? "OFF DAY" : "LEAVE"}
                           </div>
                         )
                       ) : (
@@ -803,7 +921,11 @@ export default function AdminDutyCalendarSection({
 
                       {/* Bottom status line */}
                       <div className="text-[9px] font-bold truncate text-slate-600 dark:text-slate-300/80 pt-1">
-                        {rec ? rec.attendanceStatus : "Empty"}
+                        {rec
+                          ? code === "OFF"
+                            ? "Off Day (No Duty)"
+                            : rec.attendanceStatus
+                          : "Empty"}
                       </div>
                     </button>
                   );
@@ -819,7 +941,7 @@ export default function AdminDutyCalendarSection({
               { label: "Pending Approval", cls: "bg-amber-400" },
               { label: "Missing IN / OUT", cls: "bg-rose-600" },
               { label: "AUTO OUT", cls: "bg-cyan-500" },
-              { label: "OFF", cls: "bg-red-600" },
+              { label: "OFF DAY", cls: "bg-red-600" },
             ].map((l) => (
               <span
                 key={l.label}
@@ -869,11 +991,17 @@ export default function AdminDutyCalendarSection({
             <div className="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-400/35 text-[11px] font-semibold text-slate-700 dark:text-cyan-100 flex items-start gap-2">
               <CheckCircle2 className="w-4 h-4 text-cyan-500 shrink-0 mt-0.5" />
               <span>
-                {editingRecord?.approvalStatus === "APPROVED"
-                  ? "This record is APPROVED. Saving modifications preserves APPROVED status and syncs official attendance & salary calculations."
-                  : editingRecord?.approvalStatus === "PENDING"
-                    ? "This record is PENDING approval. Editing punch times will keep it PENDING (it will NOT be auto-approved)."
-                    : "Adding a new duty punch creates a PENDING entry so it follows the normal Admin approval workflow."}
+                {formShift === "OFF"
+                  ? editingIsOffDay && formDutyDate === editingDate
+                    ? "This date is already marked as OFF DAY. Remove the Off Day below to restore automatic Leave/attendance rules, or select a working shift (A/B/C/G) to convert it back to duty."
+                    : "OFF DAY records 0 duty hours, does not count toward attendance or salary, overrides automatic Leave, and does not require Duty OUT."
+                  : editingIsOffDay
+                    ? "Converting an existing OFF DAY to a working shift removes the Off Day record and creates a PENDING duty entry for normal approval."
+                    : editingRecord?.approvalStatus === "APPROVED"
+                      ? "This record is APPROVED. Saving modifications preserves APPROVED status and syncs official attendance & salary calculations."
+                      : editingRecord?.approvalStatus === "PENDING"
+                        ? "This record is PENDING approval. Editing punch times will keep it PENDING (it will NOT be auto-approved)."
+                        : "Adding a new duty punch creates a PENDING entry so it follows the normal Admin approval workflow."}
               </span>
             </div>
 
@@ -903,14 +1031,13 @@ export default function AdminDutyCalendarSection({
 
               <div>
                 <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1 block">
-                  Assigned Shift
+                  Assigned Shift / Status
                 </label>
                 <select
+                  data-testid="admin-cal-shift-select"
                   value={formShift}
                   onChange={(e) =>
-                    handleShiftChange(
-                      e.target.value as "A" | "B" | "C" | "G"
-                    )
+                    handleShiftChange(e.target.value as AdminCalendarShiftCode)
                   }
                   className="w-full rounded-xl px-3 py-2 text-xs font-bold lg-input text-slate-900 dark:text-white"
                 >
@@ -922,65 +1049,69 @@ export default function AdminDutyCalendarSection({
                 </select>
               </div>
 
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                    Punch-IN Time (IST)
-                  </label>
-                  {formIn24 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormIn24("");
+              {formShift !== "OFF" && (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                        Punch-IN Time (IST)
+                      </label>
+                      {formIn24 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormIn24("");
+                            setConfirmMode(null);
+                          }}
+                          className="text-[10px] font-bold text-rose-600 dark:text-rose-300 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="time"
+                      value={formIn24}
+                      onChange={(e) => {
+                        setFormIn24(e.target.value);
                         setConfirmMode(null);
                       }}
-                      className="text-[10px] font-bold text-rose-600 dark:text-rose-300 cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                <input
-                  type="time"
-                  value={formIn24}
-                  onChange={(e) => {
-                    setFormIn24(e.target.value);
-                    setConfirmMode(null);
-                  }}
-                  className="w-full rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
-                />
-              </div>
+                      className="w-full rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
+                    />
+                  </div>
 
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                    Punch-OUT Time (IST)
-                  </label>
-                  {formOut24 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormOut24("");
-                        setFormOutNextDay(false);
-                        setConfirmMode(null);
-                      }}
-                      className="text-[10px] font-bold text-rose-600 dark:text-rose-300 cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                <input
-                  type="time"
-                  value={formOut24}
-                  onChange={(e) => handleOutTimeChange(e.target.value)}
-                  className="w-full rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
-                />
-              </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                        Punch-OUT Time (IST)
+                      </label>
+                      {formOut24 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormOut24("");
+                            setFormOutNextDay(false);
+                            setConfirmMode(null);
+                          }}
+                          className="text-[10px] font-bold text-rose-600 dark:text-rose-300 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="time"
+                      value={formOut24}
+                      onChange={(e) => handleOutTimeChange(e.target.value)}
+                      className="w-full rounded-xl px-3 py-2 text-xs font-mono lg-input text-slate-900 dark:text-white"
+                    />
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Overnight Shift C Punch-OUT Next Calendar Day Toggle */}
-            {formOut24 && (
+            {formShift !== "OFF" && formOut24 && (
               <div className="p-3 rounded-2xl lg-subpanel flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-200">
                   <Moon className="w-4 h-4 text-indigo-400" />
@@ -1042,42 +1173,66 @@ export default function AdminDutyCalendarSection({
                 },
                 {
                   label: "Shift",
-                  before: editingRecord ? `Shift ${editingRecord.shiftCode}` : "None",
-                  after: `Shift ${formShift}`,
+                  before: editingRecord
+                    ? editingIsOffDay
+                      ? "OFF DAY"
+                      : `Shift ${editingRecord.shiftCode}`
+                    : "None",
+                  after: formShift === "OFF" ? "OFF DAY" : `Shift ${formShift}`,
                 },
                 {
                   label: "Punch IN",
                   before: editingRecord
-                    ? editingRecord.isMissingIn
-                      ? "MISSING IN"
-                      : editingRecord.actualPunchInTime ||
-                        editingRecord.dutyInTime ||
-                        "—"
+                    ? editingIsOffDay
+                      ? "Not Required"
+                      : editingRecord.isMissingIn
+                        ? "MISSING IN"
+                        : editingRecord.actualPunchInTime ||
+                          editingRecord.dutyInTime ||
+                          "—"
                     : "None",
-                  after: formIn24 ? formatTime24Preview(formIn24) : "MISSING IN",
+                  after:
+                    formShift === "OFF"
+                      ? "Not Required"
+                      : formIn24
+                        ? formatTime24Preview(formIn24)
+                        : "MISSING IN",
                 },
                 {
                   label: "Punch OUT",
                   before: editingRecord
-                    ? editingRecord.isMissingOut
-                      ? "PENDING / MISSING"
-                      : `${editingRecord.dutyOutTime}${
-                          editingRecord.isOvernightOut ? " (+1d)" : ""
-                        }`
+                    ? editingIsOffDay
+                      ? "Not Required"
+                      : editingRecord.isMissingOut
+                        ? "PENDING / MISSING"
+                        : `${editingRecord.dutyOutTime}${
+                            editingRecord.isOvernightOut ? " (+1d)" : ""
+                          }`
                     : "None",
-                  after: formOut24
-                    ? `${formatTime24Preview(formOut24)}${
-                        formOutNextDay ? " (+1d)" : ""
-                      }`
-                    : "PENDING OUT",
+                  after:
+                    formShift === "OFF"
+                      ? "Not Required"
+                      : formOut24
+                        ? `${formatTime24Preview(formOut24)}${
+                            formOutNextDay ? " (+1d)" : ""
+                          }`
+                        : "PENDING OUT",
                 },
                 {
-                  label: "Approval Status",
-                  before: editingRecord ? editingRecord.approvalStatus : "NEW",
+                  label: "Status",
+                  before: editingRecord
+                    ? editingIsOffDay
+                      ? "OFF DAY"
+                      : editingRecord.approvalStatus
+                    : "NEW",
                   after:
-                    editingRecord?.approvalStatus === "APPROVED"
-                      ? "APPROVED"
-                      : "PENDING",
+                    formShift === "OFF"
+                      ? "OFF DAY"
+                      : editingIsOffDay
+                        ? "PENDING"
+                        : editingRecord?.approvalStatus === "APPROVED"
+                          ? "APPROVED"
+                          : "PENDING",
                 },
               ].map((row) => {
                 const changed = row.before !== row.after;
@@ -1107,14 +1262,93 @@ export default function AdminDutyCalendarSection({
             </div>
 
             {/* CONFIRMATION PANELS (NO SILENT OVERWRITE OR SILENT DELETE) */}
+            {confirmMode === "SAVE_OFF_DAY" && (
+              <div
+                data-testid="admin-cal-confirm-offday-box"
+                className="p-3.5 rounded-2xl bg-amber-500/18 border border-amber-400/60 space-y-2.5"
+              >
+                <div className="flex items-start gap-2 text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    {editingRecord && !editingIsOffDay && editingRecord.approvalStatus === "APPROVED"
+                      ? `WARNING: ${selectedSp} has APPROVED Present attendance (Shift ${editingRecord.shiftCode}) on ${formDutyDate}. Confirm replacing this approved attendance with an OFF DAY? Off Day counts 0 duty hours and will exclude this date from salary.`
+                      : editingRecord && !editingIsOffDay
+                        ? `Confirm replacing the existing ${editingRecord.approvalStatus} duty record on ${formDutyDate} with OFF DAY for ${selectedSp}?`
+                        : `Confirm marking ${formDutyDate} as OFF DAY for ${selectedSp}? Off Day overrides automatic Leave and does not count as duty attendance or salary.`}
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setConfirmMode(null)}
+                    className="flex-1 py-2 rounded-xl lg-btn-glass text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="admin-cal-confirm-offday-btn"
+                    disabled={submitting}
+                    onClick={() => void executeSaveOffDay(true)}
+                    className="flex-1 py-2 rounded-xl lg-btn bg-red-600 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    {submitting ? "Saving..." : "Confirm Mark OFF DAY"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {confirmMode === "REMOVE_OFF_DAY" && editingRecord && (
+              <div
+                data-testid="admin-cal-remove-offday-box"
+                className="p-3.5 rounded-2xl bg-rose-500/18 border border-rose-400/60 space-y-2.5"
+              >
+                <div className="flex items-start gap-2 text-xs font-extrabold text-rose-900 dark:text-rose-200">
+                  <Trash2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    Confirm removing OFF DAY for {selectedSp} on {editingDate}?
+                    Removing the Off Day will restore normal automatic Leave and
+                    attendance rules for this date.
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  value={deleteReason}
+                  onChange={(e) => setDeleteReason(e.target.value)}
+                  placeholder="Reason for removing Off Day (optional)"
+                  className="w-full rounded-xl px-3 py-1.5 text-xs lg-input text-slate-900 dark:text-white"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setConfirmMode(null)}
+                    className="flex-1 py-2 rounded-xl lg-btn-glass text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="admin-cal-confirm-remove-offday-btn"
+                    disabled={submitting}
+                    onClick={() => void executeRemoveOffDay()}
+                    className="flex-1 py-2 rounded-xl lg-btn bg-rose-600 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    {submitting ? "Removing..." : "Confirm Remove OFF DAY"}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {confirmMode === "SAVE_OVERWRITE" && (
               <div className="p-3.5 rounded-2xl bg-amber-500/18 border border-amber-400/60 space-y-2.5">
                 <div className="flex items-start gap-2 text-xs font-extrabold text-amber-900 dark:text-amber-200">
                   <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>
-                    Confirm modifying this existing duty record for{" "}
-                    {selectedSp} on {editingDate}? An audit log will record the
-                    before and after values.
+                    {editingIsOffDay
+                      ? `Confirm converting the existing OFF DAY for ${selectedSp} on ${editingDate} to Shift ${formShift}? The Off Day will be removed and a PENDING duty record will be created for approval.`
+                      : `Confirm modifying this existing duty record for ${selectedSp} on ${editingDate}? An audit log will record the before and after values.`}
                   </span>
                 </div>
                 <div className="flex gap-2">
@@ -1184,12 +1418,19 @@ export default function AdminDutyCalendarSection({
                 {editingRecord ? (
                   <button
                     type="button"
+                    data-testid={
+                      editingIsOffDay
+                        ? "admin-cal-remove-offday-btn"
+                        : "admin-cal-remove-entry-btn"
+                    }
                     disabled={submitting}
-                    onClick={() => setConfirmMode("DELETE")}
+                    onClick={() =>
+                      setConfirmMode(editingIsOffDay ? "REMOVE_OFF_DAY" : "DELETE")
+                    }
                     className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-400/45 text-rose-700 dark:text-rose-300 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer hover:bg-rose-500/25 disabled:opacity-50"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Remove Entry</span>
+                    <span>{editingIsOffDay ? "Remove Off Day" : "Remove Entry"}</span>
                   </button>
                 ) : (
                   <div />
@@ -1206,17 +1447,33 @@ export default function AdminDutyCalendarSection({
                   </button>
                   <button
                     type="button"
-                    disabled={submitting}
+                    data-testid="admin-cal-save-btn"
+                    disabled={
+                      submitting ||
+                      (formShift === "OFF" &&
+                        editingIsOffDay &&
+                        formDutyDate === editingDate)
+                    }
                     onClick={() => void executeSave(false)}
-                    className="px-4 py-2.5 rounded-xl lg-btn lg-btn-electric text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    className={`px-4 py-2.5 rounded-xl lg-btn text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                      formShift === "OFF"
+                        ? "bg-red-600 text-white"
+                        : "lg-btn-electric"
+                    }`}
                   >
                     <Save className="w-3.5 h-3.5" />
                     <span>
                       {submitting
                         ? "Saving..."
-                        : editingRecord
-                          ? "Review & Save Changes"
-                          : "Add Duty Punch"}
+                        : formShift === "OFF"
+                          ? editingIsOffDay && formDutyDate === editingDate
+                            ? "Already OFF DAY"
+                            : "Mark as OFF DAY"
+                          : editingIsOffDay
+                            ? "Convert to Working Shift"
+                            : editingRecord
+                              ? "Review & Save Changes"
+                              : "Add Duty Punch"}
                     </span>
                   </button>
                 </div>

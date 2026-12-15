@@ -24,7 +24,7 @@ import {
   resolveApprovalStatusAfterAdminEdit,
   validateAndPrepareAdminDutyPunch,
 } from "@/lib/admin-duty-calendar";
-import { and, desc, eq, ilike, ne, or } from "drizzle-orm";
+import { and, desc, eq, ilike, like, ne, or } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "sin1";
@@ -52,6 +52,8 @@ export interface AdminDutyCalendarDayRecord {
   dutyDate: string;
   dutyEntryId: number | null;
   approvedAttendanceId: number | null;
+  offDayRecordId: number | null;
+  isOffDay: boolean;
   shiftCode: string;
   scheduledTiming: string;
   dutyInTime: string;
@@ -151,7 +153,9 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const [[emp], monthApproved, allEntries] = await Promise.all([
+    const prefix = `${year}-${String(month).padStart(2, "0")}-`;
+
+    const [[emp], monthApproved, allEntries, monthOffDays] = await Promise.all([
       db
         .select({
           id: employees.id,
@@ -178,6 +182,15 @@ export async function GET(req: NextRequest) {
         .from(dutyEntries)
         .where(eq(dutyEntries.spNumber, spParam))
         .orderBy(desc(dutyEntries.id)),
+      db
+        .select()
+        .from(offDayRecords)
+        .where(
+          and(
+            eq(offDayRecords.spNumber, spParam),
+            like(offDayRecords.offDate, `${prefix}%`)
+          )
+        ),
     ]);
 
     if (!emp) {
@@ -187,8 +200,8 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const prefix = `${year}-${String(month).padStart(2, "0")}-`;
     const monthEntries = allEntries.filter((e) => e.dutyDate.startsWith(prefix));
+    const offDayByDate = new Map(monthOffDays.map((o) => [o.offDate, o]));
 
     const byDate = new Map<string, AdminDutyCalendarDayRecord>();
 
@@ -216,32 +229,40 @@ export async function GET(req: NextRequest) {
             })()
           : a.dutyDate);
 
+      const matchedOffDay = offDayByDate.get(a.dutyDate) || null;
+      const isOff =
+        code === "OFF" || a.attendanceStatus === "OFF" || Boolean(matchedOffDay && !isWork);
+
       byDate.set(a.dutyDate, {
         dutyDate: a.dutyDate,
         dutyEntryId: a.dutyEntryId ?? null,
         approvedAttendanceId: a.id,
-        shiftCode: code,
-        scheduledTiming: a.scheduledTiming,
-        dutyInTime: missingIn ? "" : a.dutyInTime,
-        actualPunchInTime: a.actualPunchInAt
-          ? new Intl.DateTimeFormat("en-US", {
-              hour: "2-digit",
-              minute: "2-digit",
-              hour12: true,
-              timeZone: "Asia/Kolkata",
-            }).format(a.actualPunchInAt)
-          : null,
-        punchInTime24: in24,
-        dutyOutTime: missingOut ? "PENDING" : a.dutyOutTime,
-        punchOutTime24: out24,
+        offDayRecordId: isOff ? (matchedOffDay?.id ?? null) : null,
+        isOffDay: isOff,
+        shiftCode: isOff ? "OFF" : code,
+        scheduledTiming: isOff ? "OFF DAY" : a.scheduledTiming,
+        dutyInTime: isOff ? "----" : missingIn ? "" : a.dutyInTime,
+        actualPunchInTime: isOff
+          ? null
+          : a.actualPunchInAt
+            ? new Intl.DateTimeFormat("en-US", {
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: true,
+                timeZone: "Asia/Kolkata",
+              }).format(a.actualPunchInAt)
+            : null,
+        punchInTime24: isOff ? "" : in24,
+        dutyOutTime: isOff ? "----" : missingOut ? "PENDING" : a.dutyOutTime,
+        punchOutTime24: isOff ? "" : out24,
         punchOutDate: outDate,
-        isOvernightOut: !missingOut && outDate !== a.dutyDate,
-        isAutoPunchOut: Boolean(a.isAutoPunchOut) && !missingOut,
-        isMissingIn: missingIn,
-        isMissingOut: missingOut,
-        attendanceStatus: a.attendanceStatus,
+        isOvernightOut: !isOff && !missingOut && outDate !== a.dutyDate,
+        isAutoPunchOut: !isOff && Boolean(a.isAutoPunchOut) && !missingOut,
+        isMissingIn: !isOff && missingIn,
+        isMissingOut: !isOff && missingOut,
+        attendanceStatus: isOff ? "OFF" : a.attendanceStatus,
         approvalStatus: "APPROVED",
-        remarks: null,
+        remarks: isOff ? (matchedOffDay?.reason ?? null) : null,
       });
     }
 
@@ -288,6 +309,8 @@ export async function GET(req: NextRequest) {
         dutyDate: e.dutyDate,
         dutyEntryId: e.id,
         approvedAttendanceId: null,
+        offDayRecordId: code === "OFF" ? (offDayByDate.get(e.dutyDate)?.id ?? null) : null,
+        isOffDay: code === "OFF",
         shiftCode: code,
         scheduledTiming: e.scheduledTiming,
         dutyInTime: missingIn ? "" : e.dutyInTime || "",
@@ -318,6 +341,33 @@ export async function GET(req: NextRequest) {
         approvalStatus:
           e.approvalStatus === "APPROVED" ? "APPROVED" : "PENDING",
         remarks: e.remarks || null,
+      });
+    }
+
+    // Ensure any Off Day stored in `off_day_records` is always visible on the calendar
+    for (const o of monthOffDays) {
+      if (byDate.has(o.offDate)) continue;
+      byDate.set(o.offDate, {
+        dutyDate: o.offDate,
+        dutyEntryId: null,
+        approvedAttendanceId: null,
+        offDayRecordId: o.id,
+        isOffDay: true,
+        shiftCode: "OFF",
+        scheduledTiming: "OFF DAY",
+        dutyInTime: "----",
+        actualPunchInTime: null,
+        punchInTime24: "",
+        dutyOutTime: "----",
+        punchOutTime24: "",
+        punchOutDate: o.offDate,
+        isOvernightOut: false,
+        isAutoPunchOut: false,
+        isMissingIn: false,
+        isMissingOut: false,
+        attendanceStatus: "OFF",
+        approvalStatus: "APPROVED",
+        remarks: o.reason || null,
       });
     }
 
@@ -439,58 +489,76 @@ export async function POST(req: NextRequest) {
       const confirmOverwrite = Boolean(body.confirmOverwrite);
       const isDateMoved = originalDutyDate !== prepared.dutyDate;
 
-      // Locate existing record(s) for originalDutyDate
-      const [existingEntryRows, existingApprovedRows] = await Promise.all([
-        dutyEntryIdParam
-          ? db
-              .select()
-              .from(dutyEntries)
-              .where(
-                and(
-                  eq(dutyEntries.id, dutyEntryIdParam),
-                  eq(dutyEntries.spNumber, spNumber)
+      // Locate existing record(s) for originalDutyDate (including existing Off Days)
+      const [existingEntryRows, existingApprovedRows, existingOffDayRows] =
+        await Promise.all([
+          dutyEntryIdParam
+            ? db
+                .select()
+                .from(dutyEntries)
+                .where(
+                  and(
+                    eq(dutyEntries.id, dutyEntryIdParam),
+                    eq(dutyEntries.spNumber, spNumber)
+                  )
                 )
+            : db
+                .select()
+                .from(dutyEntries)
+                .where(
+                  and(
+                    eq(dutyEntries.spNumber, spNumber),
+                    eq(dutyEntries.dutyDate, originalDutyDate),
+                    ne(dutyEntries.approvalStatus, "REJECTED")
+                  )
+                )
+                .orderBy(desc(dutyEntries.id)),
+          approvedAttendanceIdParam
+            ? db
+                .select()
+                .from(approvedAttendance)
+                .where(
+                  and(
+                    eq(approvedAttendance.id, approvedAttendanceIdParam),
+                    eq(approvedAttendance.spNumber, spNumber)
+                  )
+                )
+            : db
+                .select()
+                .from(approvedAttendance)
+                .where(
+                  and(
+                    eq(approvedAttendance.spNumber, spNumber),
+                    eq(approvedAttendance.dutyDate, originalDutyDate)
+                  )
+                ),
+          db
+            .select()
+            .from(offDayRecords)
+            .where(
+              and(
+                eq(offDayRecords.spNumber, spNumber),
+                eq(offDayRecords.offDate, originalDutyDate)
               )
-          : db
-              .select()
-              .from(dutyEntries)
-              .where(
-                and(
-                  eq(dutyEntries.spNumber, spNumber),
-                  eq(dutyEntries.dutyDate, originalDutyDate),
-                  ne(dutyEntries.approvalStatus, "REJECTED")
-                )
-              )
-              .orderBy(desc(dutyEntries.id)),
-        approvedAttendanceIdParam
-          ? db
-              .select()
-              .from(approvedAttendance)
-              .where(
-                and(
-                  eq(approvedAttendance.id, approvedAttendanceIdParam),
-                  eq(approvedAttendance.spNumber, spNumber)
-                )
-              )
-          : db
-              .select()
-              .from(approvedAttendance)
-              .where(
-                and(
-                  eq(approvedAttendance.spNumber, spNumber),
-                  eq(approvedAttendance.dutyDate, originalDutyDate)
-                )
-              ),
-      ]);
+            ),
+        ]);
 
       const existingEntry = existingEntryRows[0] || null;
       const existingApproved = existingApprovedRows[0] || null;
-      const hasExisting = Boolean(existingEntry || existingApproved);
+      const existingOffDay = existingOffDayRows[0] || null;
+      const isExistingOffDay = Boolean(
+        existingOffDay ||
+          existingApproved?.shiftCode?.toUpperCase() === "OFF" ||
+          existingApproved?.attendanceStatus === "OFF"
+      );
+      const hasExisting = Boolean(
+        existingEntry || existingApproved || existingOffDay
+      );
 
       // Duplicate protection: if adding new OR moving to a different date,
-      // check that target dutyDate does not already have a separate active record.
+      // check that target dutyDate does not already have a separate active record or Off Day.
       if (!hasExisting || isDateMoved) {
-        const [targetEntries, targetApproved] = await Promise.all([
+        const [targetEntries, targetApproved, targetOffDays] = await Promise.all([
           db
             .select()
             .from(dutyEntries)
@@ -510,6 +578,15 @@ export async function POST(req: NextRequest) {
                 eq(approvedAttendance.dutyDate, prepared.dutyDate)
               )
             ),
+          db
+            .select()
+            .from(offDayRecords)
+            .where(
+              and(
+                eq(offDayRecords.spNumber, spNumber),
+                eq(offDayRecords.offDate, prepared.dutyDate)
+              )
+            ),
         ]);
 
         const conflictingEntry = targetEntries.find(
@@ -518,53 +595,72 @@ export async function POST(req: NextRequest) {
         const conflictingApproved = targetApproved.find(
           (a) => !existingApproved || a.id !== existingApproved.id
         );
+        const conflictingOffDay = targetOffDays.find(
+          (o) => !existingOffDay || o.id !== existingOffDay.id
+        );
 
-        if (conflictingEntry || conflictingApproved) {
+        if (conflictingEntry || conflictingApproved || conflictingOffDay) {
           return NextResponse.json(
             {
-              error: `A duty record already exists for ${emp.fullName} (${spNumber}) on ${prepared.dutyDate}. Open that date directly to modify or remove it instead of creating a duplicate.`,
+              error: `A duty or Off Day record already exists for ${emp.fullName} (${spNumber}) on ${prepared.dutyDate}. Open that date directly to modify or remove it instead of creating a duplicate.`,
             },
             { status: 409 }
           );
         }
       }
 
-      // Never silently overwrite an existing punch record without explicit confirmation
+      // Never silently overwrite an existing punch or Off Day record without explicit confirmation
       if (hasExisting && !confirmOverwrite) {
         return NextResponse.json(
           {
-            error:
-              "Confirmation required before modifying an existing duty punch record.",
+            error: isExistingOffDay
+              ? "Confirmation required before converting an existing Off Day to a working duty shift."
+              : "Confirmation required before modifying an existing duty punch record.",
             requiresConfirmation: true,
             existing: {
-              dutyDate: existingEntry?.dutyDate || existingApproved?.dutyDate,
-              shiftCode:
-                existingEntry?.shiftCode || existingApproved?.shiftCode,
-              dutyInTime:
-                existingEntry?.dutyInTime || existingApproved?.dutyInTime || null,
-              dutyOutTime:
-                existingEntry?.dutyOutTime ||
-                existingApproved?.dutyOutTime ||
-                null,
-              approvalStatus: existingApproved
-                ? "APPROVED"
-                : existingEntry?.approvalStatus || "PENDING",
+              dutyDate:
+                existingEntry?.dutyDate ||
+                existingApproved?.dutyDate ||
+                existingOffDay?.offDate,
+              shiftCode: isExistingOffDay
+                ? "OFF"
+                : existingEntry?.shiftCode || existingApproved?.shiftCode,
+              dutyInTime: isExistingOffDay
+                ? null
+                : existingEntry?.dutyInTime ||
+                  existingApproved?.dutyInTime ||
+                  null,
+              dutyOutTime: isExistingOffDay
+                ? null
+                : existingEntry?.dutyOutTime ||
+                  existingApproved?.dutyOutTime ||
+                  null,
+              approvalStatus: isExistingOffDay
+                ? "OFF_DAY"
+                : existingApproved
+                  ? "APPROVED"
+                  : existingEntry?.approvalStatus || "PENDING",
             },
           },
           { status: 409 }
         );
       }
 
+      // CRITICAL: If converting an existing OFF DAY to a working shift (A/B/C/G),
+      // treat prior Present approval status as NONE so the new work shift enters
+      // the normal PENDING approval workflow (never auto-approve Present duty!).
       const existingStatus: "APPROVED" | "PENDING" | "REJECTED" | "NONE" =
-        existingApproved
-          ? "APPROVED"
-          : existingEntry?.approvalStatus === "APPROVED"
+        isExistingOffDay
+          ? "NONE"
+          : existingApproved
             ? "APPROVED"
-            : existingEntry?.approvalStatus === "PENDING"
-              ? "PENDING"
-              : existingEntry?.approvalStatus === "REJECTED"
-                ? "REJECTED"
-                : "NONE";
+            : existingEntry?.approvalStatus === "APPROVED"
+              ? "APPROVED"
+              : existingEntry?.approvalStatus === "PENDING"
+                ? "PENDING"
+                : existingEntry?.approvalStatus === "REJECTED"
+                  ? "REJECTED"
+                  : "NONE";
 
       // CRITICAL: Preserve approval workflow — never auto-approve PENDING entries!
       const { nextApprovalStatus, syncApprovedAttendance } =
@@ -572,6 +668,14 @@ export async function POST(req: NextRequest) {
 
       const beforeSnapshot = hasExisting
         ? {
+            offDayRecord: existingOffDay
+              ? {
+                  id: existingOffDay.id,
+                  offDate: existingOffDay.offDate,
+                  reason: existingOffDay.reason,
+                  assignedBy: existingOffDay.assignedBy,
+                }
+              : null,
             dutyEntry: existingEntry
               ? {
                   id: existingEntry.id,
@@ -670,9 +774,41 @@ export async function POST(req: NextRequest) {
           finalDutyEntryId = inserted.id;
         }
 
-        let finalApprovedId = existingApproved?.id ?? null;
+        let finalApprovedId = isExistingOffDay ? null : (existingApproved?.id ?? null);
 
-        // ONLY update approved_attendance when the record was ALREADY APPROVED
+        // If converting an existing OFF DAY back to a working shift, remove the
+        // Off Day rows so the date transitions cleanly to PENDING work duty.
+        if (isExistingOffDay) {
+          await tx
+            .delete(offDayRecords)
+            .where(
+              and(
+                eq(offDayRecords.spNumber, emp.spNumber),
+                eq(offDayRecords.offDate, originalDutyDate)
+              )
+            );
+          if (prepared.dutyDate !== originalDutyDate) {
+            await tx
+              .delete(offDayRecords)
+              .where(
+                and(
+                  eq(offDayRecords.spNumber, emp.spNumber),
+                  eq(offDayRecords.offDate, prepared.dutyDate)
+                )
+              );
+          }
+          if (
+            existingApproved &&
+            (existingApproved.shiftCode.toUpperCase() === "OFF" ||
+              existingApproved.attendanceStatus === "OFF")
+          ) {
+            await tx
+              .delete(approvedAttendance)
+              .where(eq(approvedAttendance.id, existingApproved.id));
+          }
+        }
+
+        // ONLY update approved_attendance when the record was ALREADY APPROVED Present duty
         if (syncApprovedAttendance) {
           const approvedInDisplay = prepared.effectiveDutyInTime || "MISSING";
           const approvedOutDisplay = prepared.dutyOutTime || "PENDING";
@@ -853,7 +989,7 @@ export async function POST(req: NextRequest) {
           ? Number(body.approvedAttendanceId)
           : null;
 
-      const [matchedEntries, matchedApproved] = await Promise.all([
+      const [matchedEntries, matchedApproved, matchedOffDays] = await Promise.all([
         dutyEntryIdParam
           ? db
               .select()
@@ -893,9 +1029,22 @@ export async function POST(req: NextRequest) {
                   eq(approvedAttendance.dutyDate, dutyDate)
                 )
               ),
+        db
+          .select()
+          .from(offDayRecords)
+          .where(
+            and(
+              eq(offDayRecords.spNumber, spNumber),
+              eq(offDayRecords.offDate, dutyDate)
+            )
+          ),
       ]);
 
-      if (matchedEntries.length === 0 && matchedApproved.length === 0) {
+      if (
+        matchedEntries.length === 0 &&
+        matchedApproved.length === 0 &&
+        matchedOffDays.length === 0
+      ) {
         return NextResponse.json(
           { error: `No duty punch record found for ${spNumber} on ${dutyDate}.` },
           { status: 404 }
@@ -919,6 +1068,12 @@ export async function POST(req: NextRequest) {
           dutyOutTime: a.dutyOutTime,
           attendanceStatus: a.attendanceStatus,
         })),
+        offDayRecords: matchedOffDays.map((o) => ({
+          id: o.id,
+          offDate: o.offDate,
+          reason: o.reason,
+          assignedBy: o.assignedBy,
+        })),
       };
 
       await db.transaction(async (tx) => {
@@ -929,6 +1084,9 @@ export async function POST(req: NextRequest) {
           await tx
             .delete(approvedAttendance)
             .where(eq(approvedAttendance.id, a.id));
+        }
+        for (const o of matchedOffDays) {
+          await tx.delete(offDayRecords).where(eq(offDayRecords.id, o.id));
         }
 
         await tx.insert(approvalHistory).values({
@@ -962,6 +1120,386 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         message: `Removed duty punch record for ${emp.fullName} (${emp.spNumber}) on ${dutyDate}.`,
+      });
+    }
+
+    // =========================================================================
+    // ACTION 3: ADD OFF DAY (REUSES EXISTING `off_day_records` + `approved_attendance` OFF)
+    // =========================================================================
+    if (action === "SAVE_OFF_DAY") {
+      const dutyDate = String(body.dutyDate || "").trim();
+      if (!isValidCalendarDate(dutyDate)) {
+        return NextResponse.json(
+          { error: "Valid dutyDate (YYYY-MM-DD) is required for Off Day." },
+          { status: 400 }
+        );
+      }
+
+      const confirmOverwrite = Boolean(body.confirmOverwrite);
+      const remarks =
+        String(body.remarks || "").trim().slice(0, 300) ||
+        `Admin Marked Off Day (${adminUsername})`;
+
+      const [existingOffDays, existingApprovedRows, existingEntryRows] =
+        await Promise.all([
+          db
+            .select()
+            .from(offDayRecords)
+            .where(
+              and(
+                eq(offDayRecords.spNumber, spNumber),
+                eq(offDayRecords.offDate, dutyDate)
+              )
+            ),
+          db
+            .select()
+            .from(approvedAttendance)
+            .where(
+              and(
+                eq(approvedAttendance.spNumber, spNumber),
+                eq(approvedAttendance.dutyDate, dutyDate)
+              )
+            ),
+          db
+            .select()
+            .from(dutyEntries)
+            .where(
+              and(
+                eq(dutyEntries.spNumber, spNumber),
+                eq(dutyEntries.dutyDate, dutyDate),
+                ne(dutyEntries.approvalStatus, "REJECTED")
+              )
+            ),
+        ]);
+
+      const existingOff = existingOffDays[0] || null;
+      const existingApproved = existingApprovedRows[0] || null;
+      const alreadyOff =
+        Boolean(existingOff) ||
+        existingApproved?.shiftCode?.toUpperCase() === "OFF" ||
+        existingApproved?.attendanceStatus === "OFF";
+
+      // Strict duplicate Off Day prevention
+      if (alreadyOff) {
+        return NextResponse.json(
+          {
+            code: "ALREADY_OFF_DAY",
+            error: `Off Day is already recorded for ${emp.fullName} (${emp.spNumber}) on ${dutyDate}.`,
+          },
+          { status: 409 }
+        );
+      }
+
+      const hasApprovedAttendance = Boolean(
+        existingApproved &&
+          existingApproved.shiftCode.toUpperCase() !== "OFF" &&
+          existingApproved.attendanceStatus !== "OFF"
+      );
+      const hasWorkingEntry = existingEntryRows.length > 0;
+
+      // Never replace approved or pending working attendance without explicit confirmation
+      if ((hasApprovedAttendance || hasWorkingEntry) && !confirmOverwrite) {
+        return NextResponse.json(
+          {
+            error: hasApprovedAttendance
+              ? `An APPROVED attendance record (Shift ${existingApproved?.shiftCode}) exists for ${emp.fullName} (${emp.spNumber}) on ${dutyDate}. Explicit confirmation is required to replace it with an Off Day.`
+              : `A pending duty entry exists for ${emp.fullName} (${emp.spNumber}) on ${dutyDate}. Explicit confirmation is required to replace it with an Off Day.`,
+            requiresConfirmation: true,
+            hasApprovedAttendance,
+            existing: {
+              dutyDate,
+              shiftCode:
+                existingApproved?.shiftCode ||
+                existingEntryRows[0]?.shiftCode ||
+                null,
+              approvalStatus: hasApprovedAttendance ? "APPROVED" : "PENDING",
+            },
+          },
+          { status: 409 }
+        );
+      }
+
+      const [targetY, targetM] = dutyDate.split("-").map(Number);
+      const targetDow = getDayOfWeekFromDateStr(dutyDate);
+
+      const beforeSnapshot = {
+        approvedAttendance: existingApproved
+          ? {
+              id: existingApproved.id,
+              dutyDate: existingApproved.dutyDate,
+              shiftCode: existingApproved.shiftCode,
+              dutyInTime: existingApproved.dutyInTime,
+              dutyOutTime: existingApproved.dutyOutTime,
+              attendanceStatus: existingApproved.attendanceStatus,
+            }
+          : null,
+        dutyEntries: existingEntryRows.map((e) => ({
+          id: e.id,
+          dutyDate: e.dutyDate,
+          shiftCode: e.shiftCode,
+          dutyInTime: e.dutyInTime,
+          dutyOutTime: e.dutyOutTime,
+          approvalStatus: e.approvalStatus,
+        })),
+      };
+
+      // Reuse exact Off Day storage model: `off_day_records` + `approved_attendance` (`OFF`).
+      // Deliberately creates NO `duty_entries` row -> zero duty hours, zero pending punch-out,
+      // zero salary/attendance count impact, overrides automatic Leave.
+      await db.transaction(async (tx) => {
+        for (const e of existingEntryRows) {
+          await tx.delete(dutyEntries).where(eq(dutyEntries.id, e.id));
+        }
+
+        await tx
+          .delete(leaveRecords)
+          .where(
+            and(
+              eq(leaveRecords.spNumber, emp.spNumber),
+              eq(leaveRecords.leaveDate, dutyDate)
+            )
+          );
+
+        await tx
+          .insert(offDayRecords)
+          .values({
+            spNumber: emp.spNumber,
+            employeeId: emp.id,
+            offDate: dutyDate,
+            reason: remarks,
+            assignedBy: adminUsername,
+          })
+          .onConflictDoNothing();
+
+        await tx
+          .insert(approvedAttendance)
+          .values({
+            dutyEntryId: null,
+            spNumber: emp.spNumber,
+            employeeId: emp.id,
+            employeeName: emp.fullName,
+            dutyDate,
+            year: targetY,
+            month: targetM,
+            dayOfWeek: targetDow,
+            shiftCode: "OFF",
+            scheduledTiming: "----",
+            dutyInTime: "----",
+            dutyOutTime: "----",
+            actualPunchInAt: null,
+            attendanceStartAt: null,
+            actualPunchOutAt: null,
+            isOvernightShift: false,
+            isAutoPunchOut: false,
+            attendanceStatus: "OFF",
+            approvedBy: adminUsername,
+            approvedAt: nowIst.isoIst,
+          })
+          .onConflictDoUpdate({
+            target: [approvedAttendance.spNumber, approvedAttendance.dutyDate],
+            set: {
+              dutyEntryId: null,
+              year: targetY,
+              month: targetM,
+              dayOfWeek: targetDow,
+              shiftCode: "OFF",
+              scheduledTiming: "----",
+              dutyInTime: "----",
+              dutyOutTime: "----",
+              actualPunchInAt: null,
+              attendanceStartAt: null,
+              actualPunchOutAt: null,
+              isOvernightShift: false,
+              isAutoPunchOut: false,
+              attendanceStatus: "OFF",
+              approvedBy: adminUsername,
+              approvedAt: nowIst.isoIst,
+              updatedAt: new Date(),
+            },
+          });
+
+        await tx.insert(approvalHistory).values({
+          dutyEntryId: null,
+          spNumber: emp.spNumber,
+          employeeName: emp.fullName,
+          dutyDate,
+          action: "CORRECTED",
+          adminUsername,
+          actionTimestamp: nowIst.isoIst,
+          details: `${
+            hasApprovedAttendance
+              ? "Replaced approved attendance with OFF DAY"
+              : hasWorkingEntry
+                ? "Replaced pending duty entry with OFF DAY"
+                : "Marked OFF DAY"
+          } on ${dutyDate}. Reason: ${remarks}`,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "ADMIN_OFF_DAY_ADDED",
+          targetEntity: "off_day_records",
+          targetIdentifier: `${emp.spNumber}:${dutyDate}`,
+          beforeSnapshot:
+            hasApprovedAttendance || hasWorkingEntry
+              ? JSON.stringify(beforeSnapshot)
+              : null,
+          afterSnapshot: JSON.stringify({
+            spNumber: emp.spNumber,
+            employeeName: emp.fullName,
+            offDate: dutyDate,
+            shiftCode: "OFF",
+            attendanceStatus: "OFF",
+            replacedApprovedAttendance: hasApprovedAttendance,
+            remarks,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        isOffDay: true,
+        dutyDate,
+        message: `Marked OFF DAY for ${emp.fullName} (${emp.spNumber}) on ${dutyDate}.`,
+      });
+    }
+
+    // =========================================================================
+    // ACTION 4: REMOVE OFF DAY (WITH CONFIRMATION + AUDIT LOG)
+    // =========================================================================
+    if (action === "REMOVE_OFF_DAY") {
+      const dutyDate = String(body.dutyDate || "").trim();
+      if (!isValidCalendarDate(dutyDate)) {
+        return NextResponse.json(
+          { error: "Valid dutyDate (YYYY-MM-DD) is required." },
+          { status: 400 }
+        );
+      }
+
+      if (!body.confirmDelete) {
+        return NextResponse.json(
+          {
+            error:
+              "Explicit confirmation is required before removing an Off Day record.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const reason =
+        String(body.reason || "").trim().slice(0, 300) ||
+        `Removed Off Day by Admin (${adminUsername})`;
+
+      const [matchedOffDays, matchedOffApproved, matchedOffEntries] =
+        await Promise.all([
+          db
+            .select()
+            .from(offDayRecords)
+            .where(
+              and(
+                eq(offDayRecords.spNumber, spNumber),
+                eq(offDayRecords.offDate, dutyDate)
+              )
+            ),
+          db
+            .select()
+            .from(approvedAttendance)
+            .where(
+              and(
+                eq(approvedAttendance.spNumber, spNumber),
+                eq(approvedAttendance.dutyDate, dutyDate),
+                or(
+                  eq(approvedAttendance.shiftCode, "OFF"),
+                  eq(approvedAttendance.attendanceStatus, "OFF")
+                )
+              )
+            ),
+          db
+            .select()
+            .from(dutyEntries)
+            .where(
+              and(
+                eq(dutyEntries.spNumber, spNumber),
+                eq(dutyEntries.dutyDate, dutyDate),
+                eq(dutyEntries.shiftCode, "OFF")
+              )
+            ),
+        ]);
+
+      if (
+        matchedOffDays.length === 0 &&
+        matchedOffApproved.length === 0 &&
+        matchedOffEntries.length === 0
+      ) {
+        return NextResponse.json(
+          { error: `No Off Day record found for ${spNumber} on ${dutyDate}.` },
+          { status: 404 }
+        );
+      }
+
+      const beforeSnapshot = {
+        offDayRecords: matchedOffDays.map((o) => ({
+          id: o.id,
+          offDate: o.offDate,
+          reason: o.reason,
+          assignedBy: o.assignedBy,
+        })),
+        approvedAttendance: matchedOffApproved.map((a) => ({
+          id: a.id,
+          dutyDate: a.dutyDate,
+          shiftCode: a.shiftCode,
+          attendanceStatus: a.attendanceStatus,
+        })),
+      };
+
+      await db.transaction(async (tx) => {
+        for (const o of matchedOffDays) {
+          await tx.delete(offDayRecords).where(eq(offDayRecords.id, o.id));
+        }
+        for (const a of matchedOffApproved) {
+          await tx
+            .delete(approvedAttendance)
+            .where(eq(approvedAttendance.id, a.id));
+        }
+        for (const e of matchedOffEntries) {
+          await tx.delete(dutyEntries).where(eq(dutyEntries.id, e.id));
+        }
+
+        await tx.insert(approvalHistory).values({
+          dutyEntryId: null,
+          spNumber: emp.spNumber,
+          employeeName: emp.fullName,
+          dutyDate,
+          action: "CORRECTED",
+          adminUsername,
+          actionTimestamp: nowIst.isoIst,
+          details: `Removed OFF DAY on ${dutyDate}. Reason: ${reason}`,
+        });
+
+        await tx.insert(auditLogs).values({
+          actorRole: "ADMIN",
+          actorIdentifier: adminUsername,
+          actionType: "ADMIN_OFF_DAY_REMOVED",
+          targetEntity: "off_day_records",
+          targetIdentifier: `${emp.spNumber}:${dutyDate}`,
+          beforeSnapshot: JSON.stringify(beforeSnapshot),
+          afterSnapshot: JSON.stringify({
+            removed: true,
+            spNumber: emp.spNumber,
+            offDate: dutyDate,
+            reason,
+          }),
+          timestampIst: nowIst.isoIst,
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        removedOffDay: true,
+        dutyDate,
+        message: `Removed OFF DAY for ${emp.fullName} (${emp.spNumber}) on ${dutyDate}.`,
       });
     }
 
