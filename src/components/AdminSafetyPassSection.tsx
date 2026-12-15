@@ -47,6 +47,7 @@ type FilterMode =
   | "EXPIRED"
   | "ABOUT_TO_EXPIRE"
   | "VALID"
+  | "UNVERIFIED_EXPIRY"
   | "NOT_ISSUED";
 
 interface IndividualValidationResponse {
@@ -495,9 +496,9 @@ export default function AdminSafetyPassSection({
       if (filterMode === "EXPIRED" && e.status !== "EXPIRED") return false;
       if (filterMode === "ABOUT_TO_EXPIRE" && e.status !== "ABOUT_TO_EXPIRE")
         return false;
+      if (filterMode === "VALID" && e.status !== "VALID") return false;
       if (
-        filterMode === "VALID" &&
-        e.status !== "VALID" &&
+        filterMode === "UNVERIFIED_EXPIRY" &&
         e.status !== "UNVERIFIED_EXPIRY"
       )
         return false;
@@ -1002,8 +1003,16 @@ export default function AdminSafetyPassSection({
                 },
                 {
                   id: "VALID",
-                  label: `Valid (${summary.validCount + summary.unverifiedExpiryCount})`,
+                  label: `Valid (${summary.validCount})`,
                 },
+                ...(summary.unverifiedExpiryCount > 0
+                  ? [
+                      {
+                        id: "UNVERIFIED_EXPIRY" as FilterMode,
+                        label: `Requires Validation (${summary.unverifiedExpiryCount})`,
+                      },
+                    ]
+                  : []),
                 {
                   id: "NOT_ISSUED",
                   label: `Not Issued (${summary.notIssuedCount})`,
