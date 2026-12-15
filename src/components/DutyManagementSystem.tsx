@@ -2736,28 +2736,28 @@ export default function DutyManagementSystem() {
                       <h2 className="text-sm sm:text-lg font-black tracking-tight truncate leading-tight">
                         {portalData.employee.fullName}
                       </h2>
-                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] sm:text-xs">
-                        <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-cyan-700 dark:text-cyan-300 font-mono font-bold">
+                      <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 text-[10px] sm:text-xs">
+                        <span className="px-1.5 sm:px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-cyan-700 dark:text-cyan-300 font-mono font-bold">
                           {portalData.employee.spNumber}
                         </span>
                         <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-extrabold border ${
+                          className={`inline-flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-0.5 rounded-full font-extrabold border ${
                             !portalData.employee.skillMatrix ||
                             portalData.employee.skillMatrix === "UNVERIFIED"
                               ? "bg-amber-500/18 border-amber-400/50 text-amber-800 dark:text-amber-200"
                               : "bg-violet-500/15 border-violet-400/35 text-violet-700 dark:text-violet-300"
                           }`}
                         >
-                          <Award className="w-2.5 h-2.5" />
+                          <Award className="w-2.5 h-2.5 shrink-0" />
                           {portalData.employee.skillMatrix || "UNVERIFIED"}
                         </span>
                         <button
                           type="button"
                           data-testid="profile-details-btn"
                           onClick={() => void handleOpenProfileDetails()}
-                          className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-0.5 rounded-full lg-btn lg-btn-electric text-[9.5px] sm:text-[11px] font-extrabold tracking-wide cursor-pointer whitespace-nowrap"
+                          className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-0.5 rounded-full lg-btn lg-btn-electric text-[9px] sm:text-[10.5px] font-extrabold tracking-tight sm:tracking-wide cursor-pointer whitespace-nowrap"
                         >
-                          <UserCheck className="w-2.5 h-2.5 sm:w-3 sm:h-3 shrink-0" />
+                          <UserCheck className="hidden sm:inline-block w-3 h-3 shrink-0" />
                           <span>PROFILE DETAILS</span>
                         </button>
                       </div>

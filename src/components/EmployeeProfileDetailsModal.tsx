@@ -112,16 +112,16 @@ export default function EmployeeProfileDetailsModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="lg-modal-enter w-full max-w-xl glass-card lg-holographic-rim rounded-[2rem] overflow-hidden flex flex-col max-h-[92dvh]"
+        className="lg-modal-enter w-full max-w-xl glass-card bg-white/95 dark:bg-[#0b132b]/95 backdrop-blur-2xl lg-holographic-rim rounded-[2rem] overflow-hidden flex flex-col max-h-[92dvh]"
       >
         {/* Top Header */}
-        <div className="px-4 sm:px-6 py-4 bg-gradient-to-r from-[#060d1f] via-[#15285c] to-[#0d3b5c] text-white flex items-center justify-between gap-2 border-b border-white/15">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-cyan-500/20 border border-cyan-300/45 flex items-center justify-center shrink-0">
-              <UserCheck className="w-5 h-5 text-cyan-300 lg-icon-glow" />
+        <div className="px-4 sm:px-6 py-3.5 sm:py-4 bg-gradient-to-r from-[#060d1f] via-[#15285c] to-[#0d3b5c] text-white flex items-center justify-between gap-2 border-b border-white/15">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl bg-cyan-500/20 border border-cyan-300/45 flex items-center justify-center shrink-0">
+              <UserCheck className="w-4 h-4 sm:w-5 sm:h-5 text-cyan-300 lg-icon-glow" />
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm sm:text-base font-black tracking-wide truncate">
+              <h3 className="text-[13px] sm:text-base font-black tracking-tight sm:tracking-wide whitespace-nowrap">
                 EMPLOYEE PROFILE DETAILS
               </h3>
               <p className="text-[11px] text-cyan-200 font-mono truncate">
