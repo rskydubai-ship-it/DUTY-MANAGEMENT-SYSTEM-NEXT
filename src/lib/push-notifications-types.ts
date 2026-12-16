@@ -8,20 +8,25 @@ export type PushNotificationEventType =
   | "REGISTRATION_APPROVAL"
   | "LEAVE_APPROVAL"
   | "ATTENDANCE_CORRECTION"
-  | "TEST_NOTIFICATION";
+  | "TEST_NOTIFICATION"
+  | "SAFETY_PASS_EXPIRED";
 
 export type PushTargetSubSection =
   | "DUTY"
   | "REGISTRATION"
   | "LEAVE"
-  | "CORRECTION";
+  | "CORRECTION"
+  | "SAFETY_PASS_EXPIRED";
+
+export type PushTargetTab = "APPROVALS" | "SAFETY_PASS";
 
 export interface PushDeepLinkPayload {
   eventKey: string;
   eventType: PushNotificationEventType;
   approvalRequestId: string;
-  targetTab: "APPROVALS";
+  targetTab: PushTargetTab;
   targetSubSection: PushTargetSubSection;
+  spNumber?: string;
   title?: string;
   body?: string;
 }
@@ -128,6 +133,7 @@ export function parsePushDeepLinkData(
     "LEAVE_APPROVAL",
     "ATTENDANCE_CORRECTION",
     "TEST_NOTIFICATION",
+    "SAFETY_PASS_EXPIRED",
   ];
   const eventType = validTypes.includes(eventTypeRaw as PushNotificationEventType)
     ? (eventTypeRaw as PushNotificationEventType)
@@ -139,26 +145,37 @@ export function parsePushDeepLinkData(
     "REGISTRATION",
     "LEAVE",
     "CORRECTION",
+    "SAFETY_PASS_EXPIRED",
   ];
   const targetSubSection = validSubs.includes(subRaw as PushTargetSubSection)
     ? (subRaw as PushTargetSubSection)
-    : eventType === "REGISTRATION_APPROVAL"
-      ? "REGISTRATION"
-      : "DUTY";
+    : eventType === "SAFETY_PASS_EXPIRED"
+      ? "SAFETY_PASS_EXPIRED"
+      : eventType === "REGISTRATION_APPROVAL"
+        ? "REGISTRATION"
+        : "DUTY";
+
+  const tabRaw = String(raw.targetTab || "").trim().toUpperCase();
+  const targetTab: PushTargetTab =
+    tabRaw === "SAFETY_PASS" || eventType === "SAFETY_PASS_EXPIRED"
+      ? "SAFETY_PASS"
+      : "APPROVALS";
 
   const approvalRequestId = String(raw.approvalRequestId || "").trim();
   const eventKey = String(raw.eventKey || "").trim();
+  const spNumber = String(raw.spNumber || "").trim().toUpperCase() || undefined;
 
-  if (!approvalRequestId && !eventKey) {
+  if (!approvalRequestId && !eventKey && !spNumber) {
     return null;
   }
 
   return {
-    eventKey: eventKey || `notif:${approvalRequestId}`,
+    eventKey: eventKey || `notif:${approvalRequestId || spNumber}`,
     eventType,
-    approvalRequestId,
-    targetTab: "APPROVALS",
+    approvalRequestId: approvalRequestId || spNumber || "",
+    targetTab,
     targetSubSection,
+    spNumber,
     title: typeof raw.title === "string" ? raw.title : undefined,
     body: typeof raw.body === "string" ? raw.body : undefined,
   };

@@ -4,8 +4,10 @@ import { auditLogs, employees, safetyPasses } from "@/db/schema";
 import { getNowIST, SESSION_COOKIE, verifySessionToken } from "@/lib/duty-utils";
 import {
   buildSafeSafetyPassDbError,
+  hasSafetyPassManagement0012Schema,
   hasSafetyPassStorageSchema,
 } from "@/lib/safety-pass-db";
+import { resolveSafetyPassExpiryAlertsForEmployee } from "@/lib/safety-pass-expiry-service";
 import {
   inspectSafetyPassFilename,
   isRealUploadedSafetyPass,
@@ -50,7 +52,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const migration0007Applied = await hasSafetyPassStorageSchema();
+    const [migration0007Applied, migration0012Applied] = await Promise.all([
+      hasSafetyPassStorageSchema(),
+      hasSafetyPassManagement0012Schema(),
+    ]);
     if (!migration0007Applied) {
       return NextResponse.json(
         {
@@ -150,6 +155,7 @@ export async function POST(req: NextRequest) {
         storageBucket: string | null;
         storagePath: string | null;
         originalFilename: string | null;
+        expiryDate: string | null;
         uploadedVia: string | null;
         passImageData: string;
       }
@@ -176,6 +182,7 @@ export async function POST(req: NextRequest) {
             storageBucket: safetyPasses.storageBucket,
             storagePath: safetyPasses.storagePath,
             originalFilename: safetyPasses.originalFilename,
+            expiryDate: safetyPasses.expiryDate,
             uploadedVia: safetyPasses.uploadedVia,
             passImageData: safetyPasses.passImageData,
           })
@@ -198,18 +205,27 @@ export async function POST(req: NextRequest) {
     const results: BulkUploadItemOutcome[] = [];
 
     for (const { file, entryKey, inspection } of parsedEntries) {
-      if (inspection.status !== "VALID_FILENAME" || !inspection.spNumber) {
+      if (
+        inspection.status !== "VALID_FILENAME" ||
+        !inspection.spNumber ||
+        !inspection.expiryDate ||
+        !inspection.formatType
+      ) {
         results.push({
           entryKey,
           fileName: file.name,
           spNumber: inspection.spNumber || "",
           status: "FAILED",
-          error: inspection.reason || "Invalid Safety Pass filename.",
+          error:
+            inspection.reason ||
+            "Invalid Safety Pass filename or missing/invalid expiry date.",
         });
         continue;
       }
 
       const spKey = inspection.spNumber;
+      const parsedExpiryDate = inspection.expiryDate;
+      const parsedExpirySource = inspection.formatType;
 
       if ((spCountInBatch.get(spKey) || 0) > 1) {
         results.push({
@@ -261,10 +277,10 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      // Server-side authoritative binary signature & structure validation
+      // Server-side authoritative binary signature, structure & extension-match validation
       const arrayBuffer = await file.arrayBuffer();
       const bytes = new Uint8Array(arrayBuffer);
-      const imgCheck = validateSafetyPassImageBytes(bytes);
+      const imgCheck = validateSafetyPassImageBytes(bytes, inspection.extension);
 
       if (!imgCheck.valid || !imgCheck.mimeType || !imgCheck.ext) {
         results.push({
@@ -292,31 +308,21 @@ export async function POST(req: NextRequest) {
           ext: imgCheck.ext,
         });
 
-        // STEP 2: Atomic DB upsert + audit log
+        // STEP 2: Atomic DB upsert + audit log (updates parsed expiry date & preserves pre-0012 safety)
         await db.transaction(async (tx) => {
-          await tx
-            .insert(safetyPasses)
-            .values({
-              spNumber: emp.spNumber,
-              employeeId: emp.id,
-              passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
-              issueDate: nowIst.dateStr,
-              expiryDate,
-              hazardClearanceLevel,
-              passImageData: `storage://${uploaded!.bucket}/${uploaded!.path}`,
-              storageBucket: uploaded!.bucket,
-              storagePath: uploaded!.path,
-              mimeType: uploaded!.mimeType,
-              fileSizeBytes: uploaded!.sizeBytes,
-              originalFilename: file.name.slice(0, 200),
-              uploadedVia: "BULK_ZIP",
-              issuedByAdmin: adminUsername,
-              isActive: true,
-            })
-            .onConflictDoUpdate({
-              target: safetyPasses.spNumber,
-              set: {
+          if (migration0012Applied) {
+            await tx
+              .insert(safetyPasses)
+              .values({
+                spNumber: emp.spNumber,
                 employeeId: emp.id,
+                passNumber: `SP-PASS-${emp.spNumber.slice(-4)}`,
+                issueDate: nowIst.dateStr,
+                expiryDate: parsedExpiryDate,
+                expiryDateVerified: true,
+                expirySource: parsedExpirySource,
+                uploadedAtIst: nowIst.isoIst,
+                hazardClearanceLevel,
                 passImageData: `storage://${uploaded!.bucket}/${uploaded!.path}`,
                 storageBucket: uploaded!.bucket,
                 storagePath: uploaded!.path,
@@ -326,9 +332,62 @@ export async function POST(req: NextRequest) {
                 uploadedVia: "BULK_ZIP",
                 issuedByAdmin: adminUsername,
                 isActive: true,
-                updatedAt: new Date(),
-              },
-            });
+              })
+              .onConflictDoUpdate({
+                target: safetyPasses.spNumber,
+                set: {
+                  employeeId: emp.id,
+                  issueDate: nowIst.dateStr,
+                  expiryDate: parsedExpiryDate,
+                  expiryDateVerified: true,
+                  expirySource: parsedExpirySource,
+                  uploadedAtIst: nowIst.isoIst,
+                  passImageData: `storage://${uploaded!.bucket}/${uploaded!.path}`,
+                  storageBucket: uploaded!.bucket,
+                  storagePath: uploaded!.path,
+                  mimeType: uploaded!.mimeType,
+                  fileSizeBytes: uploaded!.sizeBytes,
+                  originalFilename: file.name.slice(0, 200),
+                  uploadedVia: "BULK_ZIP",
+                  issuedByAdmin: adminUsername,
+                  isActive: true,
+                  updatedAt: new Date(),
+                },
+              });
+          } else {
+            await tx.execute(sql`
+              INSERT INTO public.safety_passes (
+                sp_number, employee_id, pass_number, issue_date, expiry_date,
+                hazard_clearance_level, pass_image_data, storage_bucket, storage_path,
+                mime_type, file_size_bytes, original_filename, uploaded_via,
+                issued_by_admin, is_active
+              )
+              VALUES (
+                ${emp.spNumber}, ${emp.id}, ${`SP-PASS-${emp.spNumber.slice(-4)}`},
+                ${nowIst.dateStr}, ${parsedExpiryDate || expiryDate},
+                ${hazardClearanceLevel},
+                ${`storage://${uploaded!.bucket}/${uploaded!.path}`},
+                ${uploaded!.bucket}, ${uploaded!.path},
+                ${uploaded!.mimeType}, ${uploaded!.sizeBytes},
+                ${file.name.slice(0, 200)}, ${"BULK_ZIP"},
+                ${adminUsername}, ${true}
+              )
+              ON CONFLICT (sp_number) DO UPDATE SET
+                employee_id = EXCLUDED.employee_id,
+                issue_date = EXCLUDED.issue_date,
+                expiry_date = EXCLUDED.expiry_date,
+                pass_image_data = EXCLUDED.pass_image_data,
+                storage_bucket = EXCLUDED.storage_bucket,
+                storage_path = EXCLUDED.storage_path,
+                mime_type = EXCLUDED.mime_type,
+                file_size_bytes = EXCLUDED.file_size_bytes,
+                original_filename = EXCLUDED.original_filename,
+                uploaded_via = EXCLUDED.uploaded_via,
+                issued_by_admin = EXCLUDED.issued_by_admin,
+                is_active = TRUE,
+                updated_at = NOW()
+            `);
+          }
 
           await tx.insert(auditLogs).values({
             actorRole: "ADMIN",
@@ -342,6 +401,7 @@ export async function POST(req: NextRequest) {
               ? JSON.stringify({
                   storagePath: existingPass.storagePath,
                   originalFilename: existingPass.originalFilename,
+                  expiryDate: existingPass.expiryDate,
                   uploadedVia: existingPass.uploadedVia,
                 })
               : null,
@@ -352,10 +412,21 @@ export async function POST(req: NextRequest) {
               mimeType: uploaded!.mimeType,
               fileSizeBytes: uploaded!.sizeBytes,
               originalFilename: file.name.slice(0, 200),
+              expiryDate: parsedExpiryDate,
+              expirySource: parsedExpirySource,
+              uploadedAtIst: nowIst.isoIst,
             }),
             timestampIst: nowIst.isoIst,
           });
         });
+
+        // Auto-resolve active expiry alert if the newly uploaded pass is valid today or later
+        if (parsedExpiryDate >= nowIst.dateStr) {
+          await resolveSafetyPassExpiryAlertsForEmployee({
+            spNumber: emp.spNumber,
+            resolvedBy: adminUsername,
+          }).catch(() => {});
+        }
 
         // STEP 3: ONLY AFTER DB commit succeeds, clean up the replaced old object
         if (

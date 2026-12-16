@@ -1,18 +1,25 @@
 /**
- * Shared client + server validation helpers for Bulk & Manual Safety Pass uploads.
- * Pure TypeScript with zero Node-only or browser-only imports so the exact same
- * filename, SP Number, ZIP path safety, and binary image-signature rules run on
- * both the client preview and the authoritative server upload API.
+ * Shared client + server validation & expiry-classification helpers for
+ * Bulk ZIP, Individual Manual Upload, and Safety Pass Management Dashboard.
+ *
+ * Pure TypeScript (zero Node-only or browser-only imports) so the exact same
+ * filename parsing, calendar-date validation, ZIP security checks, binary
+ * image-signature checks, and Asia/Kolkata expiry sorting run identically on
+ * both client and server.
  */
 
 export const SAFETY_PASS_MAX_BYTES = 5 * 1024 * 1024; // 5 MB per image
 export const SAFETY_PASS_MAX_DIMENSION = 10_000; // Guard against pixel-flood decompression bombs
 export const SAFETY_PASS_MAX_ZIP_FILES = 500; // Safe upper bound (supports 20/30/100/250+ employees)
-export const SAFETY_PASS_SP_REGEX = /^[A-Z0-9][A-Z0-9_-]{1,31}$/;
+export const SAFETY_PASS_MAX_ZIP_UNCOMPRESSED_BYTES = 150 * 1024 * 1024; // 150 MB total uncompressed guard
+export const SAFETY_PASS_SP_REGEX = /^[A-Z0-9][A-Z0-9-]{1,31}$/;
 
 export const SAFETY_PASS_ALLOWED_EXTENSIONS = new Set(["jpg", "jpeg", "png"]);
 export type SafetyPassMimeType = "image/jpeg" | "image/png";
 export type SafetyPassExtension = "jpg" | "png";
+export type SafetyPassFilenameFormat =
+  | "FILENAME_STANDARD"
+  | "FILENAME_LEGACY";
 
 export interface ImageValidationResult {
   valid: boolean;
@@ -29,13 +36,215 @@ export interface ZipEntryFilenameInspection {
     | "IGNORE"
     | "SECURITY_BLOCKED"
     | "UNSUPPORTED_FORMAT"
+    | "MISSING_EXPIRY_DATE"
+    | "INVALID_EXPIRY_DATE"
     | "INVALID_SP_FILENAME"
     | "VALID_FILENAME";
   entryPath: string;
   fileName: string;
   extension: string;
   spNumber: string | null;
+  expiryDate: string | null; // YYYY-MM-DD
+  expiryDateDisplay: string | null; // DD-MM-YYYY
+  formatType: SafetyPassFilenameFormat | null;
   reason?: string;
+}
+
+export type SafetyPassExpiryStatus =
+  | "EXPIRED"
+  | "ABOUT_TO_EXPIRE"
+  | "VALID"
+  | "UNVERIFIED_EXPIRY"
+  | "NOT_ISSUED";
+
+export type SafetyPassSeverity = "CRITICAL" | "WARNING" | "OK" | "NONE";
+
+export interface SafetyPassExpiryClassification {
+  status: SafetyPassExpiryStatus;
+  severity: SafetyPassSeverity;
+  remainingDays: number | null;
+  expiryDateDisplay: string | null;
+  statusLabel: string;
+  remainingLabel: string;
+  sortPriority: number;
+}
+
+export function isValidIsoCalendarDate(iso: string | null | undefined): boolean {
+  const s = String(iso || "").trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const year = parseInt(m[1], 10);
+  const month = parseInt(m[2], 10);
+  const day = parseInt(m[3], 10);
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+export function formatIsoDateToDDMMYYYY(iso: string | null | undefined): string {
+  const s = String(iso || "").trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return s || "—";
+  return `${m[3]}-${m[2]}-${m[1]}`;
+}
+
+/**
+ * Computes exact signed calendar-day difference (`toIso - fromIso`) using
+ * date-only UTC-midnight arithmetic so Asia/Kolkata comparisons never suffer
+ * UTC hour offsets or DST drift.
+ */
+export function diffCalendarDays(fromIso: string, toIso: string): number | null {
+  if (!isValidIsoCalendarDate(fromIso) || !isValidIsoCalendarDate(toIso)) {
+    return null;
+  }
+  const [fy, fm, fd] = fromIso.split("-").map(Number);
+  const [ty, tm, td] = toIso.split("-").map(Number);
+  const fromUtc = Date.UTC(fy, fm - 1, fd);
+  const toUtc = Date.UTC(ty, tm - 1, td);
+  return Math.round((toUtc - fromUtc) / 86_400_000);
+}
+
+/**
+ * Classifies an employee's Safety Pass expiry status using date-only
+ * Asia/Kolkata comparison (`todayDateIst` = `YYYY-MM-DD`).
+ *
+ * Rules:
+ * - Not issued (`!hasRealPass`): NOT_ISSUED
+ * - Real pass without verified expiry date: UNVERIFIED_EXPIRY (never invents fake date)
+ * - Verified `remainingDays < 0`: EXPIRED (CRITICAL RED)
+ * - Verified `0 <= remainingDays <= criticalDays` (default 7): ABOUT_TO_EXPIRE (CRITICAL RED)
+ * - Verified `criticalDays < remainingDays <= expiringSoonDays` (default 30): ABOUT_TO_EXPIRE (WARNING)
+ * - Verified `remainingDays > expiringSoonDays`: VALID (OK)
+ */
+export function classifySafetyPassExpiry(params: {
+  hasRealPass: boolean;
+  expiryDate: string | null | undefined;
+  expiryDateVerified: boolean;
+  todayDateIst: string;
+  expiringSoonDays?: number;
+  criticalDays?: number;
+}): SafetyPassExpiryClassification {
+  const {
+    hasRealPass,
+    expiryDate,
+    expiryDateVerified,
+    todayDateIst,
+    expiringSoonDays = 30,
+    criticalDays = 7,
+  } = params;
+
+  if (!hasRealPass) {
+    return {
+      status: "NOT_ISSUED",
+      severity: "NONE",
+      remainingDays: null,
+      expiryDateDisplay: null,
+      statusLabel: "Not Issued",
+      remainingLabel: "—",
+      sortPriority: 5,
+    };
+  }
+
+  const cleanExpiry = String(expiryDate || "").trim();
+  if (!expiryDateVerified || !isValidIsoCalendarDate(cleanExpiry)) {
+    return {
+      status: "UNVERIFIED_EXPIRY",
+      severity: "WARNING",
+      remainingDays: null,
+      expiryDateDisplay: null,
+      statusLabel: "Requires Validation",
+      remainingLabel: "Expiry date unverified",
+      sortPriority: 4,
+    };
+  }
+
+  const remaining = diffCalendarDays(todayDateIst, cleanExpiry);
+  const display = formatIsoDateToDDMMYYYY(cleanExpiry);
+
+  if (remaining === null) {
+    return {
+      status: "UNVERIFIED_EXPIRY",
+      severity: "WARNING",
+      remainingDays: null,
+      expiryDateDisplay: null,
+      statusLabel: "Requires Validation",
+      remainingLabel: "Expiry date unverified",
+      sortPriority: 4,
+    };
+  }
+
+  if (remaining < 0) {
+    const daysAgo = Math.abs(remaining);
+    return {
+      status: "EXPIRED",
+      severity: "CRITICAL",
+      remainingDays: remaining,
+      expiryDateDisplay: display,
+      statusLabel: "Expired",
+      remainingLabel: `Expired ${daysAgo} day${daysAgo === 1 ? "" : "s"} ago`,
+      sortPriority: 1,
+    };
+  }
+
+  if (remaining <= expiringSoonDays) {
+    const isCritical = remaining <= criticalDays;
+    return {
+      status: "ABOUT_TO_EXPIRE",
+      severity: isCritical ? "CRITICAL" : "WARNING",
+      remainingDays: remaining,
+      expiryDateDisplay: display,
+      statusLabel:
+        remaining === 0
+          ? "Expires Today"
+          : isCritical
+            ? "Expiring Critical"
+            : "About to Expire",
+      remainingLabel:
+        remaining === 0
+          ? "Expires today"
+          : `${remaining} day${remaining === 1 ? "" : "s"} left`,
+      sortPriority: 2,
+    };
+  }
+
+  return {
+    status: "VALID",
+    severity: "OK",
+    remainingDays: remaining,
+    expiryDateDisplay: display,
+    statusLabel: "Valid",
+    remainingLabel: `${remaining} days left`,
+    sortPriority: 3,
+  };
+}
+
+/**
+ * Deterministic sorting order for the Admin Safety Pass Management Dashboard:
+ * 1. EXPIRED (earliest expiry / most overdue first)
+ * 2. ABOUT_TO_EXPIRE (nearest upcoming expiry first — 0d, 1–7d critical, 8–30d)
+ * 3. VALID (nearest upcoming expiry first)
+ * 4. UNVERIFIED_EXPIRY (legacy passes needing renewal/expiry validation)
+ * 5. NOT_ISSUED (sorted by SP Number)
+ */
+export function compareSafetyPassDashboardRows(
+  a: { sortPriority: number; remainingDays: number | null; spNumber: string },
+  b: { sortPriority: number; remainingDays: number | null; spNumber: string }
+): number {
+  if (a.sortPriority !== b.sortPriority) {
+    return a.sortPriority - b.sortPriority;
+  }
+  if (a.remainingDays !== null && b.remainingDays !== null) {
+    if (a.remainingDays !== b.remainingDays) {
+      return a.remainingDays - b.remainingDays;
+    }
+  }
+  return a.spNumber.localeCompare(b.spNumber);
 }
 
 /**
@@ -84,8 +293,64 @@ export function isSafeZipEntryPath(rawPath: string): boolean {
 }
 
 /**
- * Extracts basename, extension, and normalized exact alphanumeric SP Number
- * from a ZIP entry path or standalone uploaded filename.
+ * Verifies that a file extension (`.jpg`/`.jpeg`/`.png`) matches the detected
+ * binary MIME type (`image/jpeg` or `image/png`) so mismatched/renamed files
+ * are caught cleanly.
+ */
+export function doesExtensionMatchMimeType(
+  extension: string,
+  mimeType: SafetyPassMimeType | undefined
+): boolean {
+  const ext = String(extension || "").trim().toLowerCase().replace(/^\./, "");
+  if (!mimeType) return false;
+  if (mimeType === "image/png") return ext === "png";
+  if (mimeType === "image/jpeg") return ext === "jpg" || ext === "jpeg";
+  return false;
+}
+
+function validateFilenameDateParts(
+  ddStr: string,
+  mmStr: string,
+  yyyyStr: string
+): { ok: true; iso: string; display: string } | { ok: false; error: string } {
+  const dd = parseInt(ddStr, 10);
+  const mm = parseInt(mmStr, 10);
+  const yyyy = parseInt(yyyyStr, 10);
+  const rawDisp = `${ddStr}-${mmStr}-${yyyyStr}`;
+  if (
+    !Number.isInteger(dd) ||
+    !Number.isInteger(mm) ||
+    !Number.isInteger(yyyy) ||
+    yyyy < 2000 ||
+    yyyy > 2100 ||
+    mm < 1 ||
+    mm > 12 ||
+    dd < 1 ||
+    dd > 31
+  ) {
+    return {
+      ok: false,
+      error: `Invalid expiry date "${rawDisp}" in filename (expected valid DD_MM_YYYY).`,
+    };
+  }
+  const iso = `${yyyy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+  if (!isValidIsoCalendarDate(iso)) {
+    return {
+      ok: false,
+      error: `Impossible calendar expiry date "${rawDisp}" in filename.`,
+    };
+  }
+  return { ok: true, iso, display: `${String(dd).padStart(2, "0")}-${String(mm).padStart(2, "0")}-${yyyy}` };
+}
+
+/**
+ * Parses and strictly validates a Safety Pass filename (ZIP entry or single upload).
+ *
+ * Supported naming formats:
+ *  1. Standard Format: `SP_<SP_NUMBER>_VALID_DD_MM_YYYY.(jpg|jpeg|png)`
+ *     Example: `SP_TW17878282_VALID_10_12_2027.jpg`
+ *  2. Legacy Reference Format: `<SP_NUMBER>_GP_Valid_DD_MM_YYYY.(jpg|jpeg|png)`
+ *     Example: `TW0924604180_GP_Valid_02_01_2027.png`
  */
 export function inspectSafetyPassFilename(
   rawPath: string
@@ -99,6 +364,9 @@ export function inspectSafetyPassFilename(
       fileName: entryPath,
       extension: "",
       spNumber: null,
+      expiryDate: null,
+      expiryDateDisplay: null,
+      formatType: null,
       reason: "Unsafe ZIP path detected (path traversal or illegal characters).",
     };
   }
@@ -110,6 +378,9 @@ export function inspectSafetyPassFilename(
       fileName: entryPath,
       extension: "",
       spNumber: null,
+      expiryDate: null,
+      expiryDateDisplay: null,
+      formatType: null,
     };
   }
 
@@ -125,7 +396,11 @@ export function inspectSafetyPassFilename(
       fileName,
       extension: "",
       spNumber: null,
-      reason: "Missing file extension. Only JPG, JPEG, and PNG images are allowed.",
+      expiryDate: null,
+      expiryDateDisplay: null,
+      formatType: null,
+      reason:
+        "Missing file extension. Only JPG, JPEG, and PNG images are allowed.",
     };
   }
 
@@ -139,29 +414,183 @@ export function inspectSafetyPassFilename(
       fileName,
       extension,
       spNumber: null,
+      expiryDate: null,
+      expiryDateDisplay: null,
+      formatType: null,
       reason: `Unsupported file format (.${extension}). Only JPG, JPEG, and PNG are allowed.`,
     };
   }
 
-  const spNumber = stem.toUpperCase();
-  if (!SAFETY_PASS_SP_REGEX.test(spNumber)) {
+  // 1. Standard Format: SP_<SP_NUMBER>_VALID_DD_MM_YYYY
+  const stdMatch = /^SP_([A-Za-z0-9-]+)_VALID_(\d{1,2})_(\d{1,2})_(\d{4})$/i.exec(
+    stem
+  );
+  if (stdMatch) {
+    const spNumber = stdMatch[1].toUpperCase();
+    if (!SAFETY_PASS_SP_REGEX.test(spNumber)) {
+      return {
+        status: "INVALID_SP_FILENAME",
+        entryPath,
+        fileName,
+        extension,
+        spNumber: null,
+        expiryDate: null,
+        expiryDateDisplay: null,
+        formatType: null,
+        reason: `Invalid SP Number "${stdMatch[1]}" in filename. Expected SP_<SP_NUMBER>_VALID_DD_MM_YYYY.${extension}.`,
+      };
+    }
+    if (stdMatch[2].length !== 2 || stdMatch[3].length !== 2) {
+      return {
+        status: "INVALID_EXPIRY_DATE",
+        entryPath,
+        fileName,
+        extension,
+        spNumber,
+        expiryDate: null,
+        expiryDateDisplay: null,
+        formatType: null,
+        reason: `Expiry date must use two-digit DD_MM_YYYY format (got "${stdMatch[2]}_${stdMatch[3]}_${stdMatch[4]}").`,
+      };
+    }
+    const dateCheck = validateFilenameDateParts(
+      stdMatch[2],
+      stdMatch[3],
+      stdMatch[4]
+    );
+    if (!dateCheck.ok) {
+      return {
+        status: "INVALID_EXPIRY_DATE",
+        entryPath,
+        fileName,
+        extension,
+        spNumber,
+        expiryDate: null,
+        expiryDateDisplay: null,
+        formatType: null,
+        reason: dateCheck.error,
+      };
+    }
     return {
-      status: "INVALID_SP_FILENAME",
+      status: "VALID_FILENAME",
       entryPath,
       fileName,
       extension,
-      spNumber: null,
+      spNumber,
+      expiryDate: dateCheck.iso,
+      expiryDateDisplay: dateCheck.display,
+      formatType: "FILENAME_STANDARD",
+    };
+  }
+
+  // 2. Legacy Reference Format: <SP_NUMBER>_GP_Valid_DD_MM_YYYY
+  const legacyMatch =
+    /^([A-Za-z0-9-]+)_GP_VALID_(\d{1,2})_(\d{1,2})_(\d{4})$/i.exec(stem);
+  if (legacyMatch) {
+    const spNumber = legacyMatch[1].toUpperCase();
+    if (!SAFETY_PASS_SP_REGEX.test(spNumber)) {
+      return {
+        status: "INVALID_SP_FILENAME",
+        entryPath,
+        fileName,
+        extension,
+        spNumber: null,
+        expiryDate: null,
+        expiryDateDisplay: null,
+        formatType: null,
+        reason: `Invalid SP Number "${legacyMatch[1]}" in legacy filename.`,
+      };
+    }
+    if (legacyMatch[2].length !== 2 || legacyMatch[3].length !== 2) {
+      return {
+        status: "INVALID_EXPIRY_DATE",
+        entryPath,
+        fileName,
+        extension,
+        spNumber,
+        expiryDate: null,
+        expiryDateDisplay: null,
+        formatType: null,
+        reason: `Expiry date must use two-digit DD_MM_YYYY format (got "${legacyMatch[2]}_${legacyMatch[3]}_${legacyMatch[4]}").`,
+      };
+    }
+    const dateCheck = validateFilenameDateParts(
+      legacyMatch[2],
+      legacyMatch[3],
+      legacyMatch[4]
+    );
+    if (!dateCheck.ok) {
+      return {
+        status: "INVALID_EXPIRY_DATE",
+        entryPath,
+        fileName,
+        extension,
+        spNumber,
+        expiryDate: null,
+        expiryDateDisplay: null,
+        formatType: null,
+        reason: dateCheck.error,
+      };
+    }
+    return {
+      status: "VALID_FILENAME",
+      entryPath,
+      fileName,
+      extension,
+      spNumber,
+      expiryDate: dateCheck.iso,
+      expiryDateDisplay: dateCheck.display,
+      formatType: "FILENAME_LEGACY",
+    };
+  }
+
+  // 3. Detect specific diagnostic category: missing expiry date vs malformed date vs invalid filename
+  //    e.g., `TW0924604122.png`, `SP_TW0924604122.jpg`, `SP_TW0924604122_VALID.jpg`, `TW0924604122_GP_Valid.png`
+  const missingDateMatch =
+    /^(?:SP_)?([A-Za-z0-9-]+)(?:_(?:GP_)?VALID)?_?$/i.exec(stem);
+  if (missingDateMatch && SAFETY_PASS_SP_REGEX.test(missingDateMatch[1].toUpperCase())) {
+    return {
+      status: "MISSING_EXPIRY_DATE",
+      entryPath,
+      fileName,
+      extension,
+      spNumber: missingDateMatch[1].toUpperCase(),
+      expiryDate: null,
+      expiryDateDisplay: null,
+      formatType: null,
       reason:
-        "Filename stem must be an exact alphanumeric SP Number (e.g. TW0924604122.png or 10001.jpg).",
+        "Missing expiry date in filename. Expected SP_<SP_NUMBER>_VALID_DD_MM_YYYY.jpg (or legacy <SP_NUMBER>_GP_Valid_DD_MM_YYYY.png).",
+    };
+  }
+
+  const badDateTailMatch =
+    /^(?:SP_([A-Za-z0-9-]+)_VALID_|([A-Za-z0-9-]+)_GP_VALID_)(.+)$/i.exec(stem);
+  if (badDateTailMatch) {
+    const candidateSp = (badDateTailMatch[1] || badDateTailMatch[2] || "").toUpperCase();
+    return {
+      status: "INVALID_EXPIRY_DATE",
+      entryPath,
+      fileName,
+      extension,
+      spNumber: SAFETY_PASS_SP_REGEX.test(candidateSp) ? candidateSp : null,
+      expiryDate: null,
+      expiryDateDisplay: null,
+      formatType: null,
+      reason: `Malformed expiry date "${badDateTailMatch[3]}" in filename. Expected DD_MM_YYYY (e.g., 10_12_2027).`,
     };
   }
 
   return {
-    status: "VALID_FILENAME",
+    status: "INVALID_SP_FILENAME",
     entryPath,
     fileName,
     extension,
-    spNumber,
+    spNumber: null,
+    expiryDate: null,
+    expiryDateDisplay: null,
+    formatType: null,
+    reason:
+      "Malformed Safety Pass filename. Use SP_<SP_NUMBER>_VALID_DD_MM_YYYY.jpg (e.g., SP_TW17878282_VALID_10_12_2027.jpg) or legacy <SP_NUMBER>_GP_Valid_DD_MM_YYYY.png.",
   };
 }
 
@@ -179,7 +608,6 @@ function readUint16BE(bytes: Uint8Array, offset: number): number {
 }
 
 function validatePngBytes(bytes: Uint8Array): ImageValidationResult {
-  // Minimum PNG: 8-byte signature + 25-byte IHDR + 12-byte IEND = 45 bytes
   if (bytes.length < 45) {
     return {
       valid: false,
@@ -188,7 +616,6 @@ function validatePngBytes(bytes: Uint8Array): ImageValidationResult {
     };
   }
 
-  // Verify IHDR chunk header at bytes 12..15
   if (
     bytes[12] !== 0x49 || // I
     bytes[13] !== 0x48 || // H
@@ -218,15 +645,14 @@ function validatePngBytes(bytes: Uint8Array): ImageValidationResult {
     };
   }
 
-  // Verify trailing IEND chunk exists near end of file (guards against truncated files)
   const scanStart = Math.max(24, bytes.length - 64);
   let hasIend = false;
   for (let i = scanStart; i <= bytes.length - 4; i++) {
     if (
-      bytes[i] === 0x49 && // I
-      bytes[i + 1] === 0x45 && // E
-      bytes[i + 2] === 0x4e && // N
-      bytes[i + 3] === 0x44 // D
+      bytes[i] === 0x49 &&
+      bytes[i + 1] === 0x45 &&
+      bytes[i + 2] === 0x4e &&
+      bytes[i + 3] === 0x44
     ) {
       hasIend = true;
       break;
@@ -259,7 +685,6 @@ function validateJpegBytes(bytes: Uint8Array): ImageValidationResult {
     };
   }
 
-  // Check EOI marker (FF D9) near the tail of the file
   const tailStart = Math.max(2, bytes.length - 64);
   let hasEoi = false;
   for (let i = bytes.length - 2; i >= tailStart; i--) {
@@ -276,7 +701,6 @@ function validateJpegBytes(bytes: Uint8Array): ImageValidationResult {
     };
   }
 
-  // Walk JPEG segments to locate SOF marker and validate dimensions
   let offset = 2;
   let width = 0;
   let height = 0;
@@ -292,8 +716,12 @@ function validateJpegBytes(bytes: Uint8Array): ImageValidationResult {
     if (offset >= bytes.length) break;
 
     const marker = bytes[offset++];
-    // Standalone markers without length field
-    if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+    if (
+      marker === 0xd8 ||
+      marker === 0xd9 ||
+      marker === 0x01 ||
+      (marker >= 0xd0 && marker <= 0xd7)
+    ) {
       continue;
     }
     if (offset + 2 > bytes.length) break;
@@ -301,7 +729,6 @@ function validateJpegBytes(bytes: Uint8Array): ImageValidationResult {
     const segmentLen = readUint16BE(bytes, offset);
     if (segmentLen < 2 || offset + segmentLen > bytes.length) break;
 
-    // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
     const isSof =
       (marker >= 0xc0 && marker <= 0xc3) ||
       (marker >= 0xc5 && marker <= 0xc7) ||
@@ -314,7 +741,6 @@ function validateJpegBytes(bytes: Uint8Array): ImageValidationResult {
       break;
     }
 
-    // Stop scanning at Start of Scan (compressed image payload)
     if (marker === 0xda) break;
 
     offset += segmentLen;
@@ -349,7 +775,8 @@ function validateJpegBytes(bytes: Uint8Array): ImageValidationResult {
  * corrupted/spoofed files regardless of file extension.
  */
 export function validateSafetyPassImageBytes(
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  expectedExtension?: string
 ): ImageValidationResult {
   if (!bytes || bytes.length === 0) {
     return {
@@ -367,7 +794,8 @@ export function validateSafetyPassImageBytes(
     };
   }
 
-  // PNG magic signature: 89 50 4E 47 0D 0A 1A 0A
+  let check: ImageValidationResult;
+
   if (
     bytes.length >= 8 &&
     bytes[0] === 0x89 &&
@@ -379,25 +807,36 @@ export function validateSafetyPassImageBytes(
     bytes[6] === 0x1a &&
     bytes[7] === 0x0a
   ) {
-    return validatePngBytes(bytes);
-  }
-
-  // JPEG magic signature: FF D8 FF
-  if (
+    check = validatePngBytes(bytes);
+  } else if (
     bytes.length >= 3 &&
     bytes[0] === 0xff &&
     bytes[1] === 0xd8 &&
     bytes[2] === 0xff
   ) {
-    return validateJpegBytes(bytes);
+    check = validateJpegBytes(bytes);
+  } else {
+    return {
+      valid: false,
+      sizeBytes: bytes.length,
+      error:
+        "Invalid image signature. File content is not a valid JPG/JPEG or PNG image.",
+    };
   }
 
-  return {
-    valid: false,
-    sizeBytes: bytes.length,
-    error:
-      "Invalid image signature. File content is not a valid JPG/JPEG or PNG image.",
-  };
+  if (
+    check.valid &&
+    expectedExtension &&
+    !doesExtensionMatchMimeType(expectedExtension, check.mimeType)
+  ) {
+    return {
+      valid: false,
+      sizeBytes: bytes.length,
+      error: `File extension (.${expectedExtension.toLowerCase()}) does not match actual image format (${check.mimeType}).`,
+    };
+  }
+
+  return check;
 }
 
 /**
@@ -420,7 +859,10 @@ export function isRealUploadedSafetyPass(
   const img = String(pass.passImageData || "").trim();
   if (!img) return false;
   if (/^data:image\/svg\+xml/i.test(img)) return false;
-  return /^data:image\/(?:png|jpe?g|webp);base64,/i.test(img) || /^https?:\/\//i.test(img);
+  return (
+    /^data:image\/(?:png|jpe?g|webp);base64,/i.test(img) ||
+    /^https?:\/\//i.test(img)
+  );
 }
 
 /**

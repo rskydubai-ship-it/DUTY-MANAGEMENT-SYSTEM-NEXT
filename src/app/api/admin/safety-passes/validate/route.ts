@@ -8,10 +8,13 @@ import {
   selectSafetyPassSummariesBySpArray,
 } from "@/lib/safety-pass-db";
 import {
+  formatIsoDateToDDMMYYYY,
+  inspectSafetyPassFilename,
   isRealUploadedSafetyPass,
   SAFETY_PASS_MAX_BYTES,
   SAFETY_PASS_MAX_ZIP_FILES,
   SAFETY_PASS_SP_REGEX,
+  type SafetyPassFilenameFormat,
 } from "@/lib/safety-pass-validation";
 import { isSupabaseStorageConfigured } from "@/lib/supabase";
 import { sql } from "drizzle-orm";
@@ -66,17 +69,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Detect any duplicate SP Numbers in the submitted manifest server-side
+    // Authoritatively re-inspect every filename server-side (supports Standard & Legacy valid-date formats)
     const spCounts = new Map<string, number>();
     const normalizedItems = rawItems.map((item) => {
-      const spNumber = String(item?.spNumber || "").trim().toUpperCase();
-      if (spNumber) {
+      const fileName = String(item?.fileName || "").trim();
+      const entryKey = String(item?.entryKey || fileName);
+      const inspection = inspectSafetyPassFilename(fileName);
+      const spNumber =
+        inspection.spNumber ||
+        String(item?.spNumber || "").trim().toUpperCase();
+      if (inspection.status === "VALID_FILENAME" && spNumber) {
         spCounts.set(spNumber, (spCounts.get(spNumber) || 0) + 1);
       }
       return {
-        entryKey: String(item?.entryKey || ""),
-        fileName: String(item?.fileName || ""),
+        entryKey,
+        fileName,
         spNumber,
+        inspection,
         mimeType: String(item?.mimeType || "").toLowerCase(),
         sizeBytes: Number(item?.sizeBytes || 0),
         width: Number(item?.width || 0),
@@ -89,6 +98,7 @@ export async function POST(req: NextRequest) {
         normalizedItems
           .filter(
             (i) =>
+              i.inspection.status === "VALID_FILENAME" &&
               SAFETY_PASS_SP_REGEX.test(i.spNumber) &&
               (spCounts.get(i.spNumber) || 0) === 1
           )
@@ -110,6 +120,9 @@ export async function POST(req: NextRequest) {
           hasRealUploadedPass: boolean;
           passNumber: string | null;
           originalFilename: string | null;
+          expiryDate: string | null;
+          expiryDateDisplay: string | null;
+          expiryDateVerified: boolean;
           uploadedVia: string | null;
           updatedAt: string | null;
         };
@@ -117,6 +130,7 @@ export async function POST(req: NextRequest) {
     >();
 
     let migration0007Applied = await hasSafetyPassStorageSchema();
+    let migration0012Applied = false;
 
     if (validCandidateSps.length > 0) {
       const spArrayLiteral = `{${validCandidateSps
@@ -140,6 +154,7 @@ export async function POST(req: NextRequest) {
       ]);
 
       migration0007Applied = passResult.migration0007Applied;
+      migration0012Applied = passResult.migration0012Applied;
       const passRows = passResult.rows;
 
       const passBySp = new Map(
@@ -162,6 +177,13 @@ export async function POST(req: NextRequest) {
             hasRealUploadedPass: hasReal,
             passNumber: existing?.passNumber || null,
             originalFilename: existing?.originalFilename || null,
+            expiryDate: existing?.expiryDateVerified
+              ? existing.expiryDate
+              : null,
+            expiryDateDisplay: existing?.expiryDateVerified
+              ? formatIsoDateToDDMMYYYY(existing.expiryDate)
+              : null,
+            expiryDateVerified: Boolean(existing?.expiryDateVerified),
             uploadedVia: existing?.uploadedVia || null,
             updatedAt: existing?.updatedAt
               ? existing.updatedAt.toISOString()
@@ -185,8 +207,13 @@ export async function POST(req: NextRequest) {
       sizeBytes: number;
       width: number;
       height: number;
+      expiryDate: string;
+      expiryDateDisplay: string;
+      formatType: SafetyPassFilenameFormat;
       willReplaceExisting: boolean;
       existingFilename: string | null;
+      existingExpiryDate: string | null;
+      existingExpiryDateDisplay: string | null;
       existingUpdatedAt: string | null;
       existingUploadedVia: string | null;
     }> = [];
@@ -209,16 +236,26 @@ export async function POST(req: NextRequest) {
       entryKey: string;
       fileName: string;
       spNumber: string;
+      category?: string;
       reason: string;
     }> = [];
 
     for (const item of normalizedItems) {
-      if (!SAFETY_PASS_SP_REGEX.test(item.spNumber)) {
+      if (
+        item.inspection.status !== "VALID_FILENAME" ||
+        !item.inspection.spNumber ||
+        !item.inspection.expiryDate ||
+        !item.inspection.expiryDateDisplay ||
+        !item.inspection.formatType
+      ) {
         invalid.push({
           entryKey: item.entryKey,
           fileName: item.fileName,
           spNumber: item.spNumber,
-          reason: "Invalid SP Number format in filename.",
+          category: item.inspection.status,
+          reason:
+            item.inspection.reason ||
+            "Invalid Safety Pass filename or missing/invalid expiry date.",
         });
         continue;
       }
@@ -238,6 +275,7 @@ export async function POST(req: NextRequest) {
           entryKey: item.entryKey,
           fileName: item.fileName,
           spNumber: item.spNumber,
+          category: "INVALID_IMAGE",
           reason: "Image file size must be between 1 byte and 5 MB.",
         });
         continue;
@@ -268,8 +306,13 @@ export async function POST(req: NextRequest) {
         sizeBytes: item.sizeBytes,
         width: item.width,
         height: item.height,
+        expiryDate: item.inspection.expiryDate,
+        expiryDateDisplay: item.inspection.expiryDateDisplay,
+        formatType: item.inspection.formatType,
         willReplaceExisting: emp.existingPass.hasRealUploadedPass,
         existingFilename: emp.existingPass.originalFilename,
+        existingExpiryDate: emp.existingPass.expiryDate,
+        existingExpiryDateDisplay: emp.existingPass.expiryDateDisplay,
         existingUpdatedAt: emp.existingPass.updatedAt,
         existingUploadedVia: emp.existingPass.uploadedVia,
       });
@@ -277,6 +320,10 @@ export async function POST(req: NextRequest) {
 
     const overwriteCount = matched.filter((m) => m.willReplaceExisting).length;
     const newCount = matched.length - overwriteCount;
+    const legacyFormatCount = matched.filter(
+      (m) => m.formatType === "FILENAME_LEGACY"
+    ).length;
+    const standardFormatCount = matched.length - legacyFormatCount;
 
     const storageConfigured = isSupabaseStorageConfigured();
     const uploadReady = migration0007Applied && storageConfigured;
@@ -284,6 +331,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         migration0007Applied,
+        migration0012Applied,
         storageConfigured,
         uploadReady,
         matched,
@@ -298,6 +346,8 @@ export async function POST(req: NextRequest) {
           unmatchedCount: unmatched.length,
           duplicateCount: duplicates.length,
           invalidCount: invalid.length,
+          legacyFormatCount,
+          standardFormatCount,
         },
       },
       { headers: { "Cache-Control": "no-store" } }

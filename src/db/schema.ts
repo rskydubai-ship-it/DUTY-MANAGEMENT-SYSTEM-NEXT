@@ -100,6 +100,9 @@ export const safetyPasses = pgTable(
     fileSizeBytes: integer("file_size_bytes"),
     originalFilename: text("original_filename"),
     uploadedVia: text("uploaded_via").notNull().default("SINGLE"),
+    expiryDateVerified: boolean("expiry_date_verified").notNull().default(false),
+    expirySource: text("expiry_source").notNull().default("UNVERIFIED"),
+    uploadedAtIst: text("uploaded_at_ist"),
     issuedByAdmin: text("issued_by_admin").notNull(),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at").defaultNow().notNull(),
@@ -885,5 +888,52 @@ export const employeeProfileDetails = pgTable(
   (table) => [
     uniqueIndex("employee_profile_details_sp_uniq").on(table.spNumber),
     uniqueIndex("employee_profile_details_emp_uniq").on(table.employeeId),
+  ]
+);
+
+// 28. SafetyPassSettings (Singleton Configurable Expiry Threshold — Default 30 Days)
+export const safetyPassSettings = pgTable("safety_pass_settings", {
+  id: integer("id").primaryKey(),
+  expiringSoonDays: integer("expiring_soon_days").notNull().default(30),
+  criticalDays: integer("critical_days").notNull().default(7),
+  updatedBy: text("updated_by").notNull().default("SYSTEM"),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+});
+
+// 29. SafetyPassExpiryAlerts (Persistent Admin Expiry Alerts — Deduped per SP + Expiry Date)
+export const safetyPassExpiryAlerts = pgTable(
+  "safety_pass_expiry_alerts",
+  {
+    id: serial("id").primaryKey(),
+    employeeId: integer("employee_id")
+      .notNull()
+      .references(() => employees.id, { onDelete: "cascade" }),
+    spNumber: text("sp_number").notNull(),
+    employeeName: text("employee_name").notNull(),
+    expiryDate: text("expiry_date").notNull(), // YYYY-MM-DD (Asia/Kolkata)
+    alertKey: text("alert_key").notNull(),
+    status: text("status").notNull().default("ACTIVE"), // ACTIVE | RESOLVED
+    pushEventId: integer("push_event_id"),
+    pushStatus: text("push_status").notNull().default("PENDING"),
+    pushError: text("push_error"),
+    notifiedAt: timestamp("notified_at", { withTimezone: true }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    resolvedBy: text("resolved_by"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("safety_pass_expiry_alerts_key_uniq").on(table.alertKey),
+    index("safety_pass_expiry_alerts_status_idx").on(
+      table.status,
+      table.expiryDate
+    ),
+    index("safety_pass_expiry_alerts_sp_idx").on(table.spNumber, table.status),
   ]
 );

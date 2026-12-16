@@ -14,6 +14,9 @@ const REQUIRED_MIGRATION_0007_COLUMNS = [
 let cachedSchemaApplied: boolean | null = null;
 let cachedFalseExpiresAt = 0;
 
+let cached0012Applied: boolean | null = null;
+let cached0012FalseExpiresAt = 0;
+
 export interface NormalizedSafetyPassRow {
   id: number;
   spNumber: string;
@@ -21,6 +24,9 @@ export interface NormalizedSafetyPassRow {
   passNumber: string;
   issueDate: string;
   expiryDate: string;
+  expiryDateVerified: boolean;
+  expirySource: string;
+  uploadedAtIst: string | null;
   hazardClearanceLevel: string;
   passImageData: string;
   storageBucket: string | null;
@@ -85,8 +91,60 @@ export async function hasSafetyPassStorageSchema(): Promise<boolean> {
 }
 
 /**
- * Selects a single employee's Safety Pass row safely across both migrated (0007)
- * and pre-0007 legacy databases without crashing on missing columns.
+ * Checks whether additive migration `drizzle/0012_safety_pass_management.sql`
+ * columns and tables (`expiry_date_verified`, `safety_pass_settings`,
+ * `safety_pass_expiry_alerts`) are present in this environment's database.
+ */
+export async function hasSafetyPassManagement0012Schema(): Promise<boolean> {
+  if (cached0012Applied === true) {
+    return true;
+  }
+  if (cached0012Applied === false && Date.now() < cached0012FalseExpiresAt) {
+    return false;
+  }
+
+  try {
+    const res = await getPool().query<{ ok: boolean }>(`
+      SELECT (
+        to_regclass('public.safety_pass_settings') IS NOT NULL
+        AND to_regclass('public.safety_pass_expiry_alerts') IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'safety_passes'
+            AND column_name = 'expiry_date_verified'
+        )
+        AND EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'safety_passes'
+            AND column_name = 'expiry_source'
+        )
+        AND EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'safety_passes'
+            AND column_name = 'uploaded_at_ist'
+        )
+      ) AS ok
+    `);
+
+    const applied = Boolean(res.rows[0]?.ok);
+    if (applied) {
+      cached0012Applied = true;
+    } else {
+      cached0012Applied = false;
+      cached0012FalseExpiresAt = Date.now() + 15_000;
+    }
+    return applied;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Selects a single employee's Safety Pass row safely across pre-0007, 0007-only,
+ * and 0012-migrated databases without crashing on missing columns.
  */
 export async function selectSafetyPassBySp(
   spNumber: string
@@ -94,14 +152,51 @@ export async function selectSafetyPassBySp(
   const cleanSp = spNumber.trim().toUpperCase();
   if (!cleanSp) return null;
 
-  const hasStorageCols = await hasSafetyPassStorageSchema();
+  const [hasStorageCols, has0012] = await Promise.all([
+    hasSafetyPassStorageSchema(),
+    hasSafetyPassManagement0012Schema(),
+  ]);
 
-  if (hasStorageCols) {
+  if (hasStorageCols && has0012) {
     const [row] = await db
       .select()
       .from(safetyPasses)
       .where(eq(safetyPasses.spNumber, cleanSp));
     return row || null;
+  }
+
+  if (hasStorageCols) {
+    const [row0007] = await db
+      .select({
+        id: safetyPasses.id,
+        spNumber: safetyPasses.spNumber,
+        employeeId: safetyPasses.employeeId,
+        passNumber: safetyPasses.passNumber,
+        issueDate: safetyPasses.issueDate,
+        expiryDate: safetyPasses.expiryDate,
+        hazardClearanceLevel: safetyPasses.hazardClearanceLevel,
+        passImageData: safetyPasses.passImageData,
+        storageBucket: safetyPasses.storageBucket,
+        storagePath: safetyPasses.storagePath,
+        mimeType: safetyPasses.mimeType,
+        fileSizeBytes: safetyPasses.fileSizeBytes,
+        originalFilename: safetyPasses.originalFilename,
+        uploadedVia: safetyPasses.uploadedVia,
+        issuedByAdmin: safetyPasses.issuedByAdmin,
+        isActive: safetyPasses.isActive,
+        createdAt: safetyPasses.createdAt,
+        updatedAt: safetyPasses.updatedAt,
+      })
+      .from(safetyPasses)
+      .where(eq(safetyPasses.spNumber, cleanSp));
+
+    if (!row0007) return null;
+    return {
+      ...row0007,
+      expiryDateVerified: false,
+      expirySource: "UNVERIFIED",
+      uploadedAtIst: null,
+    };
   }
 
   const [legacy] = await db
@@ -126,6 +221,9 @@ export async function selectSafetyPassBySp(
 
   return {
     ...legacy,
+    expiryDateVerified: false,
+    expirySource: "UNVERIFIED",
+    uploadedAtIst: null,
     storageBucket: null,
     storagePath: null,
     mimeType: null,
@@ -138,30 +236,61 @@ export async function selectSafetyPassBySp(
 export interface SafetyPassSummaryRow {
   spNumber: string;
   passNumber: string;
+  expiryDate: string;
+  expiryDateVerified: boolean;
+  expirySource: string;
   passImageData: string;
   storagePath: string | null;
   originalFilename: string | null;
   uploadedVia: string | null;
+  uploadedAtIst: string | null;
   updatedAt: Date;
 }
 
 /**
- * Selects Safety Pass metadata for a batch of SP Numbers safely across both
- * migrated (0007) and pre-0007 legacy databases.
+ * Selects Safety Pass metadata for a batch of SP Numbers safely across pre-0007,
+ * 0007-only, and 0012-migrated databases.
  */
 export async function selectSafetyPassSummariesBySpArray(
   spArrayLiteral: string
 ): Promise<{
   migration0007Applied: boolean;
+  migration0012Applied: boolean;
   rows: SafetyPassSummaryRow[];
 }> {
-  const hasStorageCols = await hasSafetyPassStorageSchema();
+  const [hasStorageCols, has0012] = await Promise.all([
+    hasSafetyPassStorageSchema(),
+    hasSafetyPassManagement0012Schema(),
+  ]);
 
-  if (hasStorageCols) {
+  if (hasStorageCols && has0012) {
     const rows = await db
       .select({
         spNumber: safetyPasses.spNumber,
         passNumber: safetyPasses.passNumber,
+        expiryDate: safetyPasses.expiryDate,
+        expiryDateVerified: safetyPasses.expiryDateVerified,
+        expirySource: safetyPasses.expirySource,
+        passImageData: safetyPasses.passImageData,
+        storagePath: safetyPasses.storagePath,
+        originalFilename: safetyPasses.originalFilename,
+        uploadedVia: safetyPasses.uploadedVia,
+        uploadedAtIst: safetyPasses.uploadedAtIst,
+        updatedAt: safetyPasses.updatedAt,
+      })
+      .from(safetyPasses)
+      .where(
+        sql`UPPER(${safetyPasses.spNumber}) = ANY(${spArrayLiteral}::text[])`
+      );
+    return { migration0007Applied: true, migration0012Applied: true, rows };
+  }
+
+  if (hasStorageCols) {
+    const rows0007 = await db
+      .select({
+        spNumber: safetyPasses.spNumber,
+        passNumber: safetyPasses.passNumber,
+        expiryDate: safetyPasses.expiryDate,
         passImageData: safetyPasses.passImageData,
         storagePath: safetyPasses.storagePath,
         originalFilename: safetyPasses.originalFilename,
@@ -172,13 +301,23 @@ export async function selectSafetyPassSummariesBySpArray(
       .where(
         sql`UPPER(${safetyPasses.spNumber}) = ANY(${spArrayLiteral}::text[])`
       );
-    return { migration0007Applied: true, rows };
+    return {
+      migration0007Applied: true,
+      migration0012Applied: false,
+      rows: rows0007.map((r) => ({
+        ...r,
+        expiryDateVerified: false,
+        expirySource: "UNVERIFIED",
+        uploadedAtIst: null,
+      })),
+    };
   }
 
   const legacyRows = await db
     .select({
       spNumber: safetyPasses.spNumber,
       passNumber: safetyPasses.passNumber,
+      expiryDate: safetyPasses.expiryDate,
       passImageData: safetyPasses.passImageData,
       updatedAt: safetyPasses.updatedAt,
     })
@@ -189,11 +328,15 @@ export async function selectSafetyPassSummariesBySpArray(
 
   return {
     migration0007Applied: false,
+    migration0012Applied: false,
     rows: legacyRows.map((r) => ({
       ...r,
+      expiryDateVerified: false,
+      expirySource: "UNVERIFIED",
       storagePath: null,
       originalFilename: null,
       uploadedVia: "LEGACY",
+      uploadedAtIst: null,
     })),
   };
 }

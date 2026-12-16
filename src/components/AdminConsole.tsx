@@ -31,17 +31,22 @@ import type { PushDeepLinkPayload } from "@/lib/push-notifications-types";
 import LiquidGlassCard from "./LiquidGlassCard";
 import PasswordInput from "./PasswordInput";
 
-const SafetyPassModal = dynamic(() => import("./SafetyPassModal"), {
-  ssr: false,
-});
-const BulkSafetyPassUpload = dynamic(() => import("./BulkSafetyPassUpload"), {
-  ssr: false,
-});
-
 const AdminProfileDetailsUpload = dynamic(
   () => import("./AdminProfileDetailsUpload"),
   {
     ssr: false,
+  }
+);
+
+const AdminSafetyPassSection = dynamic(
+  () => import("./AdminSafetyPassSection"),
+  {
+    ssr: false,
+    loading: () => (
+      <LiquidGlassCard className="rounded-[2rem] p-8 text-center text-sm text-slate-500 dark:text-slate-300">
+        Loading Safety Pass Management Dashboard...
+      </LiquidGlassCard>
+    ),
   }
 );
 
@@ -174,6 +179,7 @@ type AdminTab =
   | "OVERVIEW"
   | "APPROVALS"
   | "EMPLOYEES"
+  | "SAFETY_PASS"
   | "SALARY_MODIFICATION"
   | "DUTY_PUNCH_MODIFICATION"
   | "ADS"
@@ -212,6 +218,9 @@ export default function AdminConsole({
   onConsumeDeepLink,
 }: AdminConsoleProps) {
   const [tab, setTab] = useState<AdminTab>("OVERVIEW");
+  const [deepLinkSafetyPassSp, setDeepLinkSafetyPassSp] = useState<
+    string | null
+  >(null);
   const [activeDeepLinkBanner, setActiveDeepLinkBanner] = useState<{
     approvalRequestId: string;
     targetSubSection: string;
@@ -221,6 +230,30 @@ export default function AdminConsole({
 
   useEffect(() => {
     if (!deepLinkRequest) return;
+
+    if (
+      deepLinkRequest.targetTab === "SAFETY_PASS" ||
+      deepLinkRequest.eventType === "SAFETY_PASS_EXPIRED"
+    ) {
+      const targetSp = (
+        deepLinkRequest.spNumber ||
+        deepLinkRequest.approvalRequestId ||
+        ""
+      )
+        .trim()
+        .toUpperCase();
+      const navTimer = window.setTimeout(() => {
+        setTab("SAFETY_PASS");
+        if (targetSp) {
+          setDeepLinkSafetyPassSp(targetSp);
+        }
+        onConsumeDeepLink?.();
+      }, 0);
+      return () => {
+        window.clearTimeout(navTimer);
+      };
+    }
+
     const navTimer = window.setTimeout(() => {
       setTab("APPROVALS");
       void onRefresh();
@@ -266,7 +299,7 @@ export default function AdminConsole({
   const [empSearch, setEmpSearch] = useState("");
   const [empPage, setEmpPage] = useState(1);
 
-  // Safety Pass & Profile Photo (DP) Management inside EMPLOYEES
+  // Profile Photo (DP) Management inside EMPLOYEES
   const [mediaSpQuery, setMediaSpQuery] = useState("");
   const [selectedMediaSp, setSelectedMediaSp] = useState("");
   const [selectedDpUrl, setSelectedDpUrl] = useState<string | null>(null);
@@ -318,49 +351,7 @@ export default function AdminConsole({
 
   const [linkSpInput, setLinkSpInput] = useState("");
 
-  const [passViewer, setPassViewer] = useState<{
-    employeeName: string;
-    spNumber: string;
-    safetyPass: SafetyPassData | null;
-    loading?: boolean;
-  } | null>(null);
-
-  const passAbortRef = useRef<AbortController | null>(null);
   const dpAbortRef = useRef<AbortController | null>(null);
-
-  const openSafetyPassViewer = async (emp: AdminEmployee) => {
-    passAbortRef.current?.abort();
-    const controller = new AbortController();
-    passAbortRef.current = controller;
-    setPassViewer({
-      employeeName: emp.fullName,
-      spNumber: emp.spNumber,
-      safetyPass: emp.safetyPass,
-      loading: true,
-    });
-    try {
-      const res = await fetch(
-        `/api/admin?safetyPassSp=${encodeURIComponent(emp.spNumber)}`,
-        { signal: controller.signal, cache: "no-store" }
-      );
-      const json = await res.json();
-      if (controller.signal.aborted) return;
-      setPassViewer({
-        employeeName: emp.fullName,
-        spNumber: emp.spNumber,
-        safetyPass: json.safetyPass || null,
-        loading: false,
-      });
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      setPassViewer({
-        employeeName: emp.fullName,
-        spNumber: emp.spNumber,
-        safetyPass: emp.safetyPass,
-        loading: false,
-      });
-    }
-  };
 
   // Load selected employee's independent Profile Photo (DP) on demand
   useEffect(() => {
@@ -454,26 +445,6 @@ export default function AdminConsole({
       records: validRows,
     });
     if (ok) setExcelPreview(null);
-  };
-
-  const handleSafetyPassFile = async (
-    spNumber: string,
-    e: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const result = String(reader.result || "");
-      await postAdmin({
-        action: "UPLOAD_SAFETY_PASS",
-        spNumber,
-        passImageData: result,
-        originalFilename: file.name,
-      });
-    };
-    reader.readAsDataURL(file);
-    e.target.value = "";
   };
 
   const handleAdminDpFile = async (
@@ -605,6 +576,7 @@ export default function AdminConsole({
       badge: data.kpis.pendingDutyApprovals + data.kpis.pendingRegistrations,
     },
     { id: "EMPLOYEES", label: "EMPLOYEES", icon: Users },
+    { id: "SAFETY_PASS", label: "SAFETY PASS", icon: ShieldCheck },
     {
       id: "SALARY_MODIFICATION",
       label: "SALARY MODIFICATION",
@@ -1240,22 +1212,21 @@ export default function AdminConsole({
       )}
 
       {/* ================================================================= */}
-      {/* TAB 3: EMPLOYEES (Safety Pass + DP Management + Master Directory) */}
+      {/* TAB 3: EMPLOYEES (DP Management + Profile Details + Master Directory) */}
       {/* ================================================================= */}
       {tab === "EMPLOYEES" && (
         <div className="lg-page-enter space-y-5">
-          {/* Dedicated Safety Pass & Employee DP Upload Card */}
+          {/* Dedicated Employee DP Upload Card */}
           <LiquidGlassCard className="rounded-[2rem] p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h4 className="text-sm font-black flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-teal-400 lg-icon-glow" />
-                  <span>Safety Pass &amp; Employee Profile Photo (DP) Management</span>
+                  <Camera className="w-4 h-4 text-cyan-400 lg-icon-glow" />
+                  <span>Employee Profile Photo (DP) Management</span>
                 </h4>
                 <p className="text-[11px] text-slate-600 dark:text-slate-300/80">
-                  Search by SP Number to view/upload Safety Pass or independently
-                  upload/replace Employee DP (strictly separate from registration
-                  face data).
+                  Search by SP Number to independently upload or replace
+                  Employee DP (strictly separate from registration face data).
                 </p>
               </div>
             </div>
@@ -1336,27 +1307,8 @@ export default function AdminConsole({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openSafetyPassViewer(selectedMediaEmployee)}
-                      className="py-2 px-2.5 rounded-xl lg-btn-glass text-[11px] font-extrabold cursor-pointer text-center"
-                    >
-                      View Safety Pass
-                    </button>
-                    <label className="py-2 px-2.5 rounded-xl lg-btn lg-btn-teal text-[11px] font-extrabold text-center cursor-pointer flex items-center justify-center gap-1">
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      <span>Upload Pass</span>
-                      <input
-                        type="file"
-                        accept="image/jpeg,image/png,image/webp"
-                        onChange={(e) =>
-                          handleSafetyPassFile(selectedMediaEmployee.spNumber, e)
-                        }
-                        className="hidden"
-                      />
-                    </label>
-                    <label className="py-2 px-2.5 rounded-xl lg-btn lg-btn-electric text-[11px] font-extrabold text-center cursor-pointer flex items-center justify-center gap-1">
+                  <div>
+                    <label className="w-full py-2 px-3 rounded-xl lg-btn lg-btn-electric text-[11px] font-extrabold text-center cursor-pointer flex items-center justify-center gap-1.5">
                       <Camera className="w-3.5 h-3.5" />
                       <span>Upload DP</span>
                       <input
@@ -1372,16 +1324,11 @@ export default function AdminConsole({
                 </div>
               ) : (
                 <div className="p-4 rounded-2xl lg-subpanel flex items-center justify-center text-center text-xs text-slate-500 dark:text-slate-400">
-                  Enter an SP Number on the left (or click Pass / DP on any
-                  employee below) to manage their Safety Pass and Profile Photo.
+                  Enter an SP Number on the left to upload or replace an
+                  employee&apos;s Profile Photo (DP).
                 </div>
               )}
             </div>
-
-            <BulkSafetyPassUpload
-              onUploadComplete={onRefresh}
-              onNotice={onNotice}
-            />
           </LiquidGlassCard>
 
           {/* 2. Employee Profile Details Upload (strictly between Safety Pass Upload & Master Data Upload) */}
@@ -1647,13 +1594,6 @@ export default function AdminConsole({
                       <td className="py-2.5 text-right whitespace-nowrap space-x-1">
                         <button
                           type="button"
-                          onClick={() => openSafetyPassViewer(emp)}
-                          className="px-2 py-1 rounded-lg bg-teal-500/15 border border-teal-400/30 text-teal-700 dark:text-teal-300 font-bold hover:bg-teal-500/25 cursor-pointer inline-flex items-center gap-1"
-                        >
-                          <ShieldCheck className="w-3 h-3" /> Pass
-                        </button>
-                        <button
-                          type="button"
                           disabled={busy}
                           onClick={() => setReregisterEmp(emp)}
                           className="px-2 py-1 rounded-lg bg-violet-500/15 border border-violet-400/30 text-violet-700 dark:text-violet-300 font-bold hover:bg-violet-500/25 cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
@@ -1745,6 +1685,18 @@ export default function AdminConsole({
             )}
           </LiquidGlassCard>
         </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 3B: SAFETY PASS MANAGEMENT DASHBOARD                          */}
+      {/* ================================================================= */}
+      {tab === "SAFETY_PASS" && (
+        <AdminSafetyPassSection
+          onRefreshGlobal={onRefresh}
+          onNotice={onNotice}
+          initialSelectedSp={deepLinkSafetyPassSp}
+          onConsumedInitialSp={() => setDeepLinkSafetyPassSp(null)}
+        />
       )}
 
       {/* ================================================================= */}
@@ -1970,32 +1922,6 @@ export default function AdminConsole({
             </div>
           </LiquidGlassCard>
         </div>
-      )}
-
-      {Boolean(passViewer) && (
-        <SafetyPassModal
-          isOpen={Boolean(passViewer)}
-          onClose={() => {
-            passAbortRef.current?.abort();
-            setPassViewer(null);
-          }}
-          employeeName={passViewer?.employeeName || ""}
-          spNumber={passViewer?.spNumber || ""}
-          safetyPass={passViewer?.safetyPass || null}
-          loading={Boolean(passViewer?.loading)}
-          downloadUrl={
-            passViewer?.spNumber
-              ? `/api/safety-pass?download=1&spNumber=${encodeURIComponent(passViewer.spNumber)}`
-              : undefined
-          }
-          onRefresh={() => {
-            if (!passViewer) return;
-            const match = (data?.employees || []).find(
-              (e) => e.spNumber === passViewer.spNumber
-            );
-            if (match) void openSafetyPassViewer(match);
-          }}
-        />
       )}
     </div>
   );
