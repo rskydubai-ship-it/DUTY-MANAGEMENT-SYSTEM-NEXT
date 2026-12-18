@@ -48,3 +48,19 @@ Either run `npm run db:push` with `DATABASE_URL` set, or execute [`drizzle/0001_
 1. Deploy this repository to Vercel and verify the live HTTPS URL.
 2. In your GitHub repository: **Settings → Secrets and variables → Actions → Variables**, add `CAPACITOR_SERVER_URL` = your live HTTPS Vercel URL.
 3. Run the **Build Duty Management System Android APK** workflow from the **Actions** tab and download `DutyManagementSystem-debug-apk`.
+
+## Offline landing screen prototype
+
+From the repository root, run `npm run build:offline-shell` using the development
+build environment. The last line prints a fresh directory under `build/`.
+Run `python scripts/test-offline-shell.py build/offline-shell-XXXXXX` with
+that directory name, Python Playwright and Chromium installed.
+
+The test serves the generated assets from disk in a fresh mobile browser context,
+blocks API calls and fails on external HTTP requests. It checks landing actions,
+employee login navigation and return to home. The packaging script depends on
+Next.js prerender output paths, so rerun this test after framework upgrades.
+
+This prototype leaves Capacitor and release packaging unchanged. It does not
+provide offline authentication, biometric processing, employee data or queued
+writes. Do not use this output as a release APK web directory.
