@@ -13,7 +13,7 @@ import fs from "node:fs";
 
 const DIRECT_NATIVE_PATH_RULES = [
   {
-    pattern: /^(?:src\/(?:components|lib|app\/(?!api\/))|public\/|scripts\/(?:build-offline-shell|verify-android-shell)\.mjs$|(?:next|postcss)\.config\.|tsconfig\.json$)/i,
+    pattern: /^(?:src\/(?:components|lib|app\/(?!api\/))|public\/|scripts\/(?:build-offline-shell|verify-android-shell|android-assets|android-target)\.mjs$|(?:next|postcss)\.config\.|tsconfig\.json$)/i,
     label: "Bundled Android frontend or build input",
   },
   { pattern: /^android\//i, label: "Native Android project files (android/**)" },

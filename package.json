@@ -5,12 +5,13 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "build:offline-shell": "next build --webpack && node scripts/build-offline-shell.mjs",
+    "build:offline-shell": "node scripts/build-offline-shell.mjs",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "android:add": "cap add android",
-    "android:sync": "bash android-native/prepare.sh && cap sync android && node scripts/verify-android-shell.mjs",
+    "android:add": "node scripts/android-debug.mjs --add",
+    "android:sync": "node scripts/android-debug.mjs --sync-only",
+    "android:debug": "node scripts/android-debug.mjs --assemble",
     "db:push": "drizzle-kit push",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate"

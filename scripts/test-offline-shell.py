@@ -12,6 +12,8 @@ errors = []
 served = set()
 api_attempts = set()
 pending = []
+login_mode = None
+actions = []
 
 
 def local_only(route):
@@ -21,6 +23,16 @@ def local_only(route):
         return route.abort()
     if url.path.startswith("/api/"):
         api_attempts.add(url.path)
+        if route.request.method == "POST":
+            assert url.path == "/api/auth"
+            actions.append(route.request.post_data_json["action"])
+            if login_mode == "invalid":
+                return route.fulfill(json={"success": False})
+            if login_mode == "denied":
+                return route.fulfill(status=401, json={"error": "Access denied"})
+            if login_mode == "timeout":
+                pending.append(route)
+                return
         if stall:
             pending.append(route)
             return
@@ -69,4 +81,40 @@ with sync_playwright() as playwright:
             page.wait_for_load_state("networkidle")
             pending.clear()
         context.close()
+    for role in ("EMPLOYEE", "ADMIN"):
+        context = browser.new_context(service_workers="block")
+        context.route("**/*", local_only)
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(origin, wait_until="networkidle")
+        # A CSP rejection happens before the route handler can see this URL.
+        assert page.evaluate("""async () => {
+            const blocked = new Promise(resolve => window.addEventListener(
+                "securitypolicyviolation", e => resolve(e.effectiveDirective), {once:true}));
+            try { await fetch("https://outside.invalid/api/health"); return false; }
+            catch { return await Promise.race([blocked, new Promise(resolve =>
+                setTimeout(() => resolve(false), 2000))]) === "connect-src"; }
+        }""")
+        page.get_by_text(role + " LOGIN", exact=True).click()
+        username = page.locator('form input[type="text"]')
+        password = page.locator('form input[type="password"]')
+        username.fill("OFFLINE")
+        password.fill("synthetic")
+        for login_mode, notice in (
+            ("blocked", "Unable to reach the server"),
+            ("denied", "Access denied"),
+            ("invalid", "Sign-in could not be confirmed"),
+            ("timeout", "Sign-in timed out"),
+        ):
+            actions.clear()
+            page.locator('form button[type="submit"]').click()
+            expect(page.get_by_role("status")).to_contain_text(notice, timeout=19000)
+            expect(username).to_have_value("OFFLINE")
+            expect(password).to_have_value("synthetic")
+            assert actions == [role + "_LOGIN"] and not context.cookies() and not errors, errors
+            print(role, login_mode, "passed")
+        for route in pending:
+            route.abort("internetdisconnected")
+        context.close()
+        pending.clear()
     browser.close()

@@ -1,20 +1,9 @@
 import type { CapacitorConfig } from "@capacitor/cli";
 
-const serverUrl = process.env.CAPACITOR_SERVER_URL?.trim();
+import { androidTarget } from "./scripts/android-target.mjs";
 
-// Use the API's HTTPS origin so existing relative fetches and HttpOnly
-// cookies keep working. Setting server.url would fetch the initial document.
-if (!serverUrl) {
-  throw new Error("CAPACITOR_SERVER_URL must specify the HTTPS API origin.");
-}
-const backend = new URL(serverUrl);
-if (
-  backend.protocol !== "https:" ||
-  backend.port || backend.username || backend.password ||
-  backend.pathname !== "/" || backend.search || backend.hash
-) {
-  throw new Error("Use a bare HTTPS API origin without credentials, path, query or custom port.");
-}
+// No remote startup URL. Existing cookie and API requests keep the same origin.
+const backend = new URL(androidTarget().origin);
 
 // Capacitor Android 7 reads server.html5mode at runtime. Disable the SPA
 // fallback so extensionless /api/* requests reach the network instead of

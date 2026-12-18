@@ -49,7 +49,7 @@ Either run `npm run db:push` with `DATABASE_URL` set, or execute [`drizzle/0001_
 2. In your GitHub repository: **Settings → Secrets and variables → Actions → Variables**, add `CAPACITOR_SERVER_URL` = your live HTTPS Vercel URL.
 3. The manual Android workflow builds a signed release and supports publication. For local development use the debug instructions below.
 
-## Android local launch (Phase 2)
+## Android local launch (Phase 2.1)
 
 ### Runtime behavior
 
@@ -71,47 +71,104 @@ asset handling in Capacitor. Review routing before adding such APIs.
 A session check, ads and Android version checks can still request the network
 after launch. Authentication, server operations and private data require a
 working backend. There is no offline login, write queue or synchronization.
-Face model files are packaged. The existing MediaPipe runtime can still request
-WASM from a CDN when camera features are used. No recognition rules changed.
+Employee and administrator login have a 15-second timeout. Rejection, timeout
+and unconfirmed responses keep the form open with its existing values and show
+an error in the existing notice. A timeout cannot establish whether the server
+finished processing a request.
 
-### Local reproduction
+### Local face runtime and network observations
 
-Use a clean generated Android project, Node 24, npm dependencies, Bash and GNU
-sed. Preserve native customizations before running sync. The preparation script
-refreshes generated icons, permissions, updater Java and FileProvider paths.
-The example uses a reserved test hostname with no working API. Use an approved
-test backend for integration testing. Only a bare default-port HTTPS origin is
-supported. In this cloud environment source `/workspace/.dms/local.sh` first
-for the offline font configuration.
+Android loads the pinned MediaPipe Tasks Vision 1.3.0 default JS loader and WASM
+binary from `/models/mediapipe/wasm`. The build verifies the package against the
+lockfile and checks both SHA-256 hashes. Review the resolver and pins before
+upgrading. The browser retains the CDN sources. The GPU, CPU and TinyFaceDetector
+fallback order, model files, thresholds and liveness checks are unchanged.
+
+A Chromium harness reproduced a POST to `https://odml.pa.googleapis.com/v1/log`
+when initializing and closing the pinned FaceLandmarker without a camera.
+The dependency's logger can flush on a timer or close. The test intercepted the
+request without forwarding it or logging payloads. Local initialization succeeded
+even with external requests blocked. The offline content security policy (CSP)
+blocked outbound connections in the test. Local WASM alone does not disable
+logging in other builds. Recheck WebView traffic on a device before drawing
+conclusions about Android network behavior.
+
+### Isolated offline debug build
+
+Use a clean local checkout of the feature branch with no environment files,
+credentials, Firebase configuration, signing customizations or existing Android
+project. Skip the database setup and release workflow above. The wrapper rejects
+credential bindings and mismatched targets. Use a clean shell with Node 24,
+Bash, GNU sed, Python Playwright and Chromium. For assembly, set `JAVA_HOME` to a
+JDK 21 installation and `ANDROID_HOME` to an Android SDK with platform 35,
+Build Tools 35.0.0 and platform-tools. Dependency downloads and Next.js font
+fetching may need internet on the build host. The cloud tests used local font
+responses. The offline restriction applies to the debug app.
 
 ```bash
+export DMS_ANDROID_TARGET=offline
 export CAPACITOR_SERVER_URL=https://offline.invalid
+npm ci
 npm run build:offline-shell
-# Only if android/ does not exist
+# Only on first use, when android/ is absent
 npm run android:add
 npm run android:sync
-node --test scripts/test-android-shell.mjs
-python scripts/test-offline-shell.py android/app/src/main/assets/public
 npm run typecheck
 npm run lint
+node --test scripts/test-android-shell.mjs
+python scripts/test-offline-shell.py android/app/src/main/assets/public
+python scripts/test-local-mediapipe.py
+npm run android:debug
 ```
 
-The shell build replaces generated `build/offline-shell/`. Keep the same build
-directory for archive verification. The Python test needs Playwright and Chromium.
-With an authorized Android SDK 35, build-tools 35.0.0 and JDK 21, a debug-only
-check from a fresh local project is:
+The shell build replaces `build/offline-shell/`. The wrapper refreshes generated
+native files, adds a debug-only manifest overlay removing INTERNET, and checks
+staged HTML, chunks, styles, fonts, model files and WASM. It runs only
+`:app:assembleDebug` with a fresh Android user home, then verifies the package
+ID, debuggable flag, permissions, certificate and exact shell bytes. It expects
+the SDK's generated debug key and rejects the permanent certificate. Do not use
+an APK from an unsuccessful run. No upload step is included.
 
-```bash
-(cd android && ./gradlew :app:assembleDebug)
-node scripts/verify-android-shell.mjs android/app/build/outputs/apk/debug/app-debug.apk
-```
+### Separate online integration target
 
-Use a separate test device or emulator. The package ID matches production and
-a debug signature cannot replace the signed app. Never uninstall a user's app
-to run this test. Push integration needs its own approved Firebase test setup.
-Do not use the release workflow for local tests.
+Only with an approved isolated test backend, private DNS and trusted HTTPS,
+set `DMS_ANDROID_TARGET=integration` and
+`CAPACITOR_SERVER_URL=https://dms-integration.test`. Rebuild the shell and use
+the wrapper in a separate clean project. This mode retains INTERNET and omits
+the offline CSP. The offline-only tests above expect the offline target.
+Never route the integration hostname to production. No Firebase configuration
+is provisioned, so push registration requires separate review. Neither target
+uses the GitHub release workflow. Existing main release checks still apply and
+the release origin is restricted to the project's canonical production host.
 
-### Review record
+### Testing on an isolated phone
+
+Use a fresh emulator or dedicated phone without the production app. The package
+ID is shared and a fresh debug certificate is created per assembly. Never
+uninstall a user's app or bypass a signature mismatch.
+
+1. After successful verification, enable USB debugging and authorize the test
+   computer. Check `adb devices` and `adb shell pm list packages com.dutymanagement.system`.
+   Stop if the package is present. Disable Wi-Fi and mobile data and enable
+   airplane mode before first launch.
+2. Run `adb install android/app/build/outputs/apk/debug/app-debug.apk`. Open
+   the app, check all four actions, and navigate to both login screens.
+   Use only synthetic inputs. Check errors, retained values and no dashboard.
+3. Open Register and tap Capture. Check camera permission and local model
+   loading without submitting anything. Retest after force-stop and reboot.
+   Verify that the WebView can intercept local HTTPS assets without INTERNET.
+   Inspect network traffic without recording personal data or credentials.
+4. Successful login, logout, session restoration and online API behavior require
+   the separate integration build. Never use real production data for checks.
+
+### Phase 2.1 rollback
+
+After approval, revert only the Phase 2.1 commit with a new commit on this
+feature branch, preserving `7e03b23` and `a68a612`. Regenerate the ignored
+Android project and shell in a clean test checkout. No database or production
+signing rollback is needed.
+
+### Historical Phase 2 review record
 
 | File | Change |
 |---|---|
@@ -150,7 +207,7 @@ database changes or production services are needed for these local checks.
   behavior, native camera and biometric processing, sign-in, push, updater,
   sharing and server-backed workflows remain unverified.
 
-### Required device checks before release
+### Historical Phase 2 device checklist
 
 1. Install a debug build on a fresh isolated device. Disable networking before
    first launch. Verify the four actions and navigation, then repeat after
@@ -162,7 +219,7 @@ database changes or production services are needed for these local checks.
    back navigation, push and update checking. Compare screens to the baseline.
    Verify the actual built APK with the matching shell directory.
 
-### Rollback
+### Historical Phase 2 rollback
 
 After review, revert only the Phase 2 commit with a new revert commit on this
 feature branch. Keep Phase 1 (`a68a612`) intact. Regenerate an isolated Android
