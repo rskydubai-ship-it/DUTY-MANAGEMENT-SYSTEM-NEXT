@@ -51,12 +51,19 @@ with sync_playwright() as playwright:
         api_attempts.clear()
         served.clear()
         context = browser.new_context(
-            service_workers="block", viewport={"width": 360, "height": 800}
+            service_workers="block", offline=True, viewport={"width": 360, "height": 800}
         )
         context.route("**/*", local_only)
         page = context.new_page()
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(origin, wait_until="load" if stall else "networkidle")
+        assert page.evaluate("navigator.onLine === false")
+        assert page.evaluate("""async () => {
+            await document.fonts.ready;
+            return Array.from(document.fonts).some(font => font.status === 'loaded') &&
+                Array.from(document.styleSheets).some(sheet => sheet.href?.startsWith(
+                    location.origin + '/_next/static/css/') && sheet.cssRules.length > 0);
+        }""")
         for label in ("DUTY PUNCH", "EMPLOYEE LOGIN", "ADMIN LOGIN", "REGISTER"):
             expect(page.get_by_text(label, exact=True)).to_be_visible()
         for label, name in (
@@ -80,9 +87,16 @@ with sync_playwright() as playwright:
                 route.abort("internetdisconnected")
             page.wait_for_load_state("networkidle")
             pending.clear()
+        else:
+            page.goto(origin + "/offline.html")
+            page.get_by_role("button", name="Retry Connection").click()
+            expect(page).to_have_url(origin + "/")
+            expect(page.get_by_text("DUTY PUNCH", exact=True)).to_be_visible()
+            assert not errors, errors
+            print("Offline fallback retry returned to the local root")
         context.close()
     for role in ("EMPLOYEE", "ADMIN"):
-        context = browser.new_context(service_workers="block")
+        context = browser.new_context(service_workers="block", offline=True)
         context.route("**/*", local_only)
         page = context.new_page()
         page.on("pageerror", lambda error: errors.append(str(error)))

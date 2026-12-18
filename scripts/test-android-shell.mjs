@@ -5,6 +5,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import test from "node:test";
 import JSZip from "jszip";
+import { verifyDebugMetadata } from "./verify-debug-apk.mjs";
 import { androidTarget } from "./android-target.mjs";
 import { verifyAndroidShell } from "./verify-android-shell.mjs";
 
@@ -22,6 +23,7 @@ test("Android test targets fail closed without an exact local test pair", () => 
     { ...integration, CAPACITOR_SERVER_URL: offline.CAPACITOR_SERVER_URL },
     { ...offline, CAPACITOR_SERVER_URL: "https://offline.invalid/path" },
     { ...offline, CAPACITOR_SERVER_URL: "https://offline.invalid.example.org" },
+    { ...offline, Android_Keystore_Base64: "fixture" },
     { ...offline, ANDROID_KEYSTORE_BASE64: "fixture" },
     { ...offline, ANDROID_GOOGLE_SERVICES_JSON_BASE64: "fixture" },
     { ...offline, NEXT_PUBLIC_SUPABASE_URL: "fixture" },
@@ -82,4 +84,42 @@ test("Android assets match the shell and require local startup", async (t) => {
   zip.file(marker, original);
   zip.remove("assets/public/_next/static/chunks");
   await assert.rejects(checkArchive(), /Missing APK asset/);
+});
+
+test("Debug metadata parser accepts Windows output and rejects unsafe APK metadata", () => {
+  // Synthetic tool output only. Real APKs must pass apksigner before this check.
+  const debugDigest = "a1".repeat(32);
+  const camera = "android.permission.CAMERA";
+  const internet = "android.permission.INTERNET";
+  const metadata = {
+    mode: "offline", debugDigest,
+    badging: [
+      "package: name='com.dutymanagement.system' versionCode='1' versionName='1.0'",
+      "application-debuggable",
+      "launchable-activity: name='com.dutymanagement.system.MainActivity' label='' icon=''",
+    ].join("\r\n"),
+    signature: [
+      "Verifies", "Number of signers: 1", "Signer #1 certificate DN: CN=Android Debug,O=Android,C=US",
+      "Signer #1 certificate SHA-256 digest: " + debugDigest,
+    ].join("\r\n"),
+    manifest: camera, permissions: camera,
+  };
+  verifyDebugMetadata(metadata);
+  const pin = "c5761e94832b42f463d8a2fa72957562f623c49ece74e739e38af8d68e2162c2";
+  assert.throws(() => verifyDebugMetadata({
+    ...metadata, signature: metadata.signature.replace(debugDigest, pin), debugDigest: pin,
+  }), /unexpected debug signer/);
+  for (const change of [
+    { mode: "integration" },
+    { permissions: camera + " " + internet },
+    { manifest: camera + " " + internet },
+    { manifest: "" },
+    { debugDigest: "f1".repeat(32) },
+    { signature: metadata.signature.replace("Verifies", "DOES NOT VERIFY") },
+    { signature: metadata.signature.replace("Android Debug", "Other") },
+    { badging: metadata.badging.replace("versionCode='1'", "versionCode='2'") },
+    { badging: metadata.badging.replace("versionName='1.0'", "versionName='2.0'") },
+    { badging: metadata.badging.replace("com.dutymanagement.system", "com.example") },
+    { badging: metadata.badging.replace("application-debuggable", "") },
+  ]) assert.throws(() => verifyDebugMetadata({ ...metadata, ...change }));
 });

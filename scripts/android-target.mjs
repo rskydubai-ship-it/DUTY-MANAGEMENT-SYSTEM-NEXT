@@ -10,7 +10,7 @@ export function androidTarget(env = process.env) {
   const origin = env.CAPACITOR_SERVER_URL;
   if (mode === "offline" || mode === "integration") {
     if (env.GITHUB_ACTIONS || Object.keys(env).some(key =>
-      /^(ANDROID_(KEYSTORE|KEY_|SIGNING|GOOGLE_SERVICES)|FIREBASE_|GOOGLE_APPLICATION_CREDENTIALS|ORG_GRADLE_PROJECT_|DATABASE_URL|SUPABASE_|NEXT_PUBLIC_SUPABASE_|NEXT_PUBLIC_FIREBASE_)/.test(key)
+      /^(ANDROID_(KEYSTORE|KEY_|SIGNING|GOOGLE_SERVICES)|FIREBASE_|GOOGLE_APPLICATION_CREDENTIALS|ORG_GRADLE_PROJECT_|DATABASE_URL|SUPABASE_|NEXT_PUBLIC_SUPABASE_|NEXT_PUBLIC_FIREBASE_)/i.test(key)
     )) {
       throw new Error("Use a local environment without signing, Firebase or database bindings.");
     }

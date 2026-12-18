@@ -40,7 +40,7 @@ with sync_playwright() as playwright:
     for meta in ("", policy):
         external = set()
         loaded = set()
-        context = browser.new_context(service_workers="block")
+        context = browser.new_context(service_workers="block", offline=True)
         context.route("**/*", local_only)
         page = context.new_page()
         page.goto("https://offline.invalid")
@@ -68,13 +68,14 @@ with sync_playwright() as playwright:
     # This emulates the platform indicator only, not a native WebView or plugin.
     meta = None
     loaded, external, warnings = set(), set(), []
-    context = browser.new_context(service_workers="block")
+    context = browser.new_context(service_workers="block", offline=True)
     context.route("**/*", local_only)
     context.add_init_script("""window.androidBridge = {};
         Object.defineProperty(navigator, "mediaDevices", {value: undefined});""")
     page = context.new_page()
     page.on("console", lambda msg: warnings.append(msg.text) if "[Biometrics]" in msg.text else None)
     page.goto("https://offline.invalid", wait_until="networkidle")
+    assert page.evaluate("navigator.onLine === false")
     page.get_by_text("REGISTER", exact=True).click()
     page.get_by_role("button", name="Capture", exact=True).click()
     page.wait_for_function("""() => performance.getEntriesByType('resource').some(

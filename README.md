@@ -49,7 +49,7 @@ Either run `npm run db:push` with `DATABASE_URL` set, or execute [`drizzle/0001_
 2. In your GitHub repository: **Settings → Secrets and variables → Actions → Variables**, add `CAPACITOR_SERVER_URL` = your live HTTPS Vercel URL.
 3. The manual Android workflow builds a signed release and supports publication. For local development use the debug instructions below.
 
-## Android local launch (Phase 2.1)
+## Android local launch (Phase 2.2)
 
 ### Runtime behavior
 
@@ -93,13 +93,92 @@ blocked outbound connections in the test. Local WASM alone does not disable
 logging in other builds. Recheck WebView traffic on a device before drawing
 conclusions about Android network behavior.
 
+### Windows offline debug build
+
+Use a clean copy of this feature branch including Phase 2.2. Use a short local
+path and a clean PowerShell session without service credentials. Install Git,
+Node.js 24, JDK 21 and the [Android command-line tools](https://developer.android.com/studio#command-line-tools-only).
+Extract the SDK tools so that `cmdline-tools\latest\bin\sdkmanager.bat`
+exists under your SDK root. Android Studio, Bash, GNU sed and a separate Gradle
+installation are unnecessary. From the repository root, substitute your actual
+JDK and SDK locations. Review SDK license prompts locally.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$env:JAVA_HOME = 'C:\Java\jdk-21'
+$env:ANDROID_HOME = 'C:\Android\Sdk'
+$env:Path = "$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:Path"
+node.exe --version
+javac.exe -version
+& "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat" "--sdk_root=$env:ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+if ($LASTEXITCODE -ne 0) { throw 'SDK setup failed' }
+.\scripts\build-offline-debug.ps1
+```
+
+The script checks the branch and target, sets the reserved offline origin for
+this process, installs locked npm packages if `node_modules` is absent, builds
+the shell, prepares Capacitor, runs archive tests and invokes the debug wrapper.
+Use `.\scripts\build-offline-debug.ps1 -ShellOnly` to skip Android assembly.
+If PowerShell blocks scripts, follow your organization's signing policy.
+No automatic installation, upload or release tasks are included. The wrapper
+uses the generated Gradle wrapper JAR and the Build Tools apksigner JAR via
+Java. A debug-only Gradle init script selects Build Tools 35.0.0 and refuses a
+signer outside the isolated Android home. All build dependencies still need
+to be obtainable on the **host**. Do not supply signing or Firebase secrets.
+
+Only use the output if the script finishes with `Verified local debug APK`.
+Check that the SHA-256 matches the printed value. Inspect the compiled
+manifest, packaged version, permissions and signature independently if desired.
+
+```powershell
+$apk = 'android\app\build\outputs\apk\debug\app-debug.apk'
+$tools = "$env:ANDROID_HOME\build-tools\35.0.0"
+Get-FileHash -Algorithm SHA256 $apk
+& "$tools\apksigner.bat" verify --verbose --print-certs $apk
+if ($LASTEXITCODE -ne 0) { throw 'Invalid signature' }
+& "$tools\aapt2.exe" dump badging $apk
+& "$tools\aapt2.exe" dump permissions $apk
+& "$tools\aapt2.exe" dump xmltree $apk --file AndroidManifest.xml
+```
+
+Expected debug metadata is `com.dutymanagement.system`, versionName `1.0`,
+versionCode `1`, debuggable, one fresh Android Debug signer, CAMERA present,
+INTERNET absent. A failed run may leave an old or unverified file. Never install
+such a file. Production version assignment and release signing stay separate.
+
+### Why an offline HTTPS origin can work
+
+The offline document origin is `https://offline.invalid/`. Capacitor intercepts
+requests in-process. It opens `assets/public/index.html` at the root and loads
+local files such as scripts, CSS, fonts, models and WASM through Android assets.
+No listening HTTPS server, DNS resolution or certificate is needed for those
+intercepted responses. The packaged `offline.html` handles main-frame errors
+and retries the local root. Failed API subrequests do not trigger this fallback.
+
+Without INTERNET, [WebSettings](https://developer.android.com/reference/android/webkit/WebSettings#getBlockNetworkLoads())
+defaults to blocking network loads. In the reviewed upstream Chromium WebView
+[network helper](https://chromium.googlesource.com/chromium/src/+/main/android_webview/browser/network_service/net_helpers.cc),
+blocked network loads apply cache-only flags to HTTPS. The
+[request loader](https://chromium.googlesource.com/chromium/src/+/main/android_webview/browser/network_service/aw_proxying_url_loader_factory.cc)
+still dispatches interception for ordinary HTTPS requests. Capacitor supplies
+the streams directly, so a preexisting HTTP cache entry is not required by this
+source path. The debug manifest removes INTERNET from lower-priority manifests.
+The APK verifier checks the compiled manifest for the actual result.
+
+The PowerShell shell-only run and offline Chromium tests were exercised on
+Linux. Android assembly, Windows execution and a real WebView cold start still
+require validation. If a device fails to launch, stop and preserve the missing
+INTERNET permission. Record the OS, WebView provider/version, requested path
+and error code without personal data. Check intercept callbacks and response
+types before proposing changes. Do not swap in a remote URL or enable networking.
+
 ### Isolated offline debug build
 
 Use a clean local checkout of the feature branch with no environment files,
 credentials, Firebase configuration, signing customizations or existing Android
 project. Skip the database setup and release workflow above. The wrapper rejects
 credential bindings and mismatched targets. Use a clean shell with Node 24,
-Bash, GNU sed, Python Playwright and Chromium. For assembly, set `JAVA_HOME` to a
+Python Playwright and Chromium for the optional browser tests. For assembly, set `JAVA_HOME` to a
 JDK 21 installation and `ANDROID_HOME` to an Android SDK with platform 35,
 Build Tools 35.0.0 and platform-tools. Dependency downloads and Next.js font
 fetching may need internet on the build host. The cloud tests used local font
@@ -148,10 +227,12 @@ ID is shared and a fresh debug certificate is created per assembly. Never
 uninstall a user's app or bypass a signature mismatch.
 
 1. After successful verification, enable USB debugging and authorize the test
-   computer. Check `adb devices` and `adb shell pm list packages com.dutymanagement.system`.
+   computer. Check `adb devices` for exactly one test device and run
+   `adb shell pm list packages -u com.dutymanagement.system`.
    Stop if the package is present. Disable Wi-Fi and mobile data and enable
    airplane mode before first launch.
-2. Run `adb install android/app/build/outputs/apk/debug/app-debug.apk`. Open
+2. Run `adb install -R android/app/build/outputs/apk/debug/app-debug.apk`.
+   Uppercase `-R` forbids replacement. Stop if unsupported or unsuccessful. Open
    the app, check all four actions, and navigate to both login screens.
    Use only synthetic inputs. Check errors, retained values and no dashboard.
 3. Open Register and tap Capture. Check camera permission and local model
@@ -161,7 +242,13 @@ uninstall a user's app or bypass a signature mismatch.
 4. Successful login, logout, session restoration and online API behavior require
    the separate integration build. Never use real production data for checks.
 
-### Phase 2.1 rollback
+### Phase 2.2 rollback
+
+After approval, revert only the Phase 2.2 commit on the feature branch.
+Use a fresh generated Android project for the restored Phase 2.1 scripts.
+There is no data or signing migration.
+
+### Historical Phase 2.1 rollback
 
 After approval, revert only the Phase 2.1 commit with a new commit on this
 feature branch, preserving `7e03b23` and `a68a612`. Regenerate the ignored
