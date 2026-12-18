@@ -1,0 +1,20 @@
+// Loaded only by the local debug wrapper. Avoid AGP selecting older default
+// build tools or downloading missing SDK components during assembly.
+gradle.beforeProject { project ->
+    ['com.android.application', 'com.android.library'].each { plugin ->
+        project.pluginManager.withPlugin(plugin) {
+            project.androidComponents.finalizeDsl { config ->
+                config.buildToolsVersion = '35.0.0'
+                if (plugin == 'com.android.application') {
+                    def signing = config.buildTypes.debug.signingConfig
+                    def expected = new File(System.getenv('ANDROID_USER_HOME'), 'debug.keystore')
+                    if (signing?.name != 'debug' ||
+                        signing.storeFile?.canonicalFile != expected.canonicalFile ||
+                        !signing.keyAlias.equalsIgnoreCase('AndroidDebugKey')) {
+                        throw new GradleException('Refusing a non-isolated debug signing configuration.')
+                    }
+                }
+            }
+        }
+    }
+}

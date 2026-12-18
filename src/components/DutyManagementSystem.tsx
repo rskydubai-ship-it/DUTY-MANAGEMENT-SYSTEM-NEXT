@@ -182,8 +182,8 @@ function getShiftTimingLabel(code: string): string {
 const ALREADY_PUNCHED_IN_NOTICE =
   "Already Registered! You have already punched in for this duty.";
 
-// Verified Account 1 Production public latest-APK download URL (never shares Preview or localhost URLs)
-const PUBLIC_APP_URL = "https://duty-management-system-next.vercel.app";
+// Android test builds share only their isolated test origin.
+const PUBLIC_APP_URL = process.env.NEXT_PUBLIC_DMS_TEST_ORIGIN || "https://duty-management-system-next.vercel.app";
 const LATEST_APK_SHARE_URL = `${PUBLIC_APP_URL}/api/app/latest-apk`;
 
 const CUSTOMER_SUPPORT_EMAIL = "tskydubai@gmail.com";
@@ -1121,18 +1121,51 @@ export default function DutyManagementSystem() {
     setShareModalOpen(true);
   };
 
+  const requestLogin = async (role: "EMPLOYEE" | "ADMIN") => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const credentials = role === "ADMIN" ? adminLogin : empLogin;
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: `${role}_LOGIN`, ...credentials }),
+        signal: controller.signal,
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        const fallback = role === "ADMIN" ? "Admin login failed." : "Login failed.";
+        showNotice("error", typeof json?.error === "string" && json.error ? json.error : fallback);
+        return null;
+      }
+
+      const id = role === "ADMIN" ? json?.username : json?.spNumber;
+      if (
+        json?.success !== true || json.role !== role ||
+        typeof id !== "string" || !id.trim() ||
+        typeof json.fullName !== "string" || !json.fullName.trim()
+      ) {
+        showNotice("error", "Sign-in could not be confirmed. Please try again.");
+        return null;
+      }
+      return json;
+    } catch (error) {
+      const message = controller.signal.aborted
+        ? "Sign-in timed out. Check your connection and try again."
+        : error instanceof SyntaxError
+          ? "Sign-in could not be confirmed. Please try again."
+          : "Unable to reach the server. Check your internet connection and try again.";
+      showNotice("error", message);
+      return null;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
+
   const handleEmployeeLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "EMPLOYEE_LOGIN", ...empLogin }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      showNotice("error", json.error || "Login failed.");
-      return;
-    }
+    const json = await requestLogin("EMPLOYEE");
+    if (!json) return;
     invalidatePortalCache();
     // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
     setSession({
@@ -1146,16 +1179,8 @@ export default function DutyManagementSystem() {
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "ADMIN_LOGIN", ...adminLogin }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      showNotice("error", json.error || "Admin login failed.");
-      return;
-    }
+    const json = await requestLogin("ADMIN");
+    if (!json) return;
     adminDataLoadedRef.current = false;
     invalidatePortalCache();
     // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)

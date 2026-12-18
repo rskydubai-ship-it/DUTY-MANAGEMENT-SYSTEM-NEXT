@@ -18,6 +18,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { verifyAndroidShell } from "./verify-android-shell.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -106,7 +107,7 @@ function fail(reason, details = {}) {
   process.exit(1);
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.apk || !fs.existsSync(opts.apk)) {
     fail("APK file does not exist.", { apk: opts.apk });
@@ -341,18 +342,9 @@ function main() {
         actual: capCfg.appId,
       });
     }
-    const serverUrl = String(capCfg.server?.url || "").replace(/\/+$/, "");
-    if (!serverUrl.startsWith("https://")) {
-      fail("Packaged capacitor.config.json server.url must use https://.", {
-        serverUrl,
-      });
-    }
-    if (opts.expectedServerUrl && serverUrl !== opts.expectedServerUrl) {
-      fail("Packaged server.url does not match expected backend URL.", {
-        expected: opts.expectedServerUrl,
-        actual: serverUrl,
-      });
-    }
+    const serverUrl = opts.expectedServerUrl;
+    if (!serverUrl) fail("Expected HTTPS API origin is required.");
+    const verifiedShellFiles = await verifyAndroidShell(serverUrl, opts.apk);
 
     const plugins = JSON.parse(capPluginsRaw);
     const pkgs = plugins.map((p) => p.pkg);
@@ -397,7 +389,8 @@ function main() {
       filePathsResource,
       firebaseGoogleServicesApplied,
       buildTarget: opts.allowStagingPreview ? "staging-preview" : "production",
-      serverUrl,
+      apiOrigin: serverUrl,
+      verifiedShellFiles,
       plugins: pkgs,
     };
 
@@ -415,4 +408,4 @@ function main() {
   }
 }
 
-main();
+await main();
