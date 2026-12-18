@@ -1,6 +1,6 @@
 // Package the prerendered public landing screen only. Never copy server code,
 // authenticated HTML, API responses, or the entire .next directory.
-import { cp, mkdir, mkdtemp, readFile, stat } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 const html = await readFile(".next/server/app/index.html", "utf8");
@@ -16,6 +16,7 @@ for (const [source, dest] of [
   ["public/app-logo.png", "app-logo.png"],
   ["src/app/icon.png", "icon.png"],
   ["src/app/apple-icon.png", "apple-icon.png"],
+  ["public/models", "models"],
   ["public/offline.html", "offline.html"],
 ]) {
   await cp(source, join(output, dest), { recursive: true });
@@ -26,4 +27,8 @@ for (const [, asset] of html.matchAll(/(?:href|src)="(\/[^"?]+)(?:\?[^"]*)?"/g))
     throw new Error("Missing offline asset: " + asset);
   }
 }
-console.log(output);
+// Only replace our own generated directory, after validating the new shell.
+const webDir = "build/offline-shell";
+await rm(webDir, { recursive: true, force: true });
+await rename(output, webDir);
+console.log(webDir);

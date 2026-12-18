@@ -10,7 +10,7 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "android:add": "cap add android",
-    "android:sync": "cap sync android",
+    "android:sync": "bash android-native/prepare.sh && cap sync android && node scripts/verify-android-shell.mjs",
     "db:push": "drizzle-kit push",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate"

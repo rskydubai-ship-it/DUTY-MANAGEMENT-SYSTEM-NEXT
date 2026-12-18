@@ -79,26 +79,8 @@
     <script>
       (function () {
         var btn = document.getElementById("retry-btn");
-        var meta = document.getElementById("meta");
-        var serverUrl = "";
-        try {
-          if (
-            window.Capacitor &&
-            window.Capacitor.config &&
-            window.Capacitor.config.server &&
-            window.Capacitor.config.server.url
-          ) {
-            serverUrl = window.Capacitor.config.server.url;
-            meta.textContent = serverUrl;
-          }
-        } catch (e) {}
-
         btn.addEventListener("click", function () {
-          if (serverUrl) {
-            window.location.replace(serverUrl);
-          } else {
-            window.location.reload();
-          }
+          window.location.replace("/");
         });
       })();
     </script>
