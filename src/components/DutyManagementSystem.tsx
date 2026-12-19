@@ -641,10 +641,15 @@ export default function DutyManagementSystem() {
       setPortalData((prev) =>
         prev ? { ...prev, safetyPass: json.safetyPass || null } : prev
       );
+    } catch {
+      showNotice(
+        "error",
+        "Unable to load Safety Pass right now. Check your internet connection and try again."
+      );
     } finally {
       setPassImageLoading(false);
     }
-  }, [session]);
+  }, [session, showNotice]);
 
   const handleOpenProfileDetails = useCallback(async () => {
     setProfileDetailsOpen(true);
@@ -694,9 +699,15 @@ export default function DutyManagementSystem() {
   }, [session, portalData]);
 
   // Restore session on mount using lightweight endpoint (?lite=1 skips heavy image blobs)
+  // Bounded 10s timeout ensures a stalled network never blocks auth resolution or ads/UI.
   const restoreSession = useCallback(async () => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
     try {
-      const res = await fetch("/api/auth?lite=1", { cache: "no-store" });
+      const res = await fetch("/api/auth?lite=1", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       const json = await res.json();
       if (json.authenticated && json.session) {
         setSession(json.session);
@@ -704,8 +715,9 @@ export default function DutyManagementSystem() {
         setSession(null);
       }
     } catch {
-      // offline or DB not yet ready
+      // offline, timeout, or DB not yet ready — remain unauthenticated safely
     } finally {
+      window.clearTimeout(timeout);
       setAuthResolved(true);
     }
   }, []);
@@ -978,25 +990,44 @@ export default function DutyManagementSystem() {
   }, [authResolved, session, loadAdminDashboard]);
 
   const handleLogout = async () => {
-    if (session?.role === "ADMIN") {
-      await deactivateCurrentAdminPushDeviceOnLogout();
+    let serverLogoutOk = true;
+    try {
+      if (session?.role === "ADMIN") {
+        await deactivateCurrentAdminPushDeviceOnLogout();
+      }
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 8_000);
+      try {
+        const res = await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "LOGOUT" }),
+          signal: controller.signal,
+        });
+        if (!res.ok) serverLogoutOk = false;
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    } catch {
+      serverLogoutOk = false;
+    } finally {
+      setSession(null);
+      setAdminData(null);
+      adminDataLoadedRef.current = false;
+      loginAdsLoadedRef.current = false;
+      setAdsDismissed(false);
+      setLoginAds([]);
+      invalidatePortalCache();
+      setPortalData(null);
+      setScreen("LANDING");
+      setHistoryStack([]);
+      showNotice(
+        "success",
+        serverLogoutOk
+          ? "Signed out securely."
+          : "Signed out on this device. Reconnect to complete server sign-out."
+      );
     }
-    await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "LOGOUT" }),
-    });
-    setSession(null);
-    setAdminData(null);
-    adminDataLoadedRef.current = false;
-    loginAdsLoadedRef.current = false;
-    setAdsDismissed(false);
-    setLoginAds([]);
-    invalidatePortalCache();
-    setPortalData(null);
-    setScreen("LANDING");
-    setHistoryStack([]);
-    showNotice("success", "Signed out securely.");
   };
 
   const copyTextToClipboard = async (text: string): Promise<boolean> => {
@@ -1246,46 +1277,60 @@ export default function DutyManagementSystem() {
 
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "FORGOT_PASSWORD", ...forgotForm }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      showNotice("error", json.error || "Password reset failed.");
-      return;
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "FORGOT_PASSWORD", ...forgotForm }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showNotice("error", json.error || "Password reset failed.");
+        return;
+      }
+      showNotice("success", json.message);
+      setForgotMode(false);
+    } catch {
+      showNotice(
+        "error",
+        "Unable to reach the server. Password reset requires an internet connection."
+      );
     }
-    showNotice("success", json.message);
-    setForgotMode(false);
   };
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegSuccessMsg(null);
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "REGISTER", ...regForm }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      showNotice("error", json.error || "Registration failed.");
-      return;
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "REGISTER", ...regForm }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showNotice("error", json.error || "Registration failed.");
+        return;
+      }
+      setRegSuccessMsg(json.message);
+      showNotice("success", json.message);
+      setRegForm({
+        spNumber: "",
+        skillMatrix: "",
+        phoneNumber: "",
+        password: "",
+        confirmPassword: "",
+        facePhotoData: "",
+        faceDescriptor: "",
+        requireAdminApproval: true,
+      });
+      setRegValidation({ state: "idle" });
+    } catch {
+      showNotice(
+        "error",
+        "Unable to reach the server. Registration requires an internet connection."
+      );
     }
-    setRegSuccessMsg(json.message);
-    showNotice("success", json.message);
-    setRegForm({
-      spNumber: "",
-      skillMatrix: "",
-      phoneNumber: "",
-      password: "",
-      confirmPassword: "",
-      facePhotoData: "",
-      faceDescriptor: "",
-      requireAdminApproval: true,
-    });
-    setRegValidation({ state: "idle" });
   };
 
   const handleLookupDutyIn = async (e: React.FormEvent) => {

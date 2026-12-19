@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Loader2,
 } from "lucide-react";
+import { Capacitor } from "@capacitor/core";
 import {
   analyzeLiveFaceFrame,
   captureVerifiedBiometric,
@@ -20,6 +21,20 @@ import {
   type LiveFrameAnalysis,
 } from "@/lib/face-client";
 import { FACE_NOT_DETECTED_MESSAGE } from "@/lib/biometrics";
+
+function getModelLoadErrorMessage(): string {
+  const isAndroid = (() => {
+    try {
+      return Capacitor.getPlatform() === "android";
+    } catch {
+      return false;
+    }
+  })();
+  if (isAndroid || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+    return "Unable to load local biometric face recognition models. Please retry or close and reopen the app.";
+  }
+  return "Unable to load biometric face recognition models. Please check your internet connection and retry.";
+}
 
 interface FaceCaptureModalProps {
   isOpen: boolean;
@@ -49,6 +64,14 @@ export default function FaceCaptureModal({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const trackerRef = useRef<LivenessSessionTracker>(new LivenessSessionTracker());
   const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -152,9 +175,7 @@ export default function FaceCaptureModal({
           if (!cancelled) {
             setModelsLoading(false);
             setModelsReady(false);
-            setModelError(
-              "Unable to load biometric face recognition models. Please check your internet connection and retry."
-            );
+            setModelError(getModelLoadErrorMessage());
           }
         });
     }, 0);
@@ -224,15 +245,15 @@ export default function FaceCaptureModal({
     setModelsLoading(true);
     void initBiometricEngine()
       .then(() => {
+        if (!mountedRef.current) return;
         setModelsReady(true);
         setModelsLoading(false);
       })
       .catch(() => {
+        if (!mountedRef.current) return;
         setModelsLoading(false);
         setModelsReady(false);
-        setModelError(
-          "Unable to load biometric face recognition models. Please check your internet connection and retry."
-        );
+        setModelError(getModelLoadErrorMessage());
       });
   };
 
@@ -260,6 +281,7 @@ export default function FaceCaptureModal({
         trackerRef.current
       );
 
+      if (!mountedRef.current) return;
       if (!result.ok) {
         setCaptureError(result.error || FACE_NOT_DETECTED_MESSAGE);
         return;
@@ -270,9 +292,13 @@ export default function FaceCaptureModal({
         faceDescriptor: result.faceDescriptor,
       });
     } catch {
-      setCaptureError(FACE_NOT_DETECTED_MESSAGE);
+      if (mountedRef.current) {
+        setCaptureError(FACE_NOT_DETECTED_MESSAGE);
+      }
     } finally {
-      setCapturing(false);
+      if (mountedRef.current) {
+        setCapturing(false);
+      }
     }
   };
 
