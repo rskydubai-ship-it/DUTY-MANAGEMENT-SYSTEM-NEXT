@@ -276,8 +276,28 @@ export default function DutyManagementSystem() {
     useState<AdvertisementPlaybackMode>(AD_DEFAULT_PLAYBACK_MODE);
   const [adsDismissed, setAdsDismissed] = useState(false);
   const loginAdsLoadedRef = useRef(false);
-  // Tracks when a device-local logout could not reach the server so reconnecting
-  // completes server sign-out instead of restoring the old cookie session.
+  // Minimal non-sensitive persistent marker (`"1"`) set when a device-local logout
+  // could not reach the server. Survives force-stop, process kill, and phone reboot
+  // so reconnecting/restarting completes server sign-out instead of restoring the old session.
+  const PENDING_SERVER_LOGOUT_KEY = "dms.pendingServerLogout";
+  const readPendingServerLogout = useCallback(() => {
+    try {
+      return window.localStorage.getItem(PENDING_SERVER_LOGOUT_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }, []);
+  const setPendingServerLogout = useCallback((pending: boolean) => {
+    try {
+      if (pending) {
+        window.localStorage.setItem(PENDING_SERVER_LOGOUT_KEY, "1");
+      } else {
+        window.localStorage.removeItem(PENDING_SERVER_LOGOUT_KEY);
+      }
+    } catch {
+      // Ignore storage quota/privacy mode failures
+    }
+  }, []);
   const loggedOutOfflineRef = useRef(false);
 
   // Employee Portal / Personal Dashboard state
@@ -769,6 +789,27 @@ export default function DutyManagementSystem() {
   // Restore session on mount using lightweight endpoint (?lite=1 skips heavy image blobs)
   // Bounded 10s timeout ensures a stalled network never blocks auth resolution or ads/UI.
   const restoreSession = useCallback(async () => {
+    // If a previous offline logout could not reach the server (even across force-stop/reboot),
+    // finish server sign-out and NEVER restore the old authenticated session.
+    if (loggedOutOfflineRef.current || readPendingServerLogout()) {
+      loggedOutOfflineRef.current = true;
+      setSession(null);
+      setAuthResolved(true);
+      try {
+        const logoutRes = await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "LOGOUT" }),
+        });
+        if (logoutRes.ok) {
+          loggedOutOfflineRef.current = false;
+          setPendingServerLogout(false);
+        }
+      } catch {
+        // Still offline — keep the marker for the next reconnect/restart
+      }
+      return;
+    }
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 10_000);
     try {
@@ -788,7 +829,7 @@ export default function DutyManagementSystem() {
       window.clearTimeout(timeout);
       setAuthResolved(true);
     }
-  }, []);
+  }, [readPendingServerLogout, setPendingServerLogout]);
 
   // Load active Login Screen advertisements ONCE per unauthenticated session
   useEffect(() => {
@@ -872,7 +913,9 @@ export default function DutyManagementSystem() {
 
     const runReconnectProbe = () => {
       if (probeInFlight || isBrowserOffline()) return;
-      if (!wasOffline && !loggedOutOfflineRef.current) return;
+      const pendingLogout =
+        loggedOutOfflineRef.current || readPendingServerLogout();
+      if (!wasOffline && !pendingLogout) return;
       const nowMs = Date.now();
       if (nowMs - lastProbeAt < PROBE_DEBOUNCE_MS) return;
       lastProbeAt = nowMs;
@@ -887,14 +930,20 @@ export default function DutyManagementSystem() {
             // Safe read-only refreshes only (never retries punches/writes).
             // If the user logged out offline, finish server sign-out and NEVER restore the old session.
             loginAdsLoadedRef.current = false;
-            if (loggedOutOfflineRef.current && !sessionRef.current) {
+            if (
+              (loggedOutOfflineRef.current || readPendingServerLogout()) &&
+              !sessionRef.current
+            ) {
               void fetch("/api/auth", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ action: "LOGOUT" }),
               })
                 .then((res) => {
-                  if (res.ok) loggedOutOfflineRef.current = false;
+                  if (res.ok) {
+                    loggedOutOfflineRef.current = false;
+                    setPendingServerLogout(false);
+                  }
                 })
                 .catch(() => {});
             } else if (!sessionRef.current) {
@@ -918,7 +967,13 @@ export default function DutyManagementSystem() {
 
     const handlePotentialReconnect = () => {
       if (probeInFlight || isBrowserOffline()) return;
-      if (!wasOffline && !loggedOutOfflineRef.current) return;
+      if (
+        !wasOffline &&
+        !loggedOutOfflineRef.current &&
+        !readPendingServerLogout()
+      ) {
+        return;
+      }
       if (debounceTimer !== null) return;
       debounceTimer = window.setTimeout(() => {
         debounceTimer = null;
@@ -968,7 +1023,14 @@ export default function DutyManagementSystem() {
       document.removeEventListener("visibilitychange", handleVisibility);
       appStateCleanup?.();
     };
-  }, [loadAdminDashboard, loadPersonalPortal, restoreSession, showNotice]);
+  }, [
+    loadAdminDashboard,
+    loadPersonalPortal,
+    readPendingServerLogout,
+    restoreSession,
+    setPendingServerLogout,
+    showNotice,
+  ]);
 
   // Automatically identify ONLY the previously selected shift from the employee's
   // active open Duty IN record when viewing the Duty OUT tab.
@@ -1202,6 +1264,7 @@ export default function DutyManagementSystem() {
       serverLogoutOk = false;
     } finally {
       loggedOutOfflineRef.current = !serverLogoutOk;
+      setPendingServerLogout(!serverLogoutOk);
       setSession(null);
       setAdminData(null);
       adminDataLoadedRef.current = false;
@@ -1389,6 +1452,7 @@ export default function DutyManagementSystem() {
     const json = await requestLogin("EMPLOYEE");
     if (!json) return;
     loggedOutOfflineRef.current = false;
+    setPendingServerLogout(false);
     invalidatePortalCache();
     // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
     setSession({
@@ -1405,6 +1469,7 @@ export default function DutyManagementSystem() {
     const json = await requestLogin("ADMIN");
     if (!json) return;
     loggedOutOfflineRef.current = false;
+    setPendingServerLogout(false);
     adminDataLoadedRef.current = false;
     invalidatePortalCache();
     // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
