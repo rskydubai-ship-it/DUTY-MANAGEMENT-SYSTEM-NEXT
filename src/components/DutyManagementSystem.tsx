@@ -299,6 +299,41 @@ export default function DutyManagementSystem() {
     }
   }, []);
   const loggedOutOfflineRef = useRef(false);
+  const pendingLogoutPromiseRef = useRef<Promise<boolean> | null>(null);
+  const authEpochRef = useRef(0);
+  // Single-flight flush of an offline logout against the server with a bounded timeout.
+  // Clears the persistent marker ONLY if the server confirms res.ok (and no newer auth event intervened).
+  const flushPendingServerLogout = useCallback((): Promise<boolean> => {
+    if (pendingLogoutPromiseRef.current) {
+      return pendingLogoutPromiseRef.current;
+    }
+    const epoch = authEpochRef.current;
+    const promise = (async () => {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 8_000);
+      try {
+        const res = await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "LOGOUT" }),
+          signal: controller.signal,
+        });
+        if (res.ok && authEpochRef.current === epoch) {
+          loggedOutOfflineRef.current = false;
+          setPendingServerLogout(false);
+          return true;
+        }
+        return res.ok;
+      } catch {
+        return false;
+      } finally {
+        window.clearTimeout(timeout);
+        pendingLogoutPromiseRef.current = null;
+      }
+    })();
+    pendingLogoutPromiseRef.current = promise;
+    return promise;
+  }, [setPendingServerLogout]);
 
   // Employee Portal / Personal Dashboard state
   const now = new Date();
@@ -795,21 +830,10 @@ export default function DutyManagementSystem() {
       loggedOutOfflineRef.current = true;
       setSession(null);
       setAuthResolved(true);
-      try {
-        const logoutRes = await fetch("/api/auth", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "LOGOUT" }),
-        });
-        if (logoutRes.ok) {
-          loggedOutOfflineRef.current = false;
-          setPendingServerLogout(false);
-        }
-      } catch {
-        // Still offline — keep the marker for the next reconnect/restart
-      }
+      await flushPendingServerLogout();
       return;
     }
+    const epoch = authEpochRef.current;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 10_000);
     try {
@@ -818,6 +842,7 @@ export default function DutyManagementSystem() {
         signal: controller.signal,
       });
       const json = await res.json();
+      if (authEpochRef.current !== epoch) return;
       if (json.authenticated && json.session) {
         setSession(json.session);
       } else {
@@ -829,7 +854,7 @@ export default function DutyManagementSystem() {
       window.clearTimeout(timeout);
       setAuthResolved(true);
     }
-  }, [readPendingServerLogout, setPendingServerLogout]);
+  }, [flushPendingServerLogout, readPendingServerLogout]);
 
   // Load active Login Screen advertisements ONCE per unauthenticated session
   useEffect(() => {
@@ -934,18 +959,7 @@ export default function DutyManagementSystem() {
               (loggedOutOfflineRef.current || readPendingServerLogout()) &&
               !sessionRef.current
             ) {
-              void fetch("/api/auth", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ action: "LOGOUT" }),
-              })
-                .then((res) => {
-                  if (res.ok) {
-                    loggedOutOfflineRef.current = false;
-                    setPendingServerLogout(false);
-                  }
-                })
-                .catch(() => {});
+              void flushPendingServerLogout();
             } else if (!sessionRef.current) {
               void restoreSession();
             } else if (screenRef.current === "EMPLOYEE_PORTAL") {
@@ -1024,11 +1038,11 @@ export default function DutyManagementSystem() {
       appStateCleanup?.();
     };
   }, [
+    flushPendingServerLogout,
     loadAdminDashboard,
     loadPersonalPortal,
     readPendingServerLogout,
     restoreSession,
-    setPendingServerLogout,
     showNotice,
   ]);
 
@@ -1242,6 +1256,7 @@ export default function DutyManagementSystem() {
   }, [authResolved, session, loadAdminDashboard]);
 
   const handleLogout = async () => {
+    authEpochRef.current += 1;
     let serverLogoutOk = true;
     try {
       if (session?.role === "ADMIN") {
@@ -1407,6 +1422,11 @@ export default function DutyManagementSystem() {
   };
 
   const requestLogin = async (role: "EMPLOYEE" | "ADMIN") => {
+    // Strictly order any in-flight pending server logout BEFORE login so a delayed
+    // LOGOUT response cannot wipe the newly issued session cookie.
+    if (pendingLogoutPromiseRef.current) {
+      await pendingLogoutPromiseRef.current;
+    }
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
@@ -1451,6 +1471,7 @@ export default function DutyManagementSystem() {
     e.preventDefault();
     const json = await requestLogin("EMPLOYEE");
     if (!json) return;
+    authEpochRef.current += 1;
     loggedOutOfflineRef.current = false;
     setPendingServerLogout(false);
     invalidatePortalCache();
@@ -1468,6 +1489,7 @@ export default function DutyManagementSystem() {
     e.preventDefault();
     const json = await requestLogin("ADMIN");
     if (!json) return;
+    authEpochRef.current += 1;
     loggedOutOfflineRef.current = false;
     setPendingServerLogout(false);
     adminDataLoadedRef.current = false;

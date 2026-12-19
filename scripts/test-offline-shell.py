@@ -1,4 +1,5 @@
 """Run with Python Playwright and Chromium. No HTTP server or backend needed."""
+from os import environ
 from pathlib import Path
 from shutil import which
 from sys import argv
@@ -46,7 +47,22 @@ def local_only(route):
 
 
 with sync_playwright() as playwright:
-    browser = playwright.chromium.launch(executable_path=which("chromium"))
+    chrome_path = (
+        environ.get("CHROME_PATH")
+        or which("chromium")
+        or next(
+            (
+                p
+                for p in (
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                )
+                if Path(p).is_file()
+            ),
+            None,
+        )
+    )
+    browser = playwright.chromium.launch(executable_path=chrome_path)
     for stall in (False, True):
         api_attempts.clear()
         served.clear()

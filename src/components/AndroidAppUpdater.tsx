@@ -194,6 +194,13 @@ export default function AndroidAppUpdater() {
       }
 
       if (!currentInstalled) return;
+      // Explicitly disable production update checks, downloads, and installer handoffs
+      // on staging or any non-production package ID.
+      if (currentInstalled.packageName !== APP_PACKAGE_ID) {
+        setInstalledInfo(currentInstalled);
+        setDecision(null);
+        return;
+      }
       setInstalledInfo(currentInstalled);
 
       // Offline / unreachable server: fail silently, never crash or block startup
@@ -264,6 +271,9 @@ export default function AndroidAppUpdater() {
   }, [checkForUpdates]);
 
   const handleLaunchInstaller = useCallback(async () => {
+    if (installedInfo && installedInfo.packageName !== APP_PACKAGE_ID) {
+      return;
+    }
     setErrorMessage(null);
     try {
       const installRes = await AppUpdaterNative.installVerifiedApk();
@@ -283,7 +293,7 @@ export default function AndroidAppUpdater() {
       setErrorMessage(msg);
       setPhase("ERROR");
     }
-  }, []);
+  }, [installedInfo]);
 
   const handleStartUpdate = useCallback(
     async (config: AppVersionConfig) => {
@@ -297,6 +307,9 @@ export default function AndroidAppUpdater() {
         return;
       }
 
+      if (installedInfo && installedInfo.packageName !== APP_PACKAGE_ID) {
+        return;
+      }
       setPhase("DOWNLOADING");
       try {
         const res = await AppUpdaterNative.downloadAndVerifyApk({
@@ -323,7 +336,7 @@ export default function AndroidAppUpdater() {
         setPhase("ERROR");
       }
     },
-    [handleLaunchInstaller]
+    [handleLaunchInstaller, installedInfo]
   );
 
   const handleOpenSettings = async () => {
