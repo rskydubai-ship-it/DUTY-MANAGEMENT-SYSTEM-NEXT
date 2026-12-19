@@ -182,8 +182,8 @@ function getShiftTimingLabel(code: string): string {
 const ALREADY_PUNCHED_IN_NOTICE =
   "Already Registered! You have already punched in for this duty.";
 
-// Verified Account 1 Production public latest-APK download URL (never shares Preview or localhost URLs)
-const PUBLIC_APP_URL = "https://duty-management-system-next.vercel.app";
+// Android test builds share only their isolated test origin.
+const PUBLIC_APP_URL = process.env.NEXT_PUBLIC_DMS_TEST_ORIGIN || "https://duty-management-system-next.vercel.app";
 const LATEST_APK_SHARE_URL = `${PUBLIC_APP_URL}/api/app/latest-apk`;
 
 const CUSTOMER_SUPPORT_EMAIL = "tskydubai@gmail.com";
@@ -641,10 +641,15 @@ export default function DutyManagementSystem() {
       setPortalData((prev) =>
         prev ? { ...prev, safetyPass: json.safetyPass || null } : prev
       );
+    } catch {
+      showNotice(
+        "error",
+        "Unable to load Safety Pass right now. Check your internet connection and try again."
+      );
     } finally {
       setPassImageLoading(false);
     }
-  }, [session]);
+  }, [session, showNotice]);
 
   const handleOpenProfileDetails = useCallback(async () => {
     setProfileDetailsOpen(true);
@@ -694,9 +699,15 @@ export default function DutyManagementSystem() {
   }, [session, portalData]);
 
   // Restore session on mount using lightweight endpoint (?lite=1 skips heavy image blobs)
+  // Bounded 10s timeout ensures a stalled network never blocks auth resolution or ads/UI.
   const restoreSession = useCallback(async () => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
     try {
-      const res = await fetch("/api/auth?lite=1", { cache: "no-store" });
+      const res = await fetch("/api/auth?lite=1", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       const json = await res.json();
       if (json.authenticated && json.session) {
         setSession(json.session);
@@ -704,8 +715,9 @@ export default function DutyManagementSystem() {
         setSession(null);
       }
     } catch {
-      // offline or DB not yet ready
+      // offline, timeout, or DB not yet ready — remain unauthenticated safely
     } finally {
+      window.clearTimeout(timeout);
       setAuthResolved(true);
     }
   }, []);
@@ -978,25 +990,44 @@ export default function DutyManagementSystem() {
   }, [authResolved, session, loadAdminDashboard]);
 
   const handleLogout = async () => {
-    if (session?.role === "ADMIN") {
-      await deactivateCurrentAdminPushDeviceOnLogout();
+    let serverLogoutOk = true;
+    try {
+      if (session?.role === "ADMIN") {
+        await deactivateCurrentAdminPushDeviceOnLogout();
+      }
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 8_000);
+      try {
+        const res = await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "LOGOUT" }),
+          signal: controller.signal,
+        });
+        if (!res.ok) serverLogoutOk = false;
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    } catch {
+      serverLogoutOk = false;
+    } finally {
+      setSession(null);
+      setAdminData(null);
+      adminDataLoadedRef.current = false;
+      loginAdsLoadedRef.current = false;
+      setAdsDismissed(false);
+      setLoginAds([]);
+      invalidatePortalCache();
+      setPortalData(null);
+      setScreen("LANDING");
+      setHistoryStack([]);
+      showNotice(
+        "success",
+        serverLogoutOk
+          ? "Signed out securely."
+          : "Signed out on this device. Reconnect to complete server sign-out."
+      );
     }
-    await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "LOGOUT" }),
-    });
-    setSession(null);
-    setAdminData(null);
-    adminDataLoadedRef.current = false;
-    loginAdsLoadedRef.current = false;
-    setAdsDismissed(false);
-    setLoginAds([]);
-    invalidatePortalCache();
-    setPortalData(null);
-    setScreen("LANDING");
-    setHistoryStack([]);
-    showNotice("success", "Signed out securely.");
   };
 
   const copyTextToClipboard = async (text: string): Promise<boolean> => {
@@ -1121,18 +1152,51 @@ export default function DutyManagementSystem() {
     setShareModalOpen(true);
   };
 
+  const requestLogin = async (role: "EMPLOYEE" | "ADMIN") => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const credentials = role === "ADMIN" ? adminLogin : empLogin;
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: `${role}_LOGIN`, ...credentials }),
+        signal: controller.signal,
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        const fallback = role === "ADMIN" ? "Admin login failed." : "Login failed.";
+        showNotice("error", typeof json?.error === "string" && json.error ? json.error : fallback);
+        return null;
+      }
+
+      const id = role === "ADMIN" ? json?.username : json?.spNumber;
+      if (
+        json?.success !== true || json.role !== role ||
+        typeof id !== "string" || !id.trim() ||
+        typeof json.fullName !== "string" || !json.fullName.trim()
+      ) {
+        showNotice("error", "Sign-in could not be confirmed. Please try again.");
+        return null;
+      }
+      return json;
+    } catch (error) {
+      const message = controller.signal.aborted
+        ? "Sign-in timed out. Check your connection and try again."
+        : error instanceof SyntaxError
+          ? "Sign-in could not be confirmed. Please try again."
+          : "Unable to reach the server. Check your internet connection and try again.";
+      showNotice("error", message);
+      return null;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
+
   const handleEmployeeLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "EMPLOYEE_LOGIN", ...empLogin }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      showNotice("error", json.error || "Login failed.");
-      return;
-    }
+    const json = await requestLogin("EMPLOYEE");
+    if (!json) return;
     invalidatePortalCache();
     // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
     setSession({
@@ -1146,16 +1210,8 @@ export default function DutyManagementSystem() {
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "ADMIN_LOGIN", ...adminLogin }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      showNotice("error", json.error || "Admin login failed.");
-      return;
-    }
+    const json = await requestLogin("ADMIN");
+    if (!json) return;
     adminDataLoadedRef.current = false;
     invalidatePortalCache();
     // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
@@ -1221,46 +1277,60 @@ export default function DutyManagementSystem() {
 
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "FORGOT_PASSWORD", ...forgotForm }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      showNotice("error", json.error || "Password reset failed.");
-      return;
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "FORGOT_PASSWORD", ...forgotForm }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showNotice("error", json.error || "Password reset failed.");
+        return;
+      }
+      showNotice("success", json.message);
+      setForgotMode(false);
+    } catch {
+      showNotice(
+        "error",
+        "Unable to reach the server. Password reset requires an internet connection."
+      );
     }
-    showNotice("success", json.message);
-    setForgotMode(false);
   };
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegSuccessMsg(null);
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "REGISTER", ...regForm }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      showNotice("error", json.error || "Registration failed.");
-      return;
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "REGISTER", ...regForm }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showNotice("error", json.error || "Registration failed.");
+        return;
+      }
+      setRegSuccessMsg(json.message);
+      showNotice("success", json.message);
+      setRegForm({
+        spNumber: "",
+        skillMatrix: "",
+        phoneNumber: "",
+        password: "",
+        confirmPassword: "",
+        facePhotoData: "",
+        faceDescriptor: "",
+        requireAdminApproval: true,
+      });
+      setRegValidation({ state: "idle" });
+    } catch {
+      showNotice(
+        "error",
+        "Unable to reach the server. Registration requires an internet connection."
+      );
     }
-    setRegSuccessMsg(json.message);
-    showNotice("success", json.message);
-    setRegForm({
-      spNumber: "",
-      skillMatrix: "",
-      phoneNumber: "",
-      password: "",
-      confirmPassword: "",
-      facePhotoData: "",
-      faceDescriptor: "",
-      requireAdminApproval: true,
-    });
-    setRegValidation({ state: "idle" });
   };
 
   const handleLookupDutyIn = async (e: React.FormEvent) => {

@@ -10,12 +10,13 @@
 //   2. @vladmandic/face-api (MIT):
 //      - 68-point facial landmark alignment (faceLandmark68Net)
 //      - 128-dim ResNet-34 FaceRecognitionNet biometric embedding (99.38% LFW)
-//      - TinyFaceDetector fallback if MediaPipe WASM CDN is unreachable
+//      - TinyFaceDetector fallback if MediaPipe cannot initialize
 //   3. Dual-layer Liveness & Quality Gate:
 //      - Active: natural eye blink OR slight head movement
 //      - Passive: lighting, sharpness/blur, glare/screen reflection, 3D depth & frame motion
 // =============================================================================
 
+import { Capacitor } from "@capacitor/core";
 import {
   BIOMETRIC_MODEL_VERSION,
   BIOMETRIC_THRESHOLDS,
@@ -62,7 +63,11 @@ async function createMediaPipeLandmarker(): Promise<FaceLandmarkerInstance | nul
   try {
     const mp = await import("@mediapipe/tasks-vision");
     let lastError: unknown = null;
-    for (const wasmBase of MEDIAPIPE_WASM_CDNS) {
+    // Android ships the resolver's default (non-module) loader and binary.
+    const sources = Capacitor.getPlatform() === "android"
+      ? ["/models/mediapipe/wasm"]
+      : MEDIAPIPE_WASM_CDNS;
+    for (const wasmBase of sources) {
       try {
         const vision = await mp.FilesetResolver.forVisionTasks(wasmBase);
         for (const delegate of ["GPU", "CPU"] as const) {

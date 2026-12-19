@@ -4,18 +4,18 @@
  *
  * Inspects actual Git changes (handling merge commits safely) and decides
  * whether a new Android APK build is genuinely required:
- *   - Web-only changes (Next.js UI, CSS, API routes, salary/attendance/ads/auth,
- *     Supabase SQL migrations) deploy live via Vercel without rebuilding APK.
- *   - Native Android / Capacitor / permission / icon / workflow changes OR
- *     explicit manual override (`REQUIRES_APK_BUILD=true`) trigger an APK build.
- *   - Dependency files (`package.json` / `package-lock.json`) are inspected by
- *     content diff so pure web npm updates do NOT trigger unnecessary APK builds.
+ *   - The local shell embeds client code, shared libraries and public assets.
+ *   - API handlers and SQL migrations are still server-side only.
  */
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 
 const DIRECT_NATIVE_PATH_RULES = [
+  {
+    pattern: /^(?:src\/(?:components|lib|app\/(?!api\/))|public\/|scripts\/(?:build-offline-shell|verify-android-shell|android-assets|android-target)\.mjs$|(?:next|postcss)\.config\.|tsconfig\.json$)/i,
+    label: "Bundled Android frontend or build input",
+  },
   { pattern: /^android\//i, label: "Native Android project files (android/**)" },
   {
     pattern: /^android-native\//i,
@@ -28,10 +28,6 @@ const DIRECT_NATIVE_PATH_RULES = [
   {
     pattern: /^assets\/android-icons\//i,
     label: "Android app launcher icons / splash assets",
-  },
-  {
-    pattern: /^public\/offline\.html$/i,
-    label: "Packaged Android offline fallback page (public/offline.html)",
   },
   {
     pattern: /^\.github\/workflows\/android-apk\.yml$/i,
@@ -273,7 +269,8 @@ export function evaluateApkBuildRequirement(opts) {
         nativeDepChanges.push(...depDiff.changes);
         reasons.push("Capacitor / native Android dependency change in package.json");
       } else {
-        ignoredWebFilesCount++;
+        matchedFiles.push(file);
+        reasons.push("Dependency or script change may affect the bundled frontend");
       }
       continue;
     }
@@ -285,7 +282,8 @@ export function evaluateApkBuildRequirement(opts) {
         nativeDepChanges.push(...lockDiff.changes);
         reasons.push("Capacitor / native Android package lockfile change");
       } else {
-        ignoredWebFilesCount++;
+        matchedFiles.push(file);
+        reasons.push("Dependency or script change may affect the bundled frontend");
       }
       continue;
     }
@@ -312,7 +310,7 @@ export function evaluateApkBuildRequirement(opts) {
     triggerCategory: "WEB_ONLY_CHANGE",
     reason: `Web-only change (${ignoredWebFilesCount} non-native file${
       ignoredWebFilesCount === 1 ? "" : "s"
-    }). Deployed automatically via Vercel; existing Android APK loads live Production HTTPS without rebuild.`,
+    }). No bundled Android inputs changed.`,
     matchedFiles: [],
     ignoredWebFilesCount,
     nativeDepChanges: [],
