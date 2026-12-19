@@ -115,10 +115,10 @@ with sync_playwright() as playwright:
         username.fill("OFFLINE")
         password.fill("synthetic")
         for login_mode, notice in (
-            ("blocked", "Unable to reach the server"),
+            ("blocked", "Please connect to the internet to use this feature."),
             ("denied", "Access denied"),
             ("invalid", "Sign-in could not be confirmed"),
-            ("timeout", "Sign-in timed out"),
+            ("timeout", "Request timed out."),
         ):
             actions.clear()
             page.locator('form button[type="submit"]').click()

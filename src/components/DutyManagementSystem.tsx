@@ -57,6 +57,16 @@ import {
 } from "@/lib/android-push-client";
 import type { PushDeepLinkPayload } from "@/lib/push-notifications-types";
 import PasswordInput from "./PasswordInput";
+import {
+  checkBackendReachability,
+  classifyHttpFailure,
+  classifyNetworkFailureSmart,
+  classifyThrownError,
+  CONNECTION_RESTORED_MESSAGE,
+  isBrowserOffline,
+  OFFLINE_REQUIRED_MESSAGE,
+  REQUEST_TIMEOUT_MESSAGE,
+} from "@/lib/connectivity";
 
 // Lazy-load heavy non-initial views & modals so Login / Landing loads minimal JS
 const FaceCaptureModal = dynamic(() => import("./FaceCaptureModal"), {
@@ -266,6 +276,9 @@ export default function DutyManagementSystem() {
     useState<AdvertisementPlaybackMode>(AD_DEFAULT_PLAYBACK_MODE);
   const [adsDismissed, setAdsDismissed] = useState(false);
   const loginAdsLoadedRef = useRef(false);
+  // Tracks when a device-local logout could not reach the server so reconnecting
+  // completes server sign-out instead of restoring the old cookie session.
+  const loggedOutOfflineRef = useRef(false);
 
   // Employee Portal / Personal Dashboard state
   const now = new Date();
@@ -521,18 +534,41 @@ export default function DutyManagementSystem() {
 
   const loadAdminDashboard = useCallback(async (force = true) => {
     if (!force && adminDataLoadedRef.current) return;
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     setAdminLoading(true);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
-      const res = await fetch("/api/admin", { cache: "no-store" });
+      const res = await fetch("/api/admin", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       if (res.ok) {
         const json = await res.json();
         setAdminData(json);
         adminDataLoadedRef.current = true;
+      } else {
+        const json = await res.json().catch(() => null);
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Unable to load Admin Dashboard."
+        );
+        showNotice("error", failure.message);
       }
+    } catch (error) {
+      const classified = classifyThrownError(error, {
+        timedOut: controller.signal.aborted,
+      });
+      showNotice("error", classified.message);
     } finally {
+      window.clearTimeout(timeout);
       setAdminLoading(false);
     }
-  }, []);
+  }, [showNotice]);
 
   const invalidatePortalCache = useCallback(() => {
     portalCacheRef.current.clear();
@@ -558,9 +594,15 @@ export default function DutyManagementSystem() {
         }
       }
 
+      if (isBrowserOffline()) {
+        showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+        return;
+      }
+
       portalAbortRef.current?.abort();
       const controller = new AbortController();
       portalAbortRef.current = controller;
+      const portalTimeout = window.setTimeout(() => controller.abort(), 15_000);
       setPortalLoading(true);
       setPortalNotLinked(false);
       try {
@@ -582,7 +624,7 @@ export default function DutyManagementSystem() {
           cache: "no-store",
         });
         const json = await res.json();
-        if (controller.signal.aborted) return;
+        if (portalAbortRef.current !== controller) return;
         if (res.status === 404 && json.notLinked) {
           setPortalNotLinked(true);
           setPortalData(null);
@@ -608,22 +650,41 @@ export default function DutyManagementSystem() {
           if (merged.employee?.phoneNumber) {
             setPhoneDraft(merged.employee.phoneNumber);
           }
+        } else {
+          const failure = classifyHttpFailure(
+            res.status,
+            json?.error,
+            "Unable to load attendance portal."
+          );
+          showNotice("error", failure.message);
         }
       } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (portalAbortRef.current !== controller) return;
+        if (err instanceof DOMException && err.name === "AbortError") {
+          showNotice("error", REQUEST_TIMEOUT_MESSAGE);
+          return;
+        }
+        const classified = await classifyNetworkFailureSmart(err);
+        showNotice("error", classified.message);
       } finally {
-        if (!controller.signal.aborted) {
+        window.clearTimeout(portalTimeout);
+        if (portalAbortRef.current === controller) {
           setPortalLoading(false);
         }
       }
     },
-    [session, calYear, calMonth]
+    [session, calYear, calMonth, showNotice]
   );
 
   // Always fetch a fresh short-lived signed URL when employee clicks VIEW SAFETY PASS
   const handleOpenSafetyPass = useCallback(async () => {
     setPassModalOpen(true);
     if (!session) return;
+
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
 
     setPassImageLoading(true);
     try {
@@ -641,11 +702,9 @@ export default function DutyManagementSystem() {
       setPortalData((prev) =>
         prev ? { ...prev, safetyPass: json.safetyPass || null } : prev
       );
-    } catch {
-      showNotice(
-        "error",
-        "Unable to load Safety Pass right now. Check your internet connection and try again."
-      );
+    } catch (error) {
+      const classified = await classifyNetworkFailureSmart(error);
+      showNotice("error", classified.message);
     } finally {
       setPassImageLoading(false);
     }
@@ -674,6 +733,11 @@ export default function DutyManagementSystem() {
       }));
     }
 
+    if (isBrowserOffline()) {
+      setProfileDetailsError(OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
+
     setProfileDetailsLoading(true);
     try {
       const url =
@@ -683,16 +747,20 @@ export default function DutyManagementSystem() {
       const res = await fetch(url, { cache: "no-store" });
       const json = await res.json();
       if (!res.ok) {
-        setProfileDetailsError(
-          json?.error || "Unable to load Employee Profile Details right now."
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Unable to load Employee Profile Details right now."
         );
+        setProfileDetailsError(failure.message);
         return;
       }
       if (json?.profile) {
         setProfileDetailsData(json.profile as EmployeeProfileDetailsData);
       }
-    } catch {
-      setProfileDetailsError("Network error loading Employee Profile Details.");
+    } catch (error) {
+      const classified = await classifyNetworkFailureSmart(error);
+      setProfileDetailsError(classified.message);
     } finally {
       setProfileDetailsLoading(false);
     }
@@ -779,6 +847,128 @@ export default function DutyManagementSystem() {
     }, 0);
     return () => clearTimeout(id);
   }, [restoreSession]);
+
+  // Automatically detect internet loss & restoration without app restart.
+  // Never relies solely on navigator.onLine (verifies backend via GET /api/health).
+  // Safely refreshes READ-ONLY state only — NEVER auto-retries any write operation.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let wasOffline = isBrowserOffline();
+    let probeInFlight = false;
+    let debounceTimer: number | null = null;
+    let lastProbeAt = 0;
+    const PROBE_DEBOUNCE_MS = 2_000;
+
+    const handleOffline = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (!wasOffline) {
+        wasOffline = true;
+        showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      }
+    };
+
+    const runReconnectProbe = () => {
+      if (probeInFlight || isBrowserOffline()) return;
+      if (!wasOffline && !loggedOutOfflineRef.current) return;
+      const nowMs = Date.now();
+      if (nowMs - lastProbeAt < PROBE_DEBOUNCE_MS) return;
+      lastProbeAt = nowMs;
+      probeInFlight = true;
+      void checkBackendReachability(5_000)
+        .then((status) => {
+          if (status === "reachable") {
+            wasOffline = false;
+            showNotice("success", CONNECTION_RESTORED_MESSAGE, {
+              durationMs: 4000,
+            });
+            // Safe read-only refreshes only (never retries punches/writes).
+            // If the user logged out offline, finish server sign-out and NEVER restore the old session.
+            loginAdsLoadedRef.current = false;
+            if (loggedOutOfflineRef.current && !sessionRef.current) {
+              void fetch("/api/auth", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "LOGOUT" }),
+              })
+                .then((res) => {
+                  if (res.ok) loggedOutOfflineRef.current = false;
+                })
+                .catch(() => {});
+            } else if (!sessionRef.current) {
+              void restoreSession();
+            } else if (screenRef.current === "EMPLOYEE_PORTAL") {
+              void loadPersonalPortal({ force: true });
+            } else if (
+              sessionRef.current.role === "ADMIN" &&
+              screenRef.current === "ADMIN_CONSOLE"
+            ) {
+              void loadAdminDashboard(true);
+            }
+          } else if (status === "offline") {
+            wasOffline = true;
+          }
+        })
+        .finally(() => {
+          probeInFlight = false;
+        });
+    };
+
+    const handlePotentialReconnect = () => {
+      if (probeInFlight || isBrowserOffline()) return;
+      if (!wasOffline && !loggedOutOfflineRef.current) return;
+      if (debounceTimer !== null) return;
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        runReconnectProbe();
+      }, 300);
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        handlePotentialReconnect();
+      }
+    };
+
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("online", handlePotentialReconnect);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    let appStateCleanup: (() => void) | null = null;
+    const cap = (
+      window as unknown as {
+        Capacitor?: { isNativePlatform?: () => boolean };
+      }
+    ).Capacitor;
+    if (cap?.isNativePlatform?.()) {
+      import("@capacitor/app")
+        .then(({ App }) =>
+          App.addListener("appStateChange", ({ isActive }) => {
+            if (isActive) {
+              handlePotentialReconnect();
+            }
+          })
+        )
+        .then((handle) => {
+          appStateCleanup = () => {
+            void handle.remove().catch(() => {});
+          };
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", handlePotentialReconnect);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      appStateCleanup?.();
+    };
+  }, [loadAdminDashboard, loadPersonalPortal, restoreSession, showNotice]);
 
   // Automatically identify ONLY the previously selected shift from the employee's
   // active open Duty IN record when viewing the Duty OUT tab.
@@ -1011,6 +1201,7 @@ export default function DutyManagementSystem() {
     } catch {
       serverLogoutOk = false;
     } finally {
+      loggedOutOfflineRef.current = !serverLogoutOk;
       setSession(null);
       setAdminData(null);
       adminDataLoadedRef.current = false;
@@ -1166,7 +1357,8 @@ export default function DutyManagementSystem() {
       const json = await res.json();
       if (!res.ok) {
         const fallback = role === "ADMIN" ? "Admin login failed." : "Login failed.";
-        showNotice("error", typeof json?.error === "string" && json.error ? json.error : fallback);
+        const failure = classifyHttpFailure(res.status, json?.error, fallback);
+        showNotice("error", failure.message);
         return null;
       }
 
@@ -1181,12 +1373,11 @@ export default function DutyManagementSystem() {
       }
       return json;
     } catch (error) {
-      const message = controller.signal.aborted
-        ? "Sign-in timed out. Check your connection and try again."
-        : error instanceof SyntaxError
-          ? "Sign-in could not be confirmed. Please try again."
-          : "Unable to reach the server. Check your internet connection and try again.";
-      showNotice("error", message);
+      const classified = await classifyNetworkFailureSmart(error, {
+        timedOut: controller.signal.aborted,
+        invalidResponseMessage: "Sign-in could not be confirmed. Please try again.",
+      });
+      showNotice("error", classified.message);
       return null;
     } finally {
       window.clearTimeout(timeout);
@@ -1197,6 +1388,7 @@ export default function DutyManagementSystem() {
     e.preventDefault();
     const json = await requestLogin("EMPLOYEE");
     if (!json) return;
+    loggedOutOfflineRef.current = false;
     invalidatePortalCache();
     // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
     setSession({
@@ -1212,6 +1404,7 @@ export default function DutyManagementSystem() {
     e.preventDefault();
     const json = await requestLogin("ADMIN");
     if (!json) return;
+    loggedOutOfflineRef.current = false;
     adminDataLoadedRef.current = false;
     invalidatePortalCache();
     // Directly hydrate session from login response (eliminates redundant GET /api/auth round-trip)
@@ -1246,6 +1439,12 @@ export default function DutyManagementSystem() {
       return;
     }
 
+    if (isBrowserOffline()) {
+      setAdminResetError(OFFLINE_REQUIRED_MESSAGE);
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
+
     setAdminResetBusy(true);
     try {
       const res = await fetch("/api/auth/admin-reset/request", {
@@ -1255,10 +1454,13 @@ export default function DutyManagementSystem() {
       });
       const json = await res.json();
       if (!res.ok) {
-        const errMsg =
-          json.error || "Unable to process password reset request.";
-        setAdminResetError(errMsg);
-        showNotice("error", errMsg);
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Unable to process password reset request."
+        );
+        setAdminResetError(failure.message);
+        showNotice("error", failure.message);
         return;
       }
       const msg =
@@ -1266,10 +1468,10 @@ export default function DutyManagementSystem() {
         "If that email address matches a registered administrator account, a secure password reset link has been sent. Please check your inbox.";
       setAdminResetSentMsg(msg);
       showNotice("success", msg);
-    } catch {
-      const errMsg = "Unable to reach the password reset service right now.";
-      setAdminResetError(errMsg);
-      showNotice("error", errMsg);
+    } catch (error) {
+      const classified = await classifyNetworkFailureSmart(error);
+      setAdminResetError(classified.message);
+      showNotice("error", classified.message);
     } finally {
       setAdminResetBusy(false);
     }
@@ -1277,6 +1479,10 @@ export default function DutyManagementSystem() {
 
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     try {
       const res = await fetch("/api/auth", {
         method: "POST",
@@ -1285,22 +1491,29 @@ export default function DutyManagementSystem() {
       });
       const json = await res.json();
       if (!res.ok) {
-        showNotice("error", json.error || "Password reset failed.");
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Password reset failed."
+        );
+        showNotice("error", failure.message);
         return;
       }
       showNotice("success", json.message);
       setForgotMode(false);
-    } catch {
-      showNotice(
-        "error",
-        "Unable to reach the server. Password reset requires an internet connection."
-      );
+    } catch (error) {
+      const classified = await classifyNetworkFailureSmart(error);
+      showNotice("error", classified.message);
     }
   };
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegSuccessMsg(null);
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     try {
       const res = await fetch("/api/auth", {
         method: "POST",
@@ -1309,7 +1522,12 @@ export default function DutyManagementSystem() {
       });
       const json = await res.json();
       if (!res.ok) {
-        showNotice("error", json.error || "Registration failed.");
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Registration failed."
+        );
+        showNotice("error", failure.message);
         return;
       }
       setRegSuccessMsg(json.message);
@@ -1325,11 +1543,9 @@ export default function DutyManagementSystem() {
         requireAdminApproval: true,
       });
       setRegValidation({ state: "idle" });
-    } catch {
-      showNotice(
-        "error",
-        "Unable to reach the server. Registration requires an internet connection."
-      );
+    } catch (error) {
+      const classified = await classifyNetworkFailureSmart(error);
+      showNotice("error", classified.message);
     }
   };
 
@@ -1344,6 +1560,10 @@ export default function DutyManagementSystem() {
     }
     const sp = punchInSp.trim().toUpperCase();
     if (!sp || punchBusy) return;
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     punchInAbortRef.current?.abort();
     const controller = new AbortController();
     punchInAbortRef.current = controller;
@@ -1385,7 +1605,8 @@ export default function DutyManagementSystem() {
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
-      showNotice("error", "Unable to verify SP Number right now.");
+      const classified = await classifyNetworkFailureSmart(err);
+      showNotice("error", classified.message);
     } finally {
       if (!controller.signal.aborted) {
         setPunchBusy(false);
@@ -1395,12 +1616,19 @@ export default function DutyManagementSystem() {
 
   const handleConfirmDutyIn = async () => {
     if (!punchInConfirm || punchBusy) return;
+    if (isBrowserOffline()) {
+      setPunchInConfirmError(OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     setPunchBusy(true);
     setPunchInConfirmError(null);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch("/api/duty", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           punchType: "DUTY_IN",
           method: "SP_NUMBER_PUNCH",
@@ -1414,7 +1642,12 @@ export default function DutyManagementSystem() {
         return;
       }
       if (!res.ok) {
-        setPunchInConfirmError(json.error || "Duty IN failed.");
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Duty IN failed."
+        );
+        setPunchInConfirmError(failure.message);
         return;
       }
       setPunchInConfirm(null);
@@ -1425,10 +1658,16 @@ export default function DutyManagementSystem() {
       adminDataLoadedRef.current = false;
       scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
+      const classified = await classifyNetworkFailureSmart(err, {
+        timedOut: controller.signal.aborted,
+      });
       setPunchInConfirmError(
-        err instanceof Error ? err.message : "Duty IN error."
+        classified.kind === "timeout"
+          ? `${classified.message} The server may still have processed this punch. Please check your attendance before trying again.`
+          : classified.message
       );
     } finally {
+      window.clearTimeout(timeout);
       setPunchBusy(false);
     }
   };
@@ -1443,12 +1682,19 @@ export default function DutyManagementSystem() {
       );
       return;
     }
+    if (isBrowserOffline()) {
+      setFaceVerifyError(OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     setPunchBusy(true);
     setFaceVerifyError(null);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch("/api/duty", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           punchType: "DUTY_IN",
           method: "FACE_RECOGNITION",
@@ -1463,8 +1709,12 @@ export default function DutyManagementSystem() {
         return;
       }
       if (!res.ok) {
-        // Keep the Face Verification modal open on unrelated errors (e.g. face mismatch)
-        setFaceVerifyError(json.error || "Face verification failed.");
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Face verification failed."
+        );
+        setFaceVerifyError(failure.message);
         return;
       }
       setFaceModalMode(null);
@@ -1475,10 +1725,16 @@ export default function DutyManagementSystem() {
       adminDataLoadedRef.current = false;
       scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
+      const classified = await classifyNetworkFailureSmart(err, {
+        timedOut: controller.signal.aborted,
+      });
       setFaceVerifyError(
-        err instanceof Error ? err.message : "Duty IN error."
+        classified.kind === "timeout"
+          ? `${classified.message} The server may still have processed this punch. Please check your attendance before trying again.`
+          : classified.message
       );
     } finally {
+      window.clearTimeout(timeout);
       setPunchBusy(false);
     }
   };
@@ -1487,12 +1743,19 @@ export default function DutyManagementSystem() {
     photoDataUrl: string;
     faceDescriptor: string;
   }) => {
+    if (isBrowserOffline()) {
+      setFaceVerifyError(OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     setPunchBusy(true);
     setFaceVerifyError(null);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch("/api/duty", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           punchType: "DUTY_OUT",
           method: "FACE_RECOGNITION",
@@ -1502,7 +1765,12 @@ export default function DutyManagementSystem() {
       });
       const json = await res.json();
       if (!res.ok) {
-        setFaceVerifyError(json.error || "Duty OUT failed.");
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Duty OUT failed."
+        );
+        setFaceVerifyError(failure.message);
         return;
       }
       setFaceModalMode(null);
@@ -1513,10 +1781,16 @@ export default function DutyManagementSystem() {
       adminDataLoadedRef.current = false;
       scheduleNoticeAfterModalClose("success", json.message);
     } catch (err) {
+      const classified = await classifyNetworkFailureSmart(err, {
+        timedOut: controller.signal.aborted,
+      });
       setFaceVerifyError(
-        err instanceof Error ? err.message : "Duty OUT error."
+        classified.kind === "timeout"
+          ? `${classified.message} The server may still have processed this punch. Please check your attendance before trying again.`
+          : classified.message
       );
     } finally {
+      window.clearTimeout(timeout);
       setPunchBusy(false);
     }
   };
@@ -1525,6 +1799,10 @@ export default function DutyManagementSystem() {
     e.preventDefault();
     const sp = punchOutSp.trim().toUpperCase();
     if (!sp || punchBusy) return;
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     punchOutAbortRef.current?.abort();
     const controller = new AbortController();
     punchOutAbortRef.current = controller;
@@ -1573,7 +1851,8 @@ export default function DutyManagementSystem() {
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
-      showNotice("error", "Unable to validate SP Number right now.");
+      const classified = await classifyNetworkFailureSmart(err);
+      showNotice("error", classified.message);
     } finally {
       if (!controller.signal.aborted) {
         setPunchBusy(false);
@@ -1583,11 +1862,18 @@ export default function DutyManagementSystem() {
 
   const handleConfirmDutyOut = async () => {
     if (!punchOutConfirm) return;
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
     setPunchBusy(true);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch("/api/duty", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           punchType: "DUTY_OUT",
           method: "SP_NUMBER_PUNCH",
@@ -1595,7 +1881,15 @@ export default function DutyManagementSystem() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Duty OUT failed");
+      if (!res.ok) {
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Duty OUT failed."
+        );
+        showNotice("error", failure.message);
+        return;
+      }
       showNotice("success", json.message);
       setPunchOutConfirm(null);
       setPunchOutSp("");
@@ -1603,8 +1897,17 @@ export default function DutyManagementSystem() {
       invalidatePortalCache();
       adminDataLoadedRef.current = false;
     } catch (err) {
-      showNotice("error", err instanceof Error ? err.message : "Duty OUT error");
+      const classified = await classifyNetworkFailureSmart(err, {
+        timedOut: controller.signal.aborted,
+      });
+      showNotice(
+        "error",
+        classified.kind === "timeout"
+          ? `${classified.message} The server may still have processed this punch. Please check your attendance before trying again.`
+          : classified.message
+      );
     } finally {
+      window.clearTimeout(timeout);
       setPunchBusy(false);
     }
   };
@@ -1612,23 +1915,38 @@ export default function DutyManagementSystem() {
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      e.target.value = "";
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async () => {
-      const res = await fetch("/api/auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "UPDATE_PROFILE_PHOTO",
-          profilePhotoUrl: String(reader.result || ""),
-        }),
-      });
-      const json = await res.json();
-      if (res.ok) {
-        showNotice("success", json.message);
-        invalidatePortalCache();
-        void loadPersonalPortal({ force: true });
-      } else {
-        showNotice("error", json.error || "Photo upload failed");
+      try {
+        const res = await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "UPDATE_PROFILE_PHOTO",
+            profilePhotoUrl: String(reader.result || ""),
+          }),
+        });
+        const json = await res.json();
+        if (res.ok) {
+          showNotice("success", json.message);
+          invalidatePortalCache();
+          void loadPersonalPortal({ force: true });
+        } else {
+          const failure = classifyHttpFailure(
+            res.status,
+            json?.error,
+            "Photo upload failed."
+          );
+          showNotice("error", failure.message);
+        }
+      } catch (err) {
+        const classified = await classifyNetworkFailureSmart(err);
+        showNotice("error", classified.message);
       }
     };
     reader.readAsDataURL(file);
@@ -1636,38 +1954,66 @@ export default function DutyManagementSystem() {
   };
 
   const handleDeletePhoto = async () => {
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "DELETE_PROFILE_PHOTO" }),
-    });
-    const json = await res.json();
-    if (res.ok) {
-      showNotice("success", json.message);
-      invalidatePortalCache();
-      void loadPersonalPortal({ force: true });
-    } else {
-      showNotice("error", json.error || "Could not remove profile photo");
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "DELETE_PROFILE_PHOTO" }),
+      });
+      const json = await res.json();
+      if (res.ok) {
+        showNotice("success", json.message);
+        invalidatePortalCache();
+        void loadPersonalPortal({ force: true });
+      } else {
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Could not remove profile photo."
+        );
+        showNotice("error", failure.message);
+      }
+    } catch (err) {
+      const classified = await classifyNetworkFailureSmart(err);
+      showNotice("error", classified.message);
     }
   };
 
   const handleUpdatePhone = async () => {
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "UPDATE_PROFILE",
-        phoneNumber: phoneDraft,
-      }),
-    });
-    const json = await res.json();
-    if (res.ok) {
-      showNotice("success", json.message);
-      setEditingPhone(false);
-      invalidatePortalCache();
-      void loadPersonalPortal({ force: true });
-    } else {
-      showNotice("error", json.error || "Update failed");
+    if (isBrowserOffline()) {
+      showNotice("error", OFFLINE_REQUIRED_MESSAGE);
+      return;
+    }
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "UPDATE_PROFILE",
+          phoneNumber: phoneDraft,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok) {
+        showNotice("success", json.message);
+        setEditingPhone(false);
+        invalidatePortalCache();
+        void loadPersonalPortal({ force: true });
+      } else {
+        const failure = classifyHttpFailure(
+          res.status,
+          json?.error,
+          "Update failed."
+        );
+        showNotice("error", failure.message);
+      }
+    } catch (err) {
+      const classified = await classifyNetworkFailureSmart(err);
+      showNotice("error", classified.message);
     }
   };
 
